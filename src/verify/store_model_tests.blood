@@ -1,0 +1,126 @@
+namespace qmd.verify.store_model
+
+test "store model: exhaustive exploration and conformance over real store_state" {
+    let model = StoreModel { bug: 0 }
+    let sp = verify.spec<StoreModel, StoreModelState, StoreAct>(model)
+    let found = sp.try_explore(.{ name: "store_model", deadlock: false })
+    if found.verdict is verify.Proof.Proved { stats: verify.ProofStats.Graph { states, edges, .. } } {
+        assert states > 0u64 && edges > 0u64
+    } else {
+        assert false
+    }
+    let sut = new_sut()
+    let proof = sp.try_conform(found.space, mut sut, .{ name: "store_model" })
+    if proof is verify.Proof.Proved { .. } {
+        assert true
+    } else {
+        assert false
+    }
+}
+
+test "store model: planted cleanup-removes-referenced bug is caught" {
+    let mutant = verify.spec<StoreModel, StoreModelState, StoreAct>(StoreModel { bug: 1 })
+    let proof = mutant.try_explore(.{ name: "store_model_mutant_cleanup" }).verdict
+    let verdict = verify.breaks("cleanup-removes-referenced", proof, op: .Some("cleanup-keeps-referenced"), kind: .Some(verify.FailureKind.Custom("removed-referenced")))
+    verdict.assert_caught()
+}
+
+test "store model: planted purge-removes-new bug is caught" {
+    let mutant = verify.spec<StoreModel, StoreModelState, StoreAct>(StoreModel { bug: 2 })
+    let proof = mutant.try_explore(.{ name: "store_model_mutant_purge" }).verdict
+    let verdict = verify.breaks("purge-removes-new", proof, op: .Some("purge-old-only"), kind: .Some(verify.FailureKind.Custom("removed-new-inactive")))
+    verdict.assert_caught()
+}
+
+test "store model: planted insert-no-reactivate bug is caught" {
+    let mutant = verify.spec<StoreModel, StoreModelState, StoreAct>(StoreModel { bug: 3 })
+    let proof = mutant.try_explore(.{ name: "store_model_mutant_reactivate" }).verdict
+    let verdict = verify.breaks("insert-no-reactivate", proof, op: .Some("insert-reactivates"), kind: .Some(verify.FailureKind.Custom("stayed-inactive")))
+    verdict.assert_caught()
+}
+
+test "store model: planted invalid-replace-clobber bug is caught" {
+    let mutant = verify.spec<StoreModel, StoreModelState, StoreAct>(StoreModel { bug: 4 })
+    let proof = mutant.try_explore(.{ name: "store_model_mutant_invalid_vec" }).verdict
+    let verdict = verify.breaks("invalid-replace-clobber", proof, op: .Some("invalid-replace-preserves"), kind: .Some(verify.FailureKind.Custom("clobbered-vectors")))
+    verdict.assert_caught()
+}
+
+test "store model: planted cache-get-keeps-stale bug is caught" {
+    let mutant = verify.spec<StoreModel, StoreModelState, StoreAct>(StoreModel { bug: 5 })
+    let proof = mutant.try_explore(.{ name: "store_model_mutant_cache_get" }).verdict
+    let verdict = verify.breaks("cache-get-keeps-stale", proof, op: .Some("cache-get-evicts-stale"), kind: .Some(verify.FailureKind.Custom("kept-stale")))
+    verdict.assert_caught()
+}
+
+test "store model: planted vacuum-keeps-stale bug is caught" {
+    let mutant = verify.spec<StoreModel, StoreModelState, StoreAct>(StoreModel { bug: 6 })
+    let proof = mutant.try_explore(.{ name: "store_model_mutant_vacuum" }).verdict
+    let verdict = verify.breaks("vacuum-keeps-stale", proof, op: .Some("vacuum-evicts-stale"), kind: .Some(verify.FailureKind.Custom("kept-stale")))
+    verdict.assert_caught()
+}
+
+test "store model: planted deactivate-leaves-fts bug is caught" {
+    let mutant = verify.spec<StoreModel, StoreModelState, StoreAct>(StoreModel { bug: 7 })
+    let proof = mutant.try_explore(.{ name: "store_model_mutant_fts" }).verdict
+    let verdict = verify.breaks("deactivate-leaves-fts", proof, op: .Some("deactivate-syncs-fts"), kind: .Some(verify.FailureKind.Custom("left-fts-row")))
+    verdict.assert_caught()
+}
+
+test "store model: planted ingest-ignores-guard bug is caught" {
+    let mutant = verify.spec<StoreModel, StoreModelState, StoreAct>(StoreModel { bug: 8 })
+    let proof = mutant.try_explore(.{ name: "store_model_mutant_guard" }).verdict
+    let verdict = verify.breaks("ingest-ignores-guard", proof, op: .Some("ingest-guard"), kind: .Some(verify.FailureKind.Custom("ignored-guard")))
+    verdict.assert_caught()
+}
+
+test "store model: planted cleanup-leaves-orphan bug is caught" {
+    let mutant = verify.spec<StoreModel, StoreModelState, StoreAct>(StoreModel { bug: 9 })
+    let proof = mutant.try_explore(.{ name: "store_model_mutant_orphan" }).verdict
+    let verdict = verify.breaks("cleanup-leaves-orphan", proof, op: .Some("cleanup-removes-orphans"), kind: .Some(verify.FailureKind.Custom("left-orphan")))
+    verdict.assert_caught()
+}
+
+test "store model: planted replace-leaves-stale-chunk bug is caught" {
+    let mutant = verify.spec<StoreModel, StoreModelState, StoreAct>(StoreModel { bug: 10 })
+    let proof = mutant.try_explore(.{ name: "store_model_mutant_stale_chunk" }).verdict
+    let verdict = verify.breaks("replace-leaves-stale-chunk", proof, op: .Some("replace-no-stale-chunk"), kind: .Some(verify.FailureKind.Custom("left-stale-chunk")))
+    verdict.assert_caught()
+}
+
+test "store model: honest proof survives the mutation gate" {
+    let honest = verify.spec<StoreModel, StoreModelState, StoreAct>(StoreModel { bug: 0 })
+    let proof = honest.try_explore(.{ name: "store_model_honest" }).verdict
+    let verdict = verify.breaks("honest", proof, .{})
+    match verdict {
+        .Survived { .. } => assert true,
+        _ => assert false,
+    }
+}
+
+test "store model: conformance catches broken SUT cleanup" {
+    let sp = verify.spec<StoreModel, StoreModelState, StoreAct>(StoreModel { bug: 0 })
+    let found = sp.try_explore(.{ name: "store_model_sut_cleanup" })
+    let broken = BrokenStoreSut { state: qmd.store_state.empty(), bug: 1 }
+    let proof = sp.try_conform(found.space, mut broken, .{ name: "store_model_sut_cleanup" })
+    let verdict = verify.breaks("sut-cleanup", proof, op: .Some("cleanup-content"), kind: .Some(verify.FailureKind.ConformDrift))
+    verdict.assert_caught()
+}
+
+test "store model: conformance catches broken SUT cache get" {
+    let sp = verify.spec<StoreModel, StoreModelState, StoreAct>(StoreModel { bug: 0 })
+    let found = sp.try_explore(.{ name: "store_model_sut_cache" })
+    let broken = BrokenStoreSut { state: qmd.store_state.empty(), bug: 5 }
+    let proof = sp.try_conform(found.space, mut broken, .{ name: "store_model_sut_cache" })
+    let verdict = verify.breaks("sut-cache", proof, op: .Some("cache-get"), kind: .Some(verify.FailureKind.ConformDrift))
+    verdict.assert_caught()
+}
+
+test "store model: conformance catches broken SUT ingest guard" {
+    let sp = verify.spec<StoreModel, StoreModelState, StoreAct>(StoreModel { bug: 0 })
+    let found = sp.try_explore(.{ name: "store_model_sut_guard" })
+    let broken = BrokenStoreSut { state: qmd.store_state.empty(), bug: 8 }
+    let proof = sp.try_conform(found.space, mut broken, .{ name: "store_model_sut_guard" })
+    let verdict = verify.breaks("sut-guard", proof, op: .Some("ingest 0 false"), kind: .Some(verify.FailureKind.ConformDrift))
+    verdict.assert_caught()
+}

@@ -4,6 +4,6 @@ Package {
     src: "src"
     entry: "qmd.main"
     deps: [
-        Dep { name: "qmd", source: .Path { path: ".." }, caps: [.Env, .Fs, .Process, .Stdio] }
+        Dep { name: "qmd", source: .Path { path: ".." }, caps: [.Clock, .Env, .Fs, .Process, .Stdio] }
     ]
 }

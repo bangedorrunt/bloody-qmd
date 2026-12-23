@@ -11,6 +11,9 @@ namespace qmd
 // - `qmd.chunker`      legacy SmartChunker (line/token based)
 // - `qmd.chunk`        smart scored-break-point Chunker, heading paths, prepared chunks
 // - `qmd.search`       Query types, FTS5 query builder, RRF, snippets, validation
+// - `qmd.store_state`  pure store transitions, guard, glob, cosine, cache helpers
+// - `qmd.store_fts`    unicode61+porter tokenizer, FTS5 query parse, BM25, varints
+// - `qmd.store`        bsqlite-backed store: schema, CRUD, FTS/BM25, vectors, ingest
 // - `qmd.formatter`    JSON/CSV/XML/Markdown/Files/CLI output
 // - `qmd.generate`     query-expansion prompt + parsing + TextGenerator seam
 // - `qmd.model`        ModelSpec/URIs/cache paths + pin state machine

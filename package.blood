@@ -6,6 +6,8 @@ Package {
     deps: [
         Dep { name: "yaml", source: .Blood }
         Dep { name: "verify", source: .Blood }
+        Dep { name: "bsqlite", source: .Blood, caps: [.Clock, .Fs, .Stdio] }
+        Dep { name: "fuzzy", source: .Blood }
     ]
     batches: [
         Batch { name: "qmd", include: ["src/"], exclude: ["src/*_tests.blood", "src/**/*_tests.blood"] }

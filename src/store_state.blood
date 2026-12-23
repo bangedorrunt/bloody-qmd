@@ -1,0 +1,960 @@
+namespace qmd.store_state
+
+// Pure in-memory reference model of the store protocol (documents, content,
+// vectors, cache, FTS row set) plus the pure helpers shared with `qmd.store`:
+// deactivation guard, glob matching, cosine similarity, cache freshness and
+// deterministic eviction. `qmd.store` persists the same transitions in SQLite;
+// differential tests bind the two, and `qmd.verify.store_model` conforms this
+// module to an abstract state machine.
+
+/// A chunk embedding ready to persist for a content hash.
+@derive(Eq)
+pub struct ChunkEmbedding {
+    pub char_pos: u64
+    pub embedding: Vec<f32>
+}
+
+pub fn ChunkEmbedding.new(char_pos: u64, embedding: Vec<f32>) -> ChunkEmbedding {
+    ChunkEmbedding { char_pos, embedding: embedding.clone() }
+}
+
+/// Input for inserting or upserting a document row.
+@derive(Eq)
+pub struct NewDocument {
+    pub collection: str
+    pub path: str
+    pub title: str
+    pub hash: str
+    pub created_at: str
+    pub modified_at: str
+    pub context: Option<str> = .None
+}
+
+@derive(Eq)
+pub struct ContentRow {
+    pub hash: str
+    pub doc: str
+    pub abstract: Option<str> = .None
+    pub created_at: str
+}
+
+@derive(Eq)
+pub struct DocRow {
+    pub id: u64
+    pub collection: str
+    pub path: str
+    pub title: str
+    pub hash: str
+    pub created_at: str
+    pub modified_at: str
+    pub active: bool
+    pub deactivated_at: Option<str> = .None
+    pub context: Option<str> = .None
+}
+
+@derive(Eq)
+pub struct VectorMeta {
+    pub hash: str
+    pub seq: u64
+    pub pos: u64
+    pub model: str
+    pub embedded_at: str
+}
+
+@derive(Eq)
+pub struct VectorRow {
+    pub hash_seq: str
+    pub embedding: Vec<u8>
+}
+
+@derive(Eq)
+pub struct CacheRow {
+    pub key: str
+    pub result: str
+    pub created_at: str
+}
+
+@derive(Eq)
+pub struct StoreState {
+    pub content: Vec<ContentRow> = []
+    pub documents: Vec<DocRow> = []
+    pub content_vectors: Vec<VectorMeta> = []
+    pub vectors: Vec<VectorRow> = []
+    pub cache: Vec<CacheRow> = []
+    pub fts_ids: Vec<u64> = []
+    pub next_id: u64 = 1u64
+    pub vectors_table: bool = false
+}
+
+pub fn empty() -> StoreState {
+    StoreState {}
+}
+
+/// Lexicographic byte comparison of two strings (SQLite BINARY collation).
+pub fn str_lt(a: str, b: str) -> bool {
+    let n: u64 = if a.len() < b.len() { a.len() } else { b.len() }
+    let i: u64 = 0
+    while i < n {
+        if a.byte(i) != b.byte(i) {
+            return a.byte(i) < b.byte(i)
+        }
+        i += 1u64
+    }
+    a.len() < b.len()
+}
+
+/// Whether `created_at` is within 24 hours before `now` (RFC 3339 UTC).
+/// Future timestamps and malformed timestamps are stale, matching Rust's
+/// `SystemTime::now().duration_since(parsed)` failure.
+pub fn is_fresh(created_at: str, now: str) -> bool {
+    let parsed: std.time.Timestamp = try { std.time.parse_rfc3339(created_at)? } catch { std.Malformed { .. } => return false }
+    let now_ts: std.time.Timestamp = try { std.time.parse_rfc3339(now)? } catch { std.Malformed { .. } => return false }
+    let d: std.time.Duration = std.time.between(parsed, now_ts)
+    if d < std.time.seconds(0) {
+        return false
+    }
+    d < std.time.seconds(86_400)
+}
+
+/// Deterministic ~1% cache eviction trigger (replaces `fastrand::u8(..) < 3`).
+pub fn cache_should_evict(key: str, result: str, now: str) -> bool {
+    let h: str = qmd.sha256.sha256_str("${key}:${result}:${now}")
+    if h.len() < 2u64 {
+        return false
+    }
+    let hi: u8 = hex_val(h.byte(0))
+    let lo: u8 = hex_val(h.byte(1))
+    (hi * 16u8 + lo) < 3u8
+}
+
+priv fn hex_val(c: u8) -> u8 {
+    if c >= 0x30u8 && c <= 0x39u8 {
+        c - 0x30u8
+    } else if c >= 0x61u8 && c <= 0x66u8 {
+        c - 0x61u8 + 10u8
+    } else if c >= 0x41u8 && c <= 0x46u8 {
+        c - 0x41u8 + 10u8
+    } else {
+        0u8
+    }
+}
+
+/// Deactivation guard: whether ingest must skip deactivating removed files.
+/// Mirrors `ingest_collection`: `prune` forces deactivation; otherwise an empty
+/// scan with active docs, or removing more than `max(1, pre_active / 4)` docs,
+/// is refused.
+pub fn deactivation_skip(pre_active: u64, scanned_count: u64, would_remove: u64, prune: bool) -> bool {
+    if prune {
+        return false
+    }
+    if scanned_count == 0u64 && pre_active > 0u64 {
+        return true
+    }
+    let cliff: u64 = if pre_active / 4u64 > 1u64 { pre_active / 4u64 } else { 1u64 }
+    would_remove > cliff
+}
+
+/// Cosine similarity over f32 vectors, returning 0.0 on length mismatch,
+/// empty input, or a zero norm (matching `qmd::embed::cosine_similarity`).
+pub fn cosine_similarity(a: Vec<f32>, b: Vec<f32>) -> f64 {
+    if a.len() != b.len() || a.len() == 0u64 {
+        return 0.0
+    }
+    let dot: f32 = 0.0
+    let na2: f32 = 0.0
+    let nb2: f32 = 0.0
+    for i in 0..a.len() {
+        let x: f32 = a[i]
+        let y: f32 = b[i]
+        dot += x * y
+        na2 += x * x
+        nb2 += y * y
+    }
+    let na: f32 = std.f32.sqrt(na2)
+    let nb: f32 = std.f32.sqrt(nb2)
+    if na == 0.0 || nb == 0.0 {
+        return 0.0
+    }
+    (dot / (na * nb)).to_f64()
+}
+
+/// Encode f32 values as little-endian bytes (the `vectors_vec.embedding` blob).
+pub fn encode_f32s(v: Vec<f32>) -> Vec<u8> {
+    let out: Vec<u8> = []
+    for x in v {
+        let bits: u32 = std.f32.to_bits(x)
+        out.push((bits & 0xffu32).to_u8())
+        out.push(((bits >> 8u32) & 0xffu32).to_u8())
+        out.push(((bits >> 16u32) & 0xffu32).to_u8())
+        out.push(((bits >> 24u32) & 0xffu32).to_u8())
+    }
+    out
+}
+
+/// Decode little-endian f32 bytes, ignoring a trailing partial word.
+pub fn decode_f32s(bytes: [u8]) -> Vec<f32> {
+    let out: Vec<f32> = []
+    let n: u64 = bytes.len() / 4u64
+    let i: u64 = 0
+    while i < n {
+        let bits: u32 = std.bytes.load_u32_le(bytes, i * 4u64)
+        out.push(std.f32.from_bits(bits))
+        i += 1u64
+    }
+    out
+}
+
+/// Whether a new chunk candidate replaces the current best for a document:
+/// higher similarity, or equal similarity with a smaller chunk position.
+pub fn better_chunk(sim: f64, chunk_pos: u64, prev_score: f64, prev_pos: Option<u64>) -> bool {
+    if sim > prev_score {
+        return true
+    }
+    if sim == prev_score {
+        let pp: u64 = match prev_pos {
+            .Some(p) => p,
+            .None => std.u64.MAX,
+        }
+        return chunk_pos < pp
+    }
+    false
+}
+
+/// Whether a glob pattern is syntactically valid (unclosed or empty classes
+/// and reversed ranges are rejected, matching `glob::Pattern::new`).
+pub fn glob_valid(pattern: str) -> bool {
+    let p: Vec<u32> = []
+    for c in pattern.chars() {
+        let x: u32 = c
+        p.push(x)
+    }
+    let i: u64 = 0
+    while i < p.len() {
+        let c: u32 = p[i]
+        if c == 0x5cu32 {
+            i += 2u64
+            continue
+        }
+        if c == 0x5bu32 {
+            let end: u64 = match glob_class_end(p, i) {
+                .Some(e) => e,
+                .None => return false,
+            }
+            if end == i + 1u64 {
+                return false
+            }
+            i = end + 1u64
+            continue
+        }
+        i += 1u64
+    }
+    true
+}
+
+priv fn glob_class_end(p: Vec<u32>, open: u64) -> Option<u64> {
+    let i: u64 = open + 1u64
+    if i < p.len() && (p[i] == 0x21u32 || p[i] == 0x5eu32) {
+        i += 1u64
+    }
+    if i < p.len() && p[i] == 0x5du32 {
+        i += 1u64
+    }
+    while i < p.len() {
+        if p[i] == 0x5du32 {
+            return .Some(i)
+        }
+        i += 1u64
+    }
+    .None
+}
+
+/// Match a relative path against a glob pattern (`*`, `?`, `[...]`, `\` escape).
+/// `*` matches any sequence including `/`, matching `glob::Pattern::matches`
+/// with its default `require_literal_separator = false`.
+pub fn glob_match(pattern: str, text: str) -> bool {
+    let p: Vec<u32> = []
+    for c in pattern.chars() {
+        let x: u32 = c
+        p.push(x)
+    }
+    let t: Vec<u32> = []
+    for c in text.chars() {
+        let x: u32 = c
+        t.push(x)
+    }
+    let pi: u64 = 0
+    let ti: u64 = 0
+    let star_pi: i64 = -1i64
+    let star_ti: u64 = 0
+    while ti < t.len() {
+        if pi < p.len() && p[pi] == 0x2au32 {
+            while pi < p.len() && p[pi] == 0x2au32 {
+                pi += 1u64
+            }
+            star_pi = pi.to_i64()
+            star_ti = ti
+            continue
+        }
+        if pi < p.len() && glob_atom_matches(p, pi, t[ti]) {
+            pi = glob_atom_end(p, pi)
+            ti += 1u64
+            continue
+        }
+        if star_pi >= 0i64 {
+            star_ti += 1u64
+            ti = star_ti
+            pi = star_pi.to_u64()
+            continue
+        }
+        return false
+    }
+    while pi < p.len() && p[pi] == 0x2au32 {
+        pi += 1u64
+    }
+    pi == p.len()
+}
+
+priv fn glob_atom_end(p: Vec<u32>, pi: u64) -> u64 {
+    let c: u32 = p[pi]
+    if c == 0x5cu32 {
+        return if pi + 1u64 < p.len() { pi + 2u64 } else { pi + 1u64 }
+    }
+    if c == 0x5bu32 {
+        match glob_class_end(p, pi) {
+            .Some(e) => e + 1u64,
+            .None => pi + 1u64,
+        }
+    } else {
+        pi + 1u64
+    }
+}
+
+priv fn glob_atom_matches(p: Vec<u32>, pi: u64, ch: u32) -> bool {
+    let c: u32 = p[pi]
+    if c == 0x3fu32 {
+        return true
+    }
+    if c == 0x5cu32 {
+        if pi + 1u64 < p.len() {
+            return p[pi + 1u64] == ch
+        }
+        return ch == 0x5cu32
+    }
+    if c == 0x5bu32 {
+        return glob_class_matches(p, pi, ch)
+    }
+    c == ch
+}
+
+priv fn glob_class_matches(p: Vec<u32>, open: u64, ch: u32) -> bool {
+    let end: u64 = match glob_class_end(p, open) {
+        .Some(e) => e,
+        .None => return false,
+    }
+    let i: u64 = open + 1u64
+    let negate: bool = i < end && (p[i] == 0x21u32 || p[i] == 0x5eu32)
+    if negate {
+        i += 1u64
+    }
+    let hit: bool = false
+    while i < end {
+        if i + 2u64 < end && p[i + 1u64] == 0x2du32 {
+            if ch >= p[i] && ch <= p[i + 2u64] {
+                hit = true
+            }
+            i += 3u64
+        } else {
+            if ch == p[i] {
+                hit = true
+            }
+            i += 1u64
+        }
+    }
+    if negate { !hit } else { hit }
+}
+
+// ─── Pure store transitions ─────────────────────────────────────────────────
+
+pub fn content_index(s: StoreState, hash: str) -> Option<u64> {
+    let i: u64 = 0
+    while i < s.content.len() {
+        if s.content[i].hash == hash {
+            return .Some(i)
+        }
+        i += 1u64
+    }
+    .None
+}
+
+pub fn doc_index(s: StoreState, collection: str, path: str) -> Option<u64> {
+    let i: u64 = 0
+    while i < s.documents.len() {
+        let d = s.documents[i]
+        if d.collection == collection && d.path == path {
+            return .Some(i)
+        }
+        i += 1u64
+    }
+    .None
+}
+
+pub fn doc_index_by_id(s: StoreState, id: u64) -> Option<u64> {
+    let i: u64 = 0
+    while i < s.documents.len() {
+        if s.documents[i].id == id {
+            return .Some(i)
+        }
+        i += 1u64
+    }
+    .None
+}
+
+pub fn find_active_document(s: StoreState, collection: str, path: str) -> Option<DocRow> {
+    match doc_index(s, collection, path) {
+        .Some(i) => {
+            let d = s.documents[i]
+            if d.active { .Some(d.clone()) } else { .None }
+        },
+        .None => .None,
+    }
+}
+
+pub fn insert_content(mut s: StoreState, hash: str, doc: str, gist: Option<str>, created_at: str) {
+    match content_index(s, hash) {
+        .Some(i) => {
+            s.content[i].abstract = gist.clone()
+        },
+        .None => {
+            s.content.push(ContentRow { hash: hash.clone(), doc: doc.clone(), abstract: gist.clone(), created_at: created_at.clone() })
+        },
+    }
+}
+
+pub fn insert_document(mut s: StoreState, doc: NewDocument) {
+    match doc_index(s, doc.collection, doc.path) {
+        .Some(i) => {
+            s.documents[i].title = doc.title.clone()
+            s.documents[i].hash = doc.hash.clone()
+            s.documents[i].modified_at = doc.modified_at.clone()
+            s.documents[i].active = true
+            s.documents[i].deactivated_at = .None
+            s.documents[i].context = doc.context.clone()
+            let id: u64 = s.documents[i].id
+            fts_add(mut s, id)
+        },
+        .None => {
+            let id: u64 = s.next_id
+            s.next_id += 1u64
+            s.documents.push(DocRow {
+                id,
+                collection: doc.collection.clone(),
+                path: doc.path.clone(),
+                title: doc.title.clone(),
+                hash: doc.hash.clone(),
+                created_at: doc.created_at.clone(),
+                modified_at: doc.modified_at.clone(),
+                active: true,
+                deactivated_at: .None,
+                context: doc.context.clone(),
+            })
+            fts_add(mut s, id)
+        },
+    }
+}
+
+pub fn update_document(
+    mut s: StoreState,
+    id: u64,
+    title: str,
+    hash: str,
+    modified_at: str,
+    context: Option<str>,
+) {
+    match doc_index_by_id(s, id) {
+        .Some(i) => {
+            s.documents[i].title = title.clone()
+            s.documents[i].hash = hash.clone()
+            s.documents[i].modified_at = modified_at.clone()
+            s.documents[i].context = context.clone()
+            if s.documents[i].active {
+                fts_add(mut s, id)
+            }
+        },
+        .None => (),
+    }
+}
+
+pub fn deactivate_document_at(mut s: StoreState, collection: str, path: str, ts: str) {
+    let i: u64 = 0
+    while i < s.documents.len() {
+        let d = s.documents[i]
+        if d.collection == collection && d.path == path {
+            s.documents[i].active = false
+            s.documents[i].deactivated_at = .Some(ts.clone())
+            let id: u64 = s.documents[i].id
+            fts_remove(mut s, id)
+        }
+        i += 1u64
+    }
+}
+
+pub fn purge_inactive_older_than(mut s: StoreState, cutoff: str) -> u64 {
+    let kept: Vec<DocRow> = []
+    let removed_ids: Vec<u64> = []
+    let removed: u64 = 0
+    let i: u64 = 0
+    while i < s.documents.len() {
+        let d: DocRow = s.documents[i].clone()
+        let drop: bool = !d.active
+            && match d.deactivated_at {
+                .Some(ts) => str_lt(ts, cutoff),
+                .None => false,
+            }
+        if drop {
+            removed += 1u64
+            removed_ids.push(d.id)
+        } else {
+            kept.push(d)
+        }
+        i += 1u64
+    }
+    s.documents = kept
+    for id in removed_ids {
+        fts_remove(mut s, id)
+    }
+    removed
+}
+
+pub fn delete_inactive_documents(mut s: StoreState) -> u64 {
+    let kept: Vec<DocRow> = []
+    let removed_ids: Vec<u64> = []
+    let removed: u64 = 0
+    let i: u64 = 0
+    while i < s.documents.len() {
+        let d: DocRow = s.documents[i].clone()
+        if d.active {
+            kept.push(d)
+        } else {
+            removed += 1u64
+            removed_ids.push(d.id)
+        }
+        i += 1u64
+    }
+    s.documents = kept
+    for id in removed_ids {
+        fts_remove(mut s, id)
+    }
+    removed
+}
+
+pub fn cleanup_orphaned_content(mut s: StoreState) -> u64 {
+    let kept: Vec<ContentRow> = []
+    let removed: u64 = 0
+    let i: u64 = 0
+    while i < s.content.len() {
+        let c: ContentRow = s.content[i].clone()
+        let referenced: bool = hash_referenced(s, c.hash)
+        if referenced {
+            kept.push(c)
+        } else {
+            removed += 1u64
+        }
+        i += 1u64
+    }
+    s.content = kept
+    removed
+}
+
+pub fn cleanup_orphaned_vectors(mut s: StoreState) -> u64 {
+    let orphan_seqs: Vec<str> = []
+    let kept_meta: Vec<VectorMeta> = []
+    let removed: u64 = 0
+    let i: u64 = 0
+    while i < s.content_vectors.len() {
+        let m: VectorMeta = s.content_vectors[i].clone()
+        if hash_referenced(s, m.hash) {
+            kept_meta.push(m)
+        } else {
+            orphan_seqs.push("${m.hash}_${m.seq}")
+            removed += 1u64
+        }
+        i += 1u64
+    }
+    let kept_vecs: Vec<VectorRow> = []
+    let j: u64 = 0
+    while j < s.vectors.len() {
+        let v: VectorRow = s.vectors[j].clone()
+        if !str_in_vec(orphan_seqs, v.hash_seq) {
+            kept_vecs.push(v)
+        }
+        j += 1u64
+    }
+    s.content_vectors = kept_meta
+    s.vectors = kept_vecs
+    removed
+}
+
+pub fn remove_collection_documents(mut s: StoreState, name: str) -> (u64, u64) {
+    let doc_count: u64 = 0
+    let removed_ids: Vec<u64> = []
+    let kept: Vec<DocRow> = []
+    let i: u64 = 0
+    while i < s.documents.len() {
+        let d: DocRow = s.documents[i].clone()
+        if d.collection == name {
+            doc_count += 1u64
+            removed_ids.push(d.id)
+        } else {
+            kept.push(d)
+        }
+        i += 1u64
+    }
+    s.documents = kept
+    for id in removed_ids {
+        fts_remove(mut s, id)
+    }
+    let cleaned: u64 = cleanup_orphaned_content(mut s)
+    (doc_count, cleaned)
+}
+
+pub fn rename_collection_documents(mut s: StoreState, old_name: str, new_name: str) {
+    let i: u64 = 0
+    while i < s.documents.len() {
+        if s.documents[i].collection == old_name {
+            s.documents[i].collection = new_name.clone()
+        }
+        i += 1u64
+    }
+}
+
+pub fn ensure_vector_table(mut s: StoreState, _dimensions: u64) {
+    s.vectors_table = true
+}
+
+pub fn insert_embedding(
+    mut s: StoreState,
+    hash: str,
+    seq: u64,
+    pos: u64,
+    embedding: Vec<f32>,
+    model: str,
+    embedded_at: str,
+) {
+    s.vectors_table = true
+    let meta: VectorMeta = VectorMeta { hash: hash.clone(), seq, pos, model: model.clone(), embedded_at: embedded_at.clone() }
+    let replaced: bool = false
+    let i: u64 = 0
+    while i < s.content_vectors.len() {
+        if s.content_vectors[i].hash == hash && s.content_vectors[i].seq == seq {
+            s.content_vectors[i] = meta.clone()
+            replaced = true
+            break
+        }
+        i += 1u64
+    }
+    if !replaced {
+        s.content_vectors.push(meta)
+    }
+    let hash_seq: str = "${hash}_${seq}"
+    let bytes: Vec<u8> = encode_f32s(embedding)
+    let row: VectorRow = VectorRow { hash_seq: hash_seq.clone(), embedding: bytes }
+    let vreplaced: bool = false
+    let j: u64 = 0
+    while j < s.vectors.len() {
+        if s.vectors[j].hash_seq == hash_seq {
+            s.vectors[j] = row.clone()
+            vreplaced = true
+            break
+        }
+        j += 1u64
+    }
+    if !vreplaced {
+        s.vectors.push(row)
+    }
+}
+
+pub fn replace_embeddings_for_hash(
+    mut s: StoreState,
+    hash: str,
+    chunks: Vec<ChunkEmbedding>,
+    model: str,
+    embedded_at: str,
+) fails { qmd.error.Error } {
+    if chunks.len() > 0u64 {
+        let dims: u64 = chunks[0].embedding.len()
+        if dims == 0u64 {
+            fail qmd.error.Error.Model("empty chunk embedding vector")
+        }
+        for ch in chunks {
+            if ch.embedding.len() != dims {
+                fail qmd.error.Error.Model("mismatched chunk embedding dimensions: expected ${dims}, got ${ch.embedding.len()}")
+            }
+        }
+        ensure_vector_table(mut s, dims)
+    }
+    let prefix: str = "${hash}_"
+    let kept_vecs: Vec<VectorRow> = []
+    let i: u64 = 0
+    while i < s.vectors.len() {
+        let v: VectorRow = s.vectors[i].clone()
+        if !(v.hash_seq.starts_with(prefix) && v.hash_seq.len() > prefix.len()) {
+            kept_vecs.push(v)
+        }
+        i += 1u64
+    }
+    s.vectors = kept_vecs
+    let kept_meta: Vec<VectorMeta> = []
+    let j: u64 = 0
+    while j < s.content_vectors.len() {
+        let m: VectorMeta = s.content_vectors[j].clone()
+        if m.hash != hash {
+            kept_meta.push(m)
+        }
+        j += 1u64
+    }
+    s.content_vectors = kept_meta
+    let seq: u64 = 0
+    for ch in chunks {
+        insert_embedding(mut s, hash, seq, ch.char_pos, ch.embedding, model, embedded_at)
+        seq += 1u64
+    }
+}
+
+pub fn clear_embeddings(mut s: StoreState) -> u64 {
+    let n: u64 = s.content_vectors.len()
+    s.content_vectors = []
+    s.vectors = []
+    n
+}
+
+pub fn has_vectors(s: StoreState) -> bool {
+    s.vectors_table && s.content_vectors.len() > 0u64
+}
+
+pub fn cache_get_at(mut s: StoreState, key: str, now: str) -> Option<str> {
+    let i: u64 = 0
+    while i < s.cache.len() {
+        if s.cache[i].key == key {
+            let row = s.cache[i]
+            if is_fresh(row.created_at, now) {
+                return .Some(row.result.clone())
+            }
+            let kept: Vec<CacheRow> = []
+            let j: u64 = 0
+            while j < s.cache.len() {
+                if j != i {
+                    kept.push(s.cache[j].clone())
+                }
+                j += 1u64
+            }
+            s.cache = kept
+            return .None
+        }
+        i += 1u64
+    }
+    .None
+}
+
+pub fn cache_set_at(mut s: StoreState, key: str, result: str, now: str) {
+    let row: CacheRow = CacheRow { key: key.clone(), result: result.clone(), created_at: now.clone() }
+    let replaced: bool = false
+    let i: u64 = 0
+    while i < s.cache.len() {
+        if s.cache[i].key == key {
+            s.cache[i] = row.clone()
+            replaced = true
+            break
+        }
+        i += 1u64
+    }
+    if !replaced {
+        s.cache.push(row)
+    }
+    if cache_should_evict(key, result, now) && s.cache.len() > 1000u64 {
+        let kept: Vec<CacheRow> = []
+        let sorted: Vec<CacheRow> = s.cache.clone()
+        sorted.sort_by({ (a: CacheRow, b: CacheRow) -> Ordering => {
+            if a.created_at > b.created_at { .Less } else if a.created_at < b.created_at { .Greater } else { .Equal }
+        } })
+        let limit: u64 = if sorted.len() < 1000u64 { sorted.len() } else { 1000u64 }
+        let j: u64 = 0
+        while j < limit {
+            kept.push(sorted[j].clone())
+            j += 1u64
+        }
+        s.cache = kept
+    }
+}
+
+pub fn clear_cache(mut s: StoreState) -> u64 {
+    let n: u64 = s.cache.len()
+    s.cache = []
+    n
+}
+
+pub fn vacuum_at(mut s: StoreState, now: str) -> u64 {
+    let now_ts: std.time.Timestamp = try { std.time.parse_rfc3339(now)? } catch { std.Malformed { .. } => return 0u64 }
+    let cutoff_ts: std.time.Timestamp = try { std.time.add(now_ts, std.time.seconds(-86_400))? } catch { std.Overflow { .. } => return 0u64 }
+    let cutoff: str = std.time.format_rfc3339(cutoff_ts)
+    let kept: Vec<CacheRow> = []
+    let removed: u64 = 0
+    let i: u64 = 0
+    while i < s.cache.len() {
+        let row: CacheRow = s.cache[i].clone()
+        if str_lt(row.created_at, cutoff) {
+            removed += 1u64
+        } else {
+            kept.push(row)
+        }
+        i += 1u64
+    }
+    s.cache = kept
+    removed
+}
+
+/// Pure ingest deactivation pass: deactivate active docs in `collection` whose
+/// path is not in `scanned_paths`, unless the guard refuses. Returns removed.
+pub fn ingest_scan(
+    mut s: StoreState,
+    collection: str,
+    scanned_paths: Vec<str>,
+    prune: bool,
+    now: str,
+) -> u64 {
+    let active_paths: Vec<str> = []
+    let i: u64 = 0
+    while i < s.documents.len() {
+        let d: DocRow = s.documents[i].clone()
+        if d.collection == collection && d.active {
+            active_paths.push(d.path)
+        }
+        i += 1u64
+    }
+    let pre_active: u64 = active_paths.len()
+    let to_deactivate: Vec<str> = []
+    for p in active_paths {
+        if !str_in_vec(scanned_paths, p) {
+            to_deactivate.push(p.clone())
+        }
+    }
+    let would_remove: u64 = to_deactivate.len()
+    if deactivation_skip(pre_active, scanned_paths.len(), would_remove, prune) {
+        return 0u64
+    }
+    let removed: u64 = 0
+    for p in to_deactivate {
+        deactivate_document_at(mut s, collection, p, now)
+        removed += 1u64
+    }
+    removed
+}
+
+/// Structural invariants of a store state: every document hash has content,
+/// FTS row ids equal active document ids, vector metadata and vector rows
+/// agree one-to-one, and keys are unique.
+pub fn state_consistent(s: StoreState) -> bool {
+    let i: u64 = 0
+    while i < s.documents.len() {
+        let d: DocRow = s.documents[i].clone()
+        if content_index(s, d.hash) is .None {
+            return false
+        }
+        i += 1u64
+    }
+    let active_ids: Vec<u64> = []
+    let j: u64 = 0
+    while j < s.documents.len() {
+        let d: DocRow = s.documents[j].clone()
+        if d.active {
+            active_ids.push(d.id)
+        }
+        j += 1u64
+    }
+    if active_ids.len() != s.fts_ids.len() {
+        return false
+    }
+    for id in active_ids {
+        if !u64_in_vec(s.fts_ids, id) {
+            return false
+        }
+    }
+    for id in s.fts_ids {
+        if !u64_in_vec(active_ids, id) {
+            return false
+        }
+    }
+    for m in s.content_vectors {
+        let hs: str = "${m.hash}_${m.seq}"
+        let found: bool = for v in s.vectors {
+            if v.hash_seq == hs {
+                break true
+            }
+        } else {
+            false
+        }
+        if !found {
+            return false
+        }
+    }
+    for v in s.vectors {
+        let found: bool = for m in s.content_vectors {
+            if "${m.hash}_${m.seq}" == v.hash_seq {
+                break true
+            }
+        } else {
+            false
+        }
+        if !found {
+            return false
+        }
+    }
+    true
+}
+
+pub fn hash_referenced(s: StoreState, hash: str) -> bool {
+    let i: u64 = 0
+    while i < s.documents.len() {
+        if s.documents[i].hash == hash {
+            return true
+        }
+        i += 1u64
+    }
+    false
+}
+
+priv fn str_in_vec(v: Vec<str>, needle: str) -> bool {
+    for x in v {
+        if x == needle {
+            return true
+        }
+    }
+    false
+}
+
+pub fn u64_in_vec(v: Vec<u64>, needle: u64) -> bool {
+    for x in v {
+        if x == needle {
+            return true
+        }
+    }
+    false
+}
+
+priv fn fts_add(mut s: StoreState, id: u64) {
+    if !u64_in_vec(s.fts_ids, id) {
+        s.fts_ids.push(id)
+    }
+}
+
+priv fn fts_remove(mut s: StoreState, id: u64) {
+    let kept: Vec<u64> = []
+    let i: u64 = 0
+    while i < s.fts_ids.len() {
+        let x: u64 = s.fts_ids[i]
+        if x != id {
+            kept.push(x)
+        }
+        i += 1u64
+    }
+    s.fts_ids = kept
+}

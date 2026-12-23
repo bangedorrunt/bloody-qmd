@@ -1,0 +1,153 @@
+namespace qmd.store_state_tests
+
+test "store_state: glob validation and matching" {
+    assert qmd.store_state.glob_valid("**/*.md")
+    assert qmd.store_state.glob_valid("a?c")
+    assert qmd.store_state.glob_valid("[a-c]x")
+    assert qmd.store_state.glob_valid("[!a-c]x")
+    assert qmd.store_state.glob_valid("a\\*b")
+    assert !qmd.store_state.glob_valid("[abc")
+    assert !qmd.store_state.glob_valid("[]")
+    assert qmd.store_state.glob_match("*.md", "a.md")
+    assert qmd.store_state.glob_match("*.md", "a/b.md")
+    assert !qmd.store_state.glob_match("*.md", "a.txt")
+    assert qmd.store_state.glob_match("a?c", "abc")
+    assert !qmd.store_state.glob_match("a?c", "ac")
+    assert qmd.store_state.glob_match("[a-c]x", "bx")
+    assert !qmd.store_state.glob_match("[a-c]x", "dx")
+    assert qmd.store_state.glob_match("[!a-c]x", "dx")
+    assert qmd.store_state.glob_match("a\\*b", "a*b")
+    assert qmd.store_state.glob_match("**/*.md", "docs/a.md")
+}
+
+test "store_state: cosine similarity and f32 encoding" {
+    assert qmd.store_state.cosine_similarity([1.0f32, 0.0f32], [1.0f32, 0.0f32]) > 0.999999
+    assert qmd.store_state.cosine_similarity([1.0f32, 0.0f32], [0.0f32, 1.0f32]) == 0.0
+    assert qmd.store_state.cosine_similarity([1.0f32], [1.0f32, 0.0f32]) == 0.0
+    assert qmd.store_state.cosine_similarity([], []) == 0.0
+    assert qmd.store_state.cosine_similarity([0.0f32, 0.0f32], [1.0f32, 0.0f32]) == 0.0
+    let bytes = qmd.store_state.encode_f32s([1.5f32, -2.0f32])
+    assert bytes.len() == 8u64
+    let back = qmd.store_state.decode_f32s(bytes)
+    assert back.len() == 2u64
+    assert back[0] == 1.5f32
+    assert back[1] == -2.0f32
+    let partial = qmd.store_state.decode_f32s([0x00u8, 0x00u8, 0x80u8, 0x3fu8, 0x01u8])
+    assert partial.len() == 1u64
+    assert partial[0] == 1.0f32
+}
+
+test "store_state: cache freshness and deterministic eviction" {
+    assert qmd.store_state.is_fresh("2026-01-01T00:00:00Z", "2026-01-01T12:00:00Z")
+    assert !qmd.store_state.is_fresh("2026-01-01T00:00:00Z", "2026-01-02T00:00:00Z")
+    assert !qmd.store_state.is_fresh("2026-01-02T00:00:00Z", "2026-01-01T00:00:00Z")
+    assert !qmd.store_state.is_fresh("not-a-date", "2026-01-01T00:00:00Z")
+    let hits: u64 = 0
+    let i: u64 = 0
+    while i < 1000u64 {
+        if qmd.store_state.cache_should_evict("k${i}", "r", "2026-01-01T00:00:00Z") {
+            hits += 1u64
+        }
+        i += 1u64
+    }
+    assert hits > 0u64
+    assert hits < 100u64
+    assert qmd.store_state.cache_should_evict("k1", "r", "2026-01-01T00:00:00Z") == qmd.store_state.cache_should_evict("k1", "r", "2026-01-01T00:00:00Z")
+}
+
+test "store_state: deactivation guard boundaries" {
+    assert !qmd.store_state.deactivation_skip(4u64, 4u64, 0u64, false)
+    assert qmd.store_state.deactivation_skip(4u64, 0u64, 4u64, false)
+    assert qmd.store_state.deactivation_skip(4u64, 2u64, 2u64, false)
+    assert !qmd.store_state.deactivation_skip(4u64, 3u64, 1u64, false)
+    assert !qmd.store_state.deactivation_skip(4u64, 0u64, 4u64, true)
+    assert !qmd.store_state.deactivation_skip(0u64, 0u64, 0u64, false)
+    assert qmd.store_state.deactivation_skip(8u64, 5u64, 3u64, false)
+    assert !qmd.store_state.deactivation_skip(8u64, 6u64, 2u64, false)
+}
+
+test "store_state: transitions preserve content, vectors, cache and FTS invariants" {
+    let s = qmd.store_state.empty()
+    qmd.store_state.insert_content(mut s, "h0", "body0", .Some("g0"), "2026-01-01T00:00:00Z")
+    qmd.store_state.insert_content(mut s, "h1", "body1", .None, "2026-01-01T00:00:00Z")
+    qmd.store_state.insert_document(mut s, qmd.store_state.NewDocument { collection: "c", path: "a.md", title: "A", hash: "h0", created_at: "2026-01-01T00:00:00Z", modified_at: "2026-01-01T00:00:00Z" })
+    qmd.store_state.insert_document(mut s, qmd.store_state.NewDocument { collection: "c", path: "b.md", title: "B", hash: "h1", created_at: "2026-01-01T00:00:00Z", modified_at: "2026-01-01T00:00:00Z" })
+    assert qmd.store_state.state_consistent(s)
+    qmd.store_state.deactivate_document_at(mut s, "c", "a.md", "2026-01-01T00:00:00Z")
+    assert qmd.store_state.state_consistent(s)
+    assert qmd.store_state.cleanup_orphaned_content(mut s) == 0u64
+    assert qmd.store_state.purge_inactive_older_than(mut s, "2026-01-02T00:00:00Z") == 1u64
+    assert qmd.store_state.cleanup_orphaned_content(mut s) == 1u64
+    assert qmd.store_state.content_index(s, "h0") is .None
+    assert qmd.store_state.content_index(s, "h1") is .Some(0u64)
+    assert qmd.store_state.state_consistent(s)
+    let chunks: Vec<qmd.store_state.ChunkEmbedding> = [
+        qmd.store_state.ChunkEmbedding.new(0u64, [1.0f32, 0.0f32]),
+        qmd.store_state.ChunkEmbedding.new(4u64, [0.0f32, 1.0f32]),
+    ]
+    qmd.store_state.replace_embeddings_for_hash(mut s, "h1", chunks, "m", "2026-01-01T00:00:00Z")?
+    assert qmd.store_state.has_vectors(s)
+    assert qmd.store_state.state_consistent(s)
+    let one: Vec<qmd.store_state.ChunkEmbedding> = [qmd.store_state.ChunkEmbedding.new(0u64, [1.0f32, 0.0f32])]
+    qmd.store_state.replace_embeddings_for_hash(mut s, "h1", one, "m", "2026-01-01T00:00:01Z")?
+    assert s.content_vectors.len() == 1u64
+    assert s.vectors.len() == 1u64
+    assert qmd.store_state.state_consistent(s)
+    let bad: Vec<qmd.store_state.ChunkEmbedding> = [qmd.store_state.ChunkEmbedding.new(0u64, [])]
+    let r = try qmd.store_state.replace_embeddings_for_hash(mut s, "h1", bad, "m", "2026-01-01T00:00:02Z")
+    assert r is .Err
+    assert s.content_vectors.len() == 1u64
+    qmd.store_state.cache_set_at(mut s, "k", "v", "2026-01-01T00:00:00Z")
+    assert qmd.store_state.cache_get_at(mut s, "k", "2026-01-01T12:00:00Z") == .Some("v")
+    assert qmd.store_state.cache_get_at(mut s, "k", "2026-01-03T00:00:00Z") == .None
+    qmd.store_state.cache_set_at(mut s, "old", "v", "2026-01-01T00:00:00Z")
+    assert qmd.store_state.vacuum_at(mut s, "2026-01-03T00:00:00Z") == 1u64
+    assert qmd.store_state.clear_embeddings(mut s) == 1u64
+    assert !qmd.store_state.has_vectors(s)
+    assert qmd.store_state.state_consistent(s)
+}
+
+test "store_state: ingest_scan applies the guard and prune" {
+    let s = qmd.store_state.empty()
+    qmd.store_state.insert_content(mut s, "h0", "body0", .None, "2026-01-01T00:00:00Z")
+    qmd.store_state.insert_document(mut s, qmd.store_state.NewDocument { collection: "c", path: "a.md", title: "A", hash: "h0", created_at: "2026-01-01T00:00:00Z", modified_at: "2026-01-01T00:00:00Z" })
+    qmd.store_state.insert_document(mut s, qmd.store_state.NewDocument { collection: "c", path: "b.md", title: "B", hash: "h0", created_at: "2026-01-01T00:00:00Z", modified_at: "2026-01-01T00:00:00Z" })
+    assert qmd.store_state.ingest_scan(mut s, "c", [], false, "2026-01-02T00:00:00Z") == 0u64
+    assert qmd.store_state.ingest_scan(mut s, "c", ["a.md"], false, "2026-01-02T00:00:00Z") == 1u64
+    assert qmd.store_state.state_consistent(s)
+    qmd.store_state.insert_document(mut s, qmd.store_state.NewDocument { collection: "c", path: "b.md", title: "B", hash: "h0", created_at: "2026-01-01T00:00:00Z", modified_at: "2026-01-01T00:00:00Z" })
+    assert qmd.store_state.ingest_scan(mut s, "c", [], true, "2026-01-02T00:00:00Z") == 2u64
+    assert qmd.store_state.state_consistent(s)
+}
+
+test "store_state: differential against the SQLite store" {
+    provide { std.sys.MemFs } {
+        let store = qmd.store.Store.open_path_with("/diff.sqlite", qmd.collections.Config {}, 0u64)?
+        defer qmd.store.Store.close(move store)
+        let s = qmd.store_state.empty()
+        qmd.store.Store.insert_content(mut store, "h0", "body0", .Some("g0"), "2026-01-01T00:00:00Z")?
+        qmd.store_state.insert_content(mut s, "h0", "body0", .Some("g0"), "2026-01-01T00:00:00Z")
+        qmd.store.Store.insert_content(mut store, "h1", "body1", .None, "2026-01-01T00:00:00Z")?
+        qmd.store_state.insert_content(mut s, "h1", "body1", .None, "2026-01-01T00:00:00Z")
+        qmd.store.Store.insert_document(mut store, qmd.store.NewDocument { collection: "c", path: "a.md", title: "A", hash: "h0", created_at: "2026-01-01T00:00:00Z", modified_at: "2026-01-01T00:00:00Z" })?
+        qmd.store_state.insert_document(mut s, qmd.store_state.NewDocument { collection: "c", path: "a.md", title: "A", hash: "h0", created_at: "2026-01-01T00:00:00Z", modified_at: "2026-01-01T00:00:00Z" })
+        qmd.store.Store.insert_document(mut store, qmd.store.NewDocument { collection: "c", path: "b.md", title: "B", hash: "h1", created_at: "2026-01-01T00:00:00Z", modified_at: "2026-01-01T00:00:00Z" })?
+        qmd.store_state.insert_document(mut s, qmd.store_state.NewDocument { collection: "c", path: "b.md", title: "B", hash: "h1", created_at: "2026-01-01T00:00:00Z", modified_at: "2026-01-01T00:00:00Z" })
+        qmd.store.Store.deactivate_document_at(mut store, "c", "a.md", "2026-01-01T00:00:00Z")?
+        qmd.store_state.deactivate_document_at(mut s, "c", "a.md", "2026-01-01T00:00:00Z")
+        assert qmd.store.Store.purge_inactive_older_than(mut store, "2026-01-02T00:00:00Z")? == qmd.store_state.purge_inactive_older_than(mut s, "2026-01-02T00:00:00Z")
+        assert qmd.store.Store.cleanup_orphaned_content(mut store)? == qmd.store_state.cleanup_orphaned_content(mut s)
+        assert qmd.store.Store.content_exists(mut store, "h0")? == (qmd.store_state.content_index(s, "h0") is .Some(_))
+        assert qmd.store.Store.content_exists(mut store, "h1")? == (qmd.store_state.content_index(s, "h1") is .Some(_))
+        let chunks: Vec<qmd.store.ChunkEmbedding> = [qmd.store.ChunkEmbedding.new(0u64, [1.0f32, 0.0f32])]
+        qmd.store.Store.replace_embeddings_for_hash(mut store, "h1", chunks, "m", "2026-01-01T00:00:00Z")?
+        let schunks: Vec<qmd.store_state.ChunkEmbedding> = [qmd.store_state.ChunkEmbedding.new(0u64, [1.0f32, 0.0f32])]
+        qmd.store_state.replace_embeddings_for_hash(mut s, "h1", schunks, "m", "2026-01-01T00:00:00Z")?
+        assert qmd.store.Store.has_vectors(mut store)? == qmd.store_state.has_vectors(s)
+        qmd.store.Store.cache_set_at(mut store, "k", "v", "2026-01-01T00:00:00Z")?
+        qmd.store_state.cache_set_at(mut s, "k", "v", "2026-01-01T00:00:00Z")
+        assert qmd.store.Store.cache_get_at(mut store, "k", "2026-01-01T12:00:00Z")? == qmd.store_state.cache_get_at(mut s, "k", "2026-01-01T12:00:00Z")
+        assert qmd.store.Store.cache_get_at(mut store, "k", "2026-01-03T00:00:00Z")? == qmd.store_state.cache_get_at(mut s, "k", "2026-01-03T00:00:00Z")
+        assert qmd.store_state.state_consistent(s)
+    }
+}

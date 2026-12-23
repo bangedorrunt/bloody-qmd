@@ -1,0 +1,848 @@
+namespace qmd.store_fts
+
+// Pure FTS5 support for the store: the unicode61 (remove_diacritics=1) + porter
+// tokenizer and BM25 scoring that mirror SQLite FTS5 (as implemented by
+// pkg/bsqlite) so term frequencies and document lengths match the FTS5 index.
+// The tokenizer tables and Porter stemmer are ported from SQLite FTS5's
+// fts5_tokenize.c via pkg/bsqlite (same algorithm and tables).
+
+pub const TOKEN_PREFIX: u8 = 0x30u8
+
+priv const FTS_MAX_TOKEN_BYTES: u64 = 32_768u64
+priv const FTS_PORTER_MAX_TOKEN: u64 = 64u64
+
+priv const FTS_SEP_RANGES: [u32; 407] = [
+    0x00080029u32, 0x000ab006u32, 0x000b4000u32, 0x000b6002u32, 0x000bb000u32, 0x000bf000u32, 0x000d7000u32, 0x000f7000u32,
+    0x002c2003u32, 0x002d200du32, 0x002e5006u32, 0x002ed000u32, 0x002ef010u32, 0x00305000u32, 0x0030d001u32, 0x00310000u32,
+    0x00312008u32, 0x0031c006u32, 0x00329003u32, 0x0032f000u32, 0x0033203du32, 0x00375000u32, 0x0037e000u32, 0x00384001u32,
+    0x00387000u32, 0x003f6000u32, 0x00482007u32, 0x0055a005u32, 0x00589001u32, 0x0058f000u32, 0x00591036u32, 0x005f3001u32,
+    0x00600004u32, 0x00606015u32, 0x0061e001u32, 0x0064b014u32, 0x0066a003u32, 0x00670000u32, 0x006d4000u32, 0x006d600eu32,
+    0x006e7006u32, 0x006fd001u32, 0x0070000du32, 0x0070f000u32, 0x00711000u32, 0x0073001au32, 0x007a600au32, 0x007eb008u32,
+    0x007f6003u32, 0x00816003u32, 0x0081b008u32, 0x00825002u32, 0x00829004u32, 0x0083000eu32, 0x00859002u32, 0x0085e000u32,
+    0x008e401au32, 0x00900003u32, 0x0093a002u32, 0x0093e011u32, 0x00951006u32, 0x00962003u32, 0x00970000u32, 0x00981002u32,
+    0x009bc000u32, 0x009be006u32, 0x009c7001u32, 0x009cb002u32, 0x009d7000u32, 0x009e2001u32, 0x009f2001u32, 0x009fa001u32,
+    0x00a01002u32, 0x00a3c000u32, 0x00a3e004u32, 0x00a47001u32, 0x00a4b002u32, 0x00a51000u32, 0x00a70001u32, 0x00a75000u32,
+    0x00a81002u32, 0x00abc000u32, 0x00abe007u32, 0x00ac7002u32, 0x00acb002u32, 0x00ae2001u32, 0x00af0001u32, 0x00b01002u32,
+    0x00b3c000u32, 0x00b3e006u32, 0x00b47001u32, 0x00b4b002u32, 0x00b56001u32, 0x00b62001u32, 0x00b70000u32, 0x00b82000u32,
+    0x00bbe004u32, 0x00bc6002u32, 0x00bca003u32, 0x00bd7000u32, 0x00bf3007u32, 0x00c01002u32, 0x00c3e006u32, 0x00c46002u32,
+    0x00c4a003u32, 0x00c55001u32, 0x00c62001u32, 0x00c7f000u32, 0x00c82001u32, 0x00cbc000u32, 0x00cbe006u32, 0x00cc6002u32,
+    0x00cca003u32, 0x00cd5001u32, 0x00ce2001u32, 0x00d02001u32, 0x00d3e006u32, 0x00d46002u32, 0x00d4a003u32, 0x00d57000u32,
+    0x00d62001u32, 0x00d79000u32, 0x00d82001u32, 0x00dca000u32, 0x00dcf005u32, 0x00dd6000u32, 0x00dd8007u32, 0x00df2002u32,
+    0x00e31000u32, 0x00e34006u32, 0x00e3f000u32, 0x00e47008u32, 0x00e5a001u32, 0x00eb1000u32, 0x00eb4005u32, 0x00ebb001u32,
+    0x00ec8005u32, 0x00f0101eu32, 0x00f3400bu32, 0x00f71016u32, 0x00f8d00au32, 0x00f99023u32, 0x00fbe00eu32, 0x00fce00cu32,
+    0x0102b013u32, 0x0104a005u32, 0x01056003u32, 0x0105e002u32, 0x01062002u32, 0x01067006u32, 0x01071003u32, 0x0108200bu32,
+    0x0108f000u32, 0x0109a005u32, 0x010fb000u32, 0x0135d00bu32, 0x01390009u32, 0x01400000u32, 0x0166d001u32, 0x01680000u32,
+    0x0169b001u32, 0x016eb002u32, 0x01712002u32, 0x01732004u32, 0x01752001u32, 0x01772001u32, 0x017b4022u32, 0x017d8003u32,
+    0x017dd000u32, 0x0180000eu32, 0x018a9000u32, 0x0192000bu32, 0x0193000bu32, 0x01940000u32, 0x01944001u32, 0x019b0010u32,
+    0x019c8001u32, 0x019de021u32, 0x01a17004u32, 0x01a1e001u32, 0x01a55009u32, 0x01a6001cu32, 0x01a7f000u32, 0x01aa0006u32,
+    0x01aa8005u32, 0x01b00004u32, 0x01b34010u32, 0x01b5a022u32, 0x01b80002u32, 0x01ba100cu32, 0x01be600du32, 0x01bfc003u32,
+    0x01c24013u32, 0x01c3b004u32, 0x01c7e001u32, 0x01cc0007u32, 0x01cd0018u32, 0x01ced000u32, 0x01cf2002u32, 0x01dc0026u32,
+    0x01dfc003u32, 0x01fbd000u32, 0x01fbf002u32, 0x01fcd002u32, 0x01fdd002u32, 0x01fed002u32, 0x01ffd001u32, 0x02000064u32,
+    0x0206a005u32, 0x0207a004u32, 0x0208a004u32, 0x020a0019u32, 0x020d0020u32, 0x02100001u32, 0x02103003u32, 0x02108001u32,
+    0x02114000u32, 0x02116002u32, 0x0211e005u32, 0x02125000u32, 0x02127000u32, 0x02129000u32, 0x0212e000u32, 0x0213a001u32,
+    0x02140004u32, 0x0214a003u32, 0x0214f000u32, 0x02190263u32, 0x02400026u32, 0x0244000au32, 0x0249c04du32, 0x025001ffu32,
+    0x02701074u32, 0x027943b8u32, 0x02b50009u32, 0x02ce5005u32, 0x02cef002u32, 0x02cf9003u32, 0x02cfe001u32, 0x02d70000u32,
+    0x02d7f000u32, 0x02de004eu32, 0x02e3000bu32, 0x02e80019u32, 0x02e9b058u32, 0x02f000d5u32, 0x02ff000bu32, 0x03000004u32,
+    0x03008018u32, 0x0302a006u32, 0x03036001u32, 0x0303d002u32, 0x03099003u32, 0x030a0000u32, 0x030fb000u32, 0x03190001u32,
+    0x03196009u32, 0x031c0023u32, 0x0320001eu32, 0x0322a01du32, 0x03250000u32, 0x0326001fu32, 0x0328a026u32, 0x032c003eu32,
+    0x033000ffu32, 0x04dc003fu32, 0x0a490036u32, 0x0a4fe001u32, 0x0a60d002u32, 0x0a66f00fu32, 0x0a69f000u32, 0x0a6f0007u32,
+    0x0a700016u32, 0x0a720001u32, 0x0a789001u32, 0x0a802000u32, 0x0a806000u32, 0x0a80b000u32, 0x0a823008u32, 0x0a836003u32,
+    0x0a874003u32, 0x0a880001u32, 0x0a8b4010u32, 0x0a8ce001u32, 0x0a8e0011u32, 0x0a8f8002u32, 0x0a926009u32, 0x0a94700cu32,
+    0x0a95f000u32, 0x0a980003u32, 0x0a9b301au32, 0x0a9de001u32, 0x0aa2900du32, 0x0aa43000u32, 0x0aa4c001u32, 0x0aa5c003u32,
+    0x0aa77002u32, 0x0aa7b000u32, 0x0aab0000u32, 0x0aab2002u32, 0x0aab7001u32, 0x0aabe001u32, 0x0aac1000u32, 0x0aade001u32,
+    0x0aaeb006u32, 0x0aaf5001u32, 0x0abe300au32, 0x0fb1e000u32, 0x0fb29000u32, 0x0fbb200fu32, 0x0fd3e001u32, 0x0fdfc001u32,
+    0x0fe00019u32, 0x0fe20006u32, 0x0fe30022u32, 0x0fe54012u32, 0x0fe68003u32, 0x0feff000u32, 0x0ff0100eu32, 0x0ff1a006u32,
+    0x0ff3b005u32, 0x0ff5b00au32, 0x0ffe0006u32, 0x0ffe8006u32, 0x0fff9006u32, 0x10100002u32, 0x10137008u32, 0x10179010u32,
+    0x1019000bu32, 0x101d002du32, 0x1039f000u32, 0x103d0000u32, 0x10857000u32, 0x1091f000u32, 0x1093f000u32, 0x10a01002u32,
+    0x10a05001u32, 0x10a0c003u32, 0x10a38002u32, 0x10a3f000u32, 0x10a50008u32, 0x10a7f000u32, 0x10b39006u32, 0x11000002u32,
+    0x11038015u32, 0x11080002u32, 0x110b0011u32, 0x11100002u32, 0x1112700du32, 0x11140003u32, 0x11180002u32, 0x111b300du32,
+    0x111c5003u32, 0x116ab00cu32, 0x12470003u32, 0x16f5102du32, 0x16f8f003u32, 0x1d0000f5u32, 0x1d100026u32, 0x1d1290b4u32,
+    0x1d200045u32, 0x1d300056u32, 0x1d6c1000u32, 0x1d6db000u32, 0x1d6fb000u32, 0x1d715000u32, 0x1d735000u32, 0x1d74f000u32,
+    0x1d76f000u32, 0x1d789000u32, 0x1d7a9000u32, 0x1d7c3000u32, 0x1eef0001u32, 0x1f00002bu32, 0x1f030063u32, 0x1f0a000eu32,
+    0x1f0b100du32, 0x1f0c100eu32, 0x1f0d100eu32, 0x1f11001eu32, 0x1f13003bu32, 0x1f17002au32, 0x1f1e601cu32, 0x1f21002au32,
+    0x1f240008u32, 0x1f250001u32, 0x1f300020u32, 0x1f330005u32, 0x1f337045u32, 0x1f380013u32, 0x1f3a0024u32, 0x1f3c6004u32,
+    0x1f3e0010u32, 0x1f40003eu32, 0x1f440000u32, 0x1f4420b5u32, 0x1f4f9003u32, 0x1f50003du32, 0x1f540003u32, 0x1f550017u32,
+    0x1f5fb045u32, 0x1f64500au32, 0x1f680045u32, 0x1f700073u32, 0xe0001000u32, 0xe002005fu32, 0xe01000efu32,
+]
+
+// Packed as (start << 36) | (span << 26) | (kind << 24) | val:
+//   kind 0: constant target `val` for start..=start+span
+//   kind 1: stride-1 signed 24-bit delta `val` for start..=start+span
+//   kind 2: stride-2 signed 24-bit delta `val` for start, start+2, ..., start+2*span
+priv const FTS_MAP_RUNS: [u64; 271] = [
+    0x00000b50000003bcu64, 0x00000c0014000061u64, 0x00000c60000000e6u64, 0x00000c7000000063u64,
+    0x00000c800c000065u64, 0x00000cc00c000069u64, 0x00000d00000000f0u64, 0x00000d1005ffff9du64,
+    0x00000d300c00006fu64, 0x00000d80000000f8u64, 0x00000d900c000075u64, 0x00000dd000000079u64,
+    0x00000de0000000feu64, 0x00000e0014000061u64, 0x00000e7000000063u64, 0x00000e800c000065u64,
+    0x00000ec00c000069u64, 0x00000f1005ffff7du64, 0x00000f300c00006fu64, 0x00000f900c000075u64,
+    0x00000fd000000079u64, 0x00000ff000000079u64, 0x0000100014000061u64, 0x000010601c000063u64,
+    0x000010e004000064u64, 0x0000110000000111u64, 0x0000112024000065u64, 0x000011c01c000067u64,
+    0x0000124004000068u64, 0x0000126000000127u64, 0x0000128020000069u64, 0x0000132000000133u64,
+    0x000013400400006au64, 0x000013600400006bu64, 0x000013901400006cu64, 0x000013f006000001u64,
+    0x000014301400006eu64, 0x000014a00000014bu64, 0x000014c01400006fu64, 0x0000152000000153u64,
+    0x0000154014000072u64, 0x000015a01c000073u64, 0x000016200c000074u64, 0x0000166000000167u64,
+    0x000016802c000075u64, 0x0000174004000077u64, 0x0000176008000079u64, 0x000017901400007au64,
+    0x000017f000000073u64, 0x0000181000000253u64, 0x0000182006000001u64, 0x0000186000000254u64,
+    0x0000187000000188u64, 0x00001890050000cdu64, 0x000018b00000018cu64, 0x000018e0000001ddu64,
+    0x000018f000000259u64, 0x000019000000025bu64, 0x0000191000000192u64, 0x0000193000000260u64,
+    0x0000194000000263u64, 0x0000196000000269u64, 0x0000197000000268u64, 0x0000198000000199u64,
+    0x000019c00000026fu64, 0x000019d000000272u64, 0x000019f000000275u64, 0x00001a000400006fu64,
+    0x00001a2006000001u64, 0x00001a6000000280u64, 0x00001a70000001a8u64, 0x00001a9000000283u64,
+    0x00001ac0000001adu64, 0x00001ae000000288u64, 0x00001af004000075u64, 0x00001b10050000d9u64,
+    0x00001b3006000001u64, 0x00001b7000000292u64, 0x00001b80000001b9u64, 0x00001bc0000001bdu64,
+    0x00001c40040001c6u64, 0x00001c70040001c9u64, 0x00001ca0040001ccu64, 0x00001cd004000061u64,
+    0x00001cf004000069u64, 0x00001d100400006fu64, 0x00001d3004000075u64, 0x00001d500e000001u64,
+    0x00001de00e000001u64, 0x00001e6004000067u64, 0x00001e800400006bu64, 0x00001ea00400006fu64,
+    0x00001ec006000001u64, 0x00001f000000006au64, 0x00001f10040001f3u64, 0x00001f4004000067u64,
+    0x00001f6000000195u64, 0x00001f70000001bfu64, 0x00001f800400006eu64, 0x00001fa00a000001u64,
+    0x000020000c000061u64, 0x000020400c000065u64, 0x000020800c000069u64, 0x000020c00c00006fu64,
+    0x000021000c000072u64, 0x000021400c000075u64, 0x0000218004000073u64, 0x000021a004000074u64,
+    0x000021c00000021du64, 0x000021e004000068u64, 0x000022000000019eu64, 0x0000222006000001u64,
+    0x0000226004000061u64, 0x0000228004000065u64, 0x000022a006000001u64, 0x000022e00400006fu64,
+    0x0000230000000231u64, 0x0000232004000079u64, 0x000023a000002c65u64, 0x000023b00000023cu64,
+    0x000023d00000019au64, 0x000023e000002c66u64, 0x0000241000000242u64, 0x0000243000000180u64,
+    0x0000244000000289u64, 0x000024500000028cu64, 0x0000246012000001u64, 0x0000370006000001u64,
+    0x0000376000000377u64, 0x00003860000003acu64, 0x0000388009000025u64, 0x000038c0000003ccu64,
+    0x000038e00500003fu64, 0x0000391041000020u64, 0x00003a3021000020u64, 0x00003c20000003c3u64,
+    0x00003cf0000003d7u64, 0x00003d00000003b2u64, 0x00003d10000003b8u64, 0x00003d50000003c6u64,
+    0x00003d60000003c0u64, 0x00003d802e000001u64, 0x00003f00000003bau64, 0x00003f10000003c1u64,
+    0x00003f40000003b8u64, 0x00003f50000003b5u64, 0x00003f70000003f8u64, 0x00003f90000003f2u64,
+    0x00003fa0000003fbu64, 0x00003fd009ffff7eu64, 0x000040003d000050u64, 0x000041007d000020u64,
+    0x0000460042000001u64, 0x000048a06a000001u64, 0x00004c00000004cfu64, 0x00004c101a000001u64,
+    0x00004d00ae000001u64, 0x0000531095000030u64, 0x00010a0095001c60u64, 0x00010c7000002d27u64,
+    0x00010cd000002d2du64, 0x0001e00004000061u64, 0x0001e02014000062u64, 0x0001e08000001e09u64,
+    0x0001e0a024000064u64, 0x0001e14006000001u64, 0x0001e1800c000065u64, 0x0001e1c000001e1du64,
+    0x0001e1e004000066u64, 0x0001e20004000067u64, 0x0001e22024000068u64, 0x0001e2c004000069u64,
+    0x0001e2e000001e2fu64, 0x0001e3001400006bu64, 0x0001e3600400006cu64, 0x0001e38000001e39u64,
+    0x0001e3a00c00006cu64, 0x0001e3e01400006du64, 0x0001e4401c00006eu64, 0x0001e4c00e000001u64,
+    0x0001e5400c000070u64, 0x0001e5800c000072u64, 0x0001e5c000001e5du64, 0x0001e5e004000072u64,
+    0x0001e6000c000073u64, 0x0001e6400a000001u64, 0x0001e6a01c000074u64, 0x0001e72014000075u64,
+    0x0001e78006000001u64, 0x0001e7c00c000076u64, 0x0001e80024000077u64, 0x0001e8a00c000078u64,
+    0x0001e8e004000079u64, 0x0001e9001400007au64, 0x0001e96000000068u64, 0x0001e97000000074u64,
+    0x0001e98000000077u64, 0x0001e99000000079u64, 0x0001e9b000000073u64, 0x0001e9e0000000dfu64,
+    0x0001ea000c000061u64, 0x0001ea4026000001u64, 0x0001eb8014000065u64, 0x0001ebe012000001u64,
+    0x0001ec800c000069u64, 0x0001ecc00c00006fu64, 0x0001ed0026000001u64, 0x0001ee400c000075u64,
+    0x0001ee8012000001u64, 0x0001ef201c000079u64, 0x0001efa00a000001u64, 0x0001f0801dfffff8u64,
+    0x0001f18015fffff8u64, 0x0001f2801dfffff8u64, 0x0001f3801dfffff8u64, 0x0001f48015fffff8u64,
+    0x0001f5900efffff8u64, 0x0001f6801dfffff8u64, 0x0001f8801dfffff8u64, 0x0001f9801dfffff8u64,
+    0x0001fa801dfffff8u64, 0x0001fb8005fffff8u64, 0x0001fba005ffffb6u64, 0x0001fbc000001fb3u64,
+    0x0001fbe0000003b9u64, 0x0001fc800dffffaau64, 0x0001fcc000001fc3u64, 0x0001fd8005fffff8u64,
+    0x0001fda005ffff9cu64, 0x0001fe8005fffff8u64, 0x0001fea005ffff90u64, 0x0001fec000001fe5u64,
+    0x0001ff8005ffff80u64, 0x0001ffa005ffff82u64, 0x0001ffc000001ff3u64, 0x00021260000003c9u64,
+    0x000212a00000006bu64, 0x000212b000000061u64, 0x000213200000214eu64, 0x000216003d000010u64,
+    0x0002183000002184u64, 0x0002c000b9000030u64, 0x0002c60000002c61u64, 0x0002c6200000026bu64,
+    0x0002c63000001d7du64, 0x0002c6400000027du64, 0x0002c6700a000001u64, 0x0002c6d000000251u64,
+    0x0002c6e000000271u64, 0x0002c6f000000250u64, 0x0002c70000000252u64, 0x0002c72000002c73u64,
+    0x0002c75000002c76u64, 0x0002c7e005ffd5c1u64, 0x0002c800c6000001u64, 0x0002ceb006000001u64,
+    0x0002cf2000002cf3u64, 0x000a64005a000001u64, 0x000a68002e000001u64, 0x000a72201a000001u64,
+    0x000a73207a000001u64, 0x000a779006000001u64, 0x000a77d000001d79u64, 0x000a77e012000001u64,
+    0x000a78b00000a78cu64, 0x000a78d000000265u64, 0x000a790006000001u64, 0x000a7a0012000001u64,
+    0x000a7aa000000266u64, 0x000ff21065000020u64, 0x001040009d000028u64,
+]
+
+
+priv fn fts_is_diacritic(cp: u32) -> bool {
+    if cp < 0x300u32 || cp > 0x331u32 { return false }
+    (cp <= 0x304u32) || (cp >= 0x306u32 && cp <= 0x30cu32) || cp == 0x30fu32 ||
+        cp == 0x311u32 || cp == 0x31bu32 || (cp >= 0x323u32 && cp <= 0x328u32) ||
+        cp == 0x32du32 || cp == 0x32eu32 || cp >= 0x330u32
+}
+
+priv fn fts_is_sep(cp: u32) -> bool {
+    if cp < 0x80u32 {
+        return !((cp >= 48u32 && cp <= 57u32) || (cp >= 65u32 && cp <= 90u32) || (cp >= 97u32 && cp <= 122u32))
+    }
+    let lo: u64 = 0
+    let hi: u64 = FTS_SEP_RANGES.len
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2
+        let entry = FTS_SEP_RANGES[mid]
+        let start = entry >> 12u32
+        if start <= cp { lo = mid + 1 } else { hi = mid }
+    }
+    if lo == 0 { return false }
+    let entry = FTS_SEP_RANGES[lo - 1]
+    let start = entry >> 12u32
+    let span = entry & 0xfffu32
+    cp <= start + span
+}
+
+priv fn fts_fold_cp(cp: u32) -> u32 {
+    if cp < 0x80u32 {
+        return if cp >= 65u32 && cp <= 90u32 { cp + 32u32 } else { cp }
+    }
+    let lo: u64 = 0
+    let hi: u64 = FTS_MAP_RUNS.len
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2
+        let start = (FTS_MAP_RUNS[mid] >> 36u64).to_u32()
+        if start <= cp { lo = mid + 1 } else { hi = mid }
+    }
+    if lo == 0 { return cp }
+    let entry = FTS_MAP_RUNS[lo - 1]
+    let start = (entry >> 36u64).to_u32()
+    let span = ((entry >> 26u64) & 0x3ffu64).to_u32()
+    let kind = ((entry >> 24u64) & 0x3u64).to_u32()
+    let val = (entry & 0xff_ffffu64).to_i64()
+    if kind == 0u32 {
+        return if cp <= start + span { val.to_u32() } else { cp }
+    }
+    let delta = if val >= 0x80_0000i64 { val - 0x100_0000i64 } else { val }
+    if kind == 1u32 {
+        return if cp <= start + span { (cp.to_i64() + delta).to_u32() } else { cp }
+    }
+    if cp <= start + span * 2u32 && ((cp - start) & 1u32) == 0u32 {
+        return (cp.to_i64() + delta).to_u32()
+    }
+    cp
+}
+
+priv const FTS_UTF8_TRANS1: [u8; 64] = [
+    0x00u8, 0x01u8, 0x02u8, 0x03u8, 0x04u8, 0x05u8, 0x06u8, 0x07u8,
+    0x08u8, 0x09u8, 0x0au8, 0x0bu8, 0x0cu8, 0x0du8, 0x0eu8, 0x0fu8,
+    0x10u8, 0x11u8, 0x12u8, 0x13u8, 0x14u8, 0x15u8, 0x16u8, 0x17u8,
+    0x18u8, 0x19u8, 0x1au8, 0x1bu8, 0x1cu8, 0x1du8, 0x1eu8, 0x1fu8,
+    0x00u8, 0x01u8, 0x02u8, 0x03u8, 0x04u8, 0x05u8, 0x06u8, 0x07u8,
+    0x08u8, 0x09u8, 0x0au8, 0x0bu8, 0x0cu8, 0x0du8, 0x0eu8, 0x0fu8,
+    0x00u8, 0x01u8, 0x02u8, 0x03u8, 0x04u8, 0x05u8, 0x06u8, 0x07u8,
+    0x00u8, 0x01u8, 0x02u8, 0x03u8, 0x00u8, 0x01u8, 0x00u8, 0x00u8,
+]
+
+/// Decode one codepoint matching SQLite FTS5's `READ_UTF8` macro so invalid or
+/// truncated UTF-8 produces identical tokens across both engines.
+priv fn fts_decode_utf8(b: [u8], at: u64) -> (u32, u64) {
+    let i = at
+    let c = b[i].to_u32()
+    i += 1
+    if c >= 0xc0u32 {
+        c = FTS_UTF8_TRANS1[(c - 0xc0u32).to_u64()].to_u32()
+        while i < b.len && (b[i] & 0xc0u8) == 0x80u8 {
+            c = ((c & 0x03ff_ffffu32) << 6u32) | (b[i] & 0x3fu8).to_u32()
+            i += 1
+        }
+        if c < 0x80u32 || (c & 0xffff_f800u32) == 0xd800u32 || (c & 0xffff_fffeu32) == 0xfffeu32 {
+            c = 0xfffdu32
+        }
+    }
+    (c, i)
+}
+
+priv fn fts_push_utf8_trunc(mut out: Vec<u8>, cp: u32) {
+    // `out[0]` is `TOKEN_PREFIX` (0x30); SQLite truncates the folded token at
+    // `FTS_MAX_TOKEN_BYTES` (32,768) raw UTF-8 bytes, matching `WRITE_UTF8`.
+    let lim = FTS_MAX_TOKEN_BYTES + 1
+    if out.len() >= lim { return }
+    let tmp: [u8; 4] = [0u8, 0u8, 0u8, 0u8]
+    let n: u64 = if cp < 0x80u32 {
+        tmp[0] = cp.to_u8()
+        1
+    } else if cp < 0x800u32 {
+        tmp[0] = (0xc0u32 | (cp >> 6u32)).to_u8()
+        tmp[1] = (0x80u32 | (cp & 0x3fu32)).to_u8()
+        2
+    } else if cp < 0x1_0000u32 {
+        tmp[0] = (0xe0u32 | (cp >> 12u32)).to_u8()
+        tmp[1] = (0x80u32 | ((cp >> 6u32) & 0x3fu32)).to_u8()
+        tmp[2] = (0x80u32 | (cp & 0x3fu32)).to_u8()
+        3
+    } else {
+        tmp[0] = (0xf0u32 | ((cp >> 18u32) & 0x07u32)).to_u8()
+        tmp[1] = (0x80u32 | ((cp >> 12u32) & 0x3fu32)).to_u8()
+        tmp[2] = (0x80u32 | ((cp >> 6u32) & 0x3fu32)).to_u8()
+        tmp[3] = (0x80u32 | (cp & 0x3fu32)).to_u8()
+        4
+    }
+    let k: u64 = 0
+    while k < n && out.len() < lim {
+        out.push(tmp[k])
+        k += 1
+    }
+}
+
+
+priv fn fts_porter_is_vowel(c: u8, y_is_vowel: bool) -> bool {
+    c == 'a' || c == 'e' || c == 'i' || c == 'o' || c == 'u' || (y_is_vowel && c == 'y')
+}
+
+priv fn fts_porter_gobble_vc(buf: [u8; 64], off: u64, n: u64, prev_cons: bool) -> u64 {
+    let cons = prev_cons
+    let i: u64 = 0
+    while i < n {
+        cons = !fts_porter_is_vowel(buf[off + i], cons)
+        if !cons { break }
+        i += 1
+    }
+    i += 1
+    while i < n {
+        cons = !fts_porter_is_vowel(buf[off + i], cons)
+        if cons { return i + 1 }
+        i += 1
+    }
+    0
+}
+
+@inline
+priv fn fts_porter_m_gt0(buf: [u8; 64], n: u64) -> bool {
+    fts_porter_gobble_vc(buf, 0, n, false) != 0
+}
+
+@inline
+priv fn fts_porter_m_gt1(buf: [u8; 64], n: u64) -> bool {
+    let k = fts_porter_gobble_vc(buf, 0, n, false)
+    k != 0 && fts_porter_gobble_vc(buf, k, n - k, true) != 0
+}
+
+@inline
+priv fn fts_porter_m_eq1(buf: [u8; 64], n: u64) -> bool {
+    let k = fts_porter_gobble_vc(buf, 0, n, false)
+    k != 0 && fts_porter_gobble_vc(buf, k, n - k, true) == 0
+}
+
+priv fn fts_porter_ostar(buf: [u8; 64], n: u64) -> bool {
+    if n == 0 { return false }
+    let last = buf[n - 1]
+    if last == 'w' || last == 'x' || last == 'y' { return false }
+    let mask: u32 = 0u32
+    let cons = false
+    let i: u64 = 0
+    while i < n {
+        cons = !fts_porter_is_vowel(buf[i], cons)
+        let bit: u32 = if cons { 1u32 } else { 0u32 }
+        mask = ((mask << 1u32) + bit) & 7u32
+        i += 1
+    }
+    mask == 5u32
+}
+
+@inline
+priv fn fts_porter_m_gt1_st(buf: [u8; 64], n: u64) -> bool {
+    n > 0 && (buf[n - 1] == 's' || buf[n - 1] == 't') && fts_porter_m_gt1(buf, n)
+}
+
+priv fn fts_porter_vowel(buf: [u8; 64], n: u64) -> bool {
+    let i: u64 = 0
+    while i < n {
+        if fts_porter_is_vowel(buf[i], i > 0) { return true }
+        i += 1
+    }
+    false
+}
+
+@inline
+priv fn fts_porter_ends(buf: [u8; 64], n: u64, suf: [u8]) -> bool {
+    if n <= suf.len { return false }
+    let base = n - suf.len
+    let i: u64 = 0
+    while i < suf.len {
+        if buf[base + i] != suf[i] { return false }
+        i += 1
+    }
+    true
+}
+
+@inline
+priv fn fts_porter_set(mut buf: [u8; 64], stem: u64, rep: [u8]) -> u64 {
+    let i: u64 = 0
+    while i < rep.len {
+        buf[stem + i] = rep[i]
+        i += 1
+    }
+    stem + rep.len
+}
+
+priv fn fts_porter_step1a(buf: [u8; 64], n: u64) -> u64 {
+    if n >= 2 && buf[n - 1] == 's' {
+        if buf[n - 2] == 'e' {
+            if (n > 4 && buf[n - 4] == 's' && buf[n - 3] == 's') || (n > 3 && buf[n - 3] == 'i') {
+                return n - 2
+            }
+            return n - 1
+        } else if buf[n - 2] != 's' {
+            return n - 1
+        }
+    }
+    n
+}
+
+priv fn fts_porter_step1b(mut buf: [u8; 64], mut n: u64) -> bool {
+    if n < 2 { return false }
+    if buf[n - 2] == 'e' {
+        if fts_porter_ends(buf, n, b"eed") {
+            if fts_porter_m_gt0(buf, n - 3) { n = fts_porter_set(mut buf, n - 3, b"ee") }
+        } else if fts_porter_ends(buf, n, b"ed") {
+            if fts_porter_vowel(buf, n - 2) {
+                n -= 2
+                return true
+            }
+        }
+    } else if buf[n - 2] == 'n' {
+        if fts_porter_ends(buf, n, b"ing") {
+            if fts_porter_vowel(buf, n - 3) {
+                n -= 3
+                return true
+            }
+        }
+    }
+    false
+}
+
+priv fn fts_porter_step1b2(mut buf: [u8; 64], mut n: u64) -> bool {
+    if n < 2 { return false }
+    match buf[n - 2] {
+        'a' => if fts_porter_ends(buf, n, b"at") { n = fts_porter_set(mut buf, n - 2, b"ate"); return true },
+        'b' => if fts_porter_ends(buf, n, b"bl") { n = fts_porter_set(mut buf, n - 2, b"ble"); return true },
+        'i' => if fts_porter_ends(buf, n, b"iz") { n = fts_porter_set(mut buf, n - 2, b"ize"); return true },
+        _ => (),
+    }
+    false
+}
+
+priv fn fts_porter_rule_gt0(mut buf: [u8; 64], mut n: u64, suf: [u8], rep: [u8]) -> bool {
+    if !fts_porter_ends(buf, n, suf) { return false }
+    let stem = n - suf.len
+    if fts_porter_m_gt0(buf, stem) { n = fts_porter_set(mut buf, stem, rep) }
+    true
+}
+
+priv fn fts_porter_rule_gt1(mut n: u64, buf: [u8; 64], suf: [u8]) -> bool {
+    if !fts_porter_ends(buf, n, suf) { return false }
+    if fts_porter_m_gt1(buf, n - suf.len) { n -= suf.len }
+    true
+}
+
+priv fn fts_porter_step2(mut buf: [u8; 64], mut n: u64) {
+    if n < 2 { return }
+    match buf[n - 2] {
+        'a' => {
+            if !fts_porter_rule_gt0(mut buf, mut n, b"ational", b"ate") {
+                let _ = fts_porter_rule_gt0(mut buf, mut n, b"tional", b"tion")
+            }
+        }
+        'c' => {
+            if !fts_porter_rule_gt0(mut buf, mut n, b"enci", b"ence") {
+                let _ = fts_porter_rule_gt0(mut buf, mut n, b"anci", b"ance")
+            }
+        }
+        'e' => { let _ = fts_porter_rule_gt0(mut buf, mut n, b"izer", b"ize") }
+        'g' => { let _ = fts_porter_rule_gt0(mut buf, mut n, b"logi", b"log") }
+        'l' => {
+            if fts_porter_rule_gt0(mut buf, mut n, b"bli", b"ble") { return }
+            if fts_porter_rule_gt0(mut buf, mut n, b"alli", b"al") { return }
+            if fts_porter_rule_gt0(mut buf, mut n, b"entli", b"ent") { return }
+            if fts_porter_rule_gt0(mut buf, mut n, b"eli", b"e") { return }
+            let _ = fts_porter_rule_gt0(mut buf, mut n, b"ousli", b"ous")
+        }
+        'o' => {
+            if fts_porter_rule_gt0(mut buf, mut n, b"ization", b"ize") { return }
+            if fts_porter_rule_gt0(mut buf, mut n, b"ation", b"ate") { return }
+            let _ = fts_porter_rule_gt0(mut buf, mut n, b"ator", b"ate")
+        }
+        's' => {
+            if fts_porter_rule_gt0(mut buf, mut n, b"alism", b"al") { return }
+            if fts_porter_rule_gt0(mut buf, mut n, b"iveness", b"ive") { return }
+            if fts_porter_rule_gt0(mut buf, mut n, b"fulness", b"ful") { return }
+            let _ = fts_porter_rule_gt0(mut buf, mut n, b"ousness", b"ous")
+        }
+        't' => {
+            if fts_porter_rule_gt0(mut buf, mut n, b"aliti", b"al") { return }
+            if fts_porter_rule_gt0(mut buf, mut n, b"iviti", b"ive") { return }
+            let _ = fts_porter_rule_gt0(mut buf, mut n, b"biliti", b"ble")
+        }
+        _ => (),
+    }
+}
+
+priv fn fts_porter_step3(mut buf: [u8; 64], mut n: u64) {
+    if n < 2 { return }
+    match buf[n - 2] {
+        'a' => { let _ = fts_porter_rule_gt0(mut buf, mut n, b"ical", b"ic") }
+        's' => { let _ = fts_porter_rule_gt0(mut buf, mut n, b"ness", b"") }
+        't' => {
+            if !fts_porter_rule_gt0(mut buf, mut n, b"icate", b"ic") {
+                let _ = fts_porter_rule_gt0(mut buf, mut n, b"iciti", b"ic")
+            }
+        }
+        'u' => { let _ = fts_porter_rule_gt0(mut buf, mut n, b"ful", b"") }
+        'v' => { let _ = fts_porter_rule_gt0(mut buf, mut n, b"ative", b"") }
+        'z' => { let _ = fts_porter_rule_gt0(mut buf, mut n, b"alize", b"al") }
+        _ => (),
+    }
+}
+
+priv fn fts_porter_step4(buf: [u8; 64], mut n: u64) {
+    if n < 2 { return }
+    match buf[n - 2] {
+        'a' => { let _ = fts_porter_rule_gt1(mut n, buf, b"al") }
+        'c' => {
+            if !fts_porter_rule_gt1(mut n, buf, b"ance") {
+                let _ = fts_porter_rule_gt1(mut n, buf, b"ence")
+            }
+        }
+        'e' => { let _ = fts_porter_rule_gt1(mut n, buf, b"er") }
+        'i' => { let _ = fts_porter_rule_gt1(mut n, buf, b"ic") }
+        'l' => {
+            if !fts_porter_rule_gt1(mut n, buf, b"able") {
+                let _ = fts_porter_rule_gt1(mut n, buf, b"ible")
+            }
+        }
+        'n' => {
+            if fts_porter_rule_gt1(mut n, buf, b"ant") { return }
+            if fts_porter_rule_gt1(mut n, buf, b"ement") { return }
+            if fts_porter_rule_gt1(mut n, buf, b"ment") { return }
+            let _ = fts_porter_rule_gt1(mut n, buf, b"ent")
+        }
+        'o' => {
+            if fts_porter_ends(buf, n, b"ion") {
+                if fts_porter_m_gt1_st(buf, n - 3) { n -= 3 }
+            } else {
+                let _ = fts_porter_rule_gt1(mut n, buf, b"ou")
+            }
+        }
+        's' => { let _ = fts_porter_rule_gt1(mut n, buf, b"ism") }
+        't' => {
+            if !fts_porter_rule_gt1(mut n, buf, b"ate") {
+                let _ = fts_porter_rule_gt1(mut n, buf, b"iti")
+            }
+        }
+        'u' => { let _ = fts_porter_rule_gt1(mut n, buf, b"ous") }
+        'v' => { let _ = fts_porter_rule_gt1(mut n, buf, b"ive") }
+        'z' => { let _ = fts_porter_rule_gt1(mut n, buf, b"ize") }
+        _ => (),
+    }
+}
+
+/// Stem a prefixed FTS5 token (`tok[0] == FTS_TERM_PREFIX`) in place using
+/// SQLite's exact FTS5 Porter algorithm (tokens outside `3..=64` bytes pass through).
+priv fn fts_porter_stem(mut tok: Vec<u8>) {
+    if tok.len() <= 3 || tok.len() - 1 > FTS_PORTER_MAX_TOKEN { return }
+    let n = tok.len() - 1
+    let buf: [u8; 64] = [0u8; 64]
+    let i: u64 = 0
+    while i < n {
+        buf[i] = tok[i + 1]
+        i += 1
+    }
+    n = fts_porter_step1a(buf, n)
+    if fts_porter_step1b(mut buf, mut n) {
+        if !fts_porter_step1b2(mut buf, mut n) {
+            if n >= 2 {
+                let c = buf[n - 1]
+                if !fts_porter_is_vowel(c, false) && c != 'l' && c != 's' && c != 'z' && c == buf[n - 2] {
+                    n -= 1
+                } else if fts_porter_m_eq1(buf, n) && fts_porter_ostar(buf, n) {
+                    buf[n] = 'e'
+                    n += 1
+                }
+            }
+        }
+    }
+    if n >= 1 && buf[n - 1] == 'y' && fts_porter_vowel(buf, n - 1) {
+        buf[n - 1] = 'i'
+    }
+    fts_porter_step2(mut buf, mut n)
+    fts_porter_step3(mut buf, mut n)
+    fts_porter_step4(buf, mut n)
+    if n >= 1 && buf[n - 1] == 'e' {
+        if fts_porter_m_gt1(buf, n - 1) || (fts_porter_m_eq1(buf, n - 1) && !fts_porter_ostar(buf, n - 1)) {
+            n -= 1
+        }
+    }
+    if n > 1 && buf[n - 1] == 'l' && buf[n - 2] == 'l' && fts_porter_m_gt1(buf, n - 1) {
+        n -= 1
+    }
+    tok.truncate(1 + n)
+    let j: u64 = 0
+    while j < n {
+        tok[j + 1] = buf[j]
+        j += 1
+    }
+}
+
+
+priv fn emit_tok(move tok: Vec<u8>, mut out: Vec<Vec<u8>>) {
+    fts_porter_stem(mut tok)
+    out.push(move tok)
+}
+
+/// Tokenize UTF-8 text with unicode61 (remove_diacritics=1) + porter.
+/// Each token is prefixed with `TOKEN_PREFIX` (0x30), matching FTS5's term keys.
+pub fn tokenize(text: str) -> Vec<Vec<u8>> {
+    let bytes: [u8] = text
+    let out: Vec<Vec<u8>> = []
+    let cur: Vec<u8> = [TOKEN_PREFIX]
+    let i: u64 = 0
+    while i < bytes.len {
+        let b0 = bytes[i]
+        if b0 < 0x80u8 {
+            if (b0 >= 'a' && b0 <= 'z') || (b0 >= '0' && b0 <= '9') {
+                if cur.len() <= 32_768u64 { cur.push(b0) }
+            } else if b0 >= 'A' && b0 <= 'Z' {
+                if cur.len() <= 32_768u64 { cur.push(b0 + 32u8) }
+            } else if cur.len() > 1u64 {
+                emit_tok(move cur, mut out)
+                cur = [TOKEN_PREFIX]
+            }
+            i += 1u64
+        } else {
+            let (cp, next) = fts_decode_utf8(bytes, i)
+            i = next
+            if fts_is_diacritic(cp) { continue }
+            if fts_is_sep(cp) {
+                if cur.len() > 1u64 {
+                    emit_tok(move cur, mut out)
+                    cur = [TOKEN_PREFIX]
+                }
+            } else {
+                let folded = fts_fold_cp(cp)
+                fts_push_utf8_trunc(mut cur, folded)
+            }
+        }
+    }
+    if cur.len() > 1u64 { emit_tok(move cur, mut out) }
+    out
+}
+
+/// A parsed FTS5 phrase: tokenized terms plus whether the last term is a prefix.
+pub struct Phrase {
+    pub tokens: Vec<Vec<u8>>
+    pub prefix: bool
+}
+
+/// A parsed FTS5 query: positive phrases (ANDed) and negative clauses
+/// (each clause is a list of ANDed phrases; a row matching any clause is excluded).
+pub struct FtsQuery {
+    pub positive: Vec<Phrase>
+    pub negative: Vec<Vec<Phrase>>
+}
+
+/// Parse the output of `qmd.search.build_fts5_query` (quoted phrases, optional
+/// trailing `*`, `AND`, and `NOT`). Bare words are tokenized as phrases too.
+pub fn parse_fts_query(query: str) -> FtsQuery {
+    let positive: Vec<Phrase> = []
+    let negative: Vec<Vec<Phrase>> = []
+    let negating = false
+    let cur_clause: Vec<Phrase> = []
+    let s: str = query.trim()
+    let i: u64 = 0
+    while i < s.len() {
+        while i < s.len() && (s.byte(i) == 0x20u8 || s.byte(i) == 0x09u8 || s.byte(i) == 0x0au8 || s.byte(i) == 0x0du8) {
+            i += 1u64
+        }
+        if i >= s.len() { break }
+        if s.byte(i) == 0x22u8 {
+            i += 1u64
+            let start: u64 = i
+            while i < s.len() && s.byte(i) != 0x22u8 { i += 1u64 }
+            let inner: view str = s[start..i]
+            if i < s.len() { i += 1u64 }
+            let prefix = false
+            if i < s.len() && s.byte(i) == 0x2au8 {
+                prefix = true
+                i += 1u64
+            }
+            let toks = tokenize(inner.to_owned())
+            if toks.len() > 0u64 {
+                let ph = Phrase { tokens: toks, prefix }
+                if negating {
+                    cur_clause.push(ph)
+                } else {
+                    positive.push(ph)
+                }
+            }
+        } else {
+            let start: u64 = i
+            while i < s.len() && s.byte(i) != 0x20u8 && s.byte(i) != 0x09u8 && s.byte(i) != 0x0au8 && s.byte(i) != 0x0du8 && s.byte(i) != 0x22u8 {
+                i += 1u64
+            }
+            let word: view str = s[start..i]
+            let prefix = false
+            if i < s.len() && s.byte(i) == 0x2au8 {
+                prefix = true
+                i += 1u64
+            }
+            let w: str = word.to_owned()
+            if w == "AND" {
+                // implicit/explicit conjunction
+            } else if w == "NOT" {
+                if negating && cur_clause.len() > 0u64 {
+                    negative.push(std.mem.take(mut cur_clause))
+                }
+                negating = true
+            } else {
+                let toks = tokenize(w)
+                if toks.len() > 0u64 {
+                    let ph = Phrase { tokens: toks, prefix }
+                    if negating {
+                        cur_clause.push(ph)
+                    } else {
+                        positive.push(ph)
+                    }
+                }
+            }
+        }
+    }
+    if negating && cur_clause.len() > 0u64 {
+        negative.push(cur_clause)
+    }
+    FtsQuery { positive, negative }
+}
+
+/// Render a phrase back to FTS5 MATCH syntax (`"tok tok"` or `"tok"*`).
+pub fn render_phrase(p: Phrase) -> str {
+    let parts: Vec<str> = []
+    for tok in p.tokens {
+        let start: u64 = if tok.len() > 0u64 && tok[0] == TOKEN_PREFIX { 1u64 } else { 0u64 }
+        let s: str = std.text.from_utf8_slice(tok.view_of()[start..]) ?? ""
+        parts.push(s)
+    }
+    let inner: str = std.text.join(parts, " ")
+    if p.prefix {
+        "\"${inner}\"*"
+    } else {
+        "\"${inner}\""
+    }
+}
+
+/// Render the positive phrases as an ANDed FTS5 MATCH query.
+pub fn render_positive(q: FtsQuery) -> str {
+    let parts: Vec<str> = []
+    for p in q.positive {
+        parts.push(render_phrase(p))
+    }
+    std.text.join(parts, " AND ")
+}
+
+/// Render each negative clause as an ANDed FTS5 MATCH query.
+pub fn render_negative_clauses(q: FtsQuery) -> Vec<str> {
+    let out: Vec<str> = []
+    for clause in q.negative {
+        let parts: Vec<str> = []
+        for p in clause {
+            parts.push(render_phrase(p))
+        }
+        out.push(std.text.join(parts, " AND "))
+    }
+    out
+}
+
+priv fn tok_eq(a: Vec<u8>, b: Vec<u8>) -> bool {
+    if a.len() != b.len() { return false }
+    let i: u64 = 0
+    while i < a.len() {
+        if a[i] != b[i] { return false }
+        i += 1u64
+    }
+    true
+}
+
+priv fn tok_starts_with(a: Vec<u8>, b: Vec<u8>) -> bool {
+    if a.len() < b.len() { return false }
+    let i: u64 = 0
+    while i < b.len() {
+        if a[i] != b[i] { return false }
+        i += 1u64
+    }
+    true
+}
+
+/// Count occurrences of `phrase` in one column's token list.
+pub fn count_phrase_hits(tokens: Vec<Vec<u8>>, phrase: Phrase) -> u64 {
+    let n: u64 = phrase.tokens.len()
+    if n == 0u64 || tokens.len() < n { return 0u64 }
+    let hits: u64 = 0
+    if n == 1u64 {
+        let want: Vec<u8> = phrase.tokens[0].clone()
+        for t in tokens {
+            if phrase.prefix {
+                if tok_starts_with(t, want) { hits += 1u64 }
+            } else {
+                if tok_eq(t, want) { hits += 1u64 }
+            }
+        }
+        return hits
+    }
+    let i: u64 = 0
+    while i + n <= tokens.len() {
+        let ok = true
+        let k: u64 = 0
+        while k < n {
+            let t = tokens[i + k]
+            let want: Vec<u8> = phrase.tokens[k].clone()
+            if k + 1u64 == n && phrase.prefix {
+                if !tok_starts_with(t, want) { ok = false; break }
+            } else {
+                if !tok_eq(t, want) { ok = false; break }
+            }
+            k += 1u64
+        }
+        if ok { hits += 1u64 }
+        i += 1u64
+    }
+    hits
+}
+
+/// BM25 magnitude (positive; SQLite's bm25() returns its negation) with
+/// k1 = 1.2, b = 0.75, per-column weights, and FTS5's IDF clamp.
+pub fn bm25_magnitude(
+    phrases: Vec<Phrase>,
+    columns: Vec<Vec<Vec<u8>>>,
+    weights: [f64; 4],
+    n_rows: u64,
+    avgdl: f64,
+    n_hits: Vec<u64>,
+) -> f64 {
+    let k1: f64 = 1.2
+    let b: f64 = 0.75
+    let dl: u64 = 0
+    for col in columns { dl += col.len() }
+    let avg: f64 = if avgdl <= 0.0 { 1.0 } else { avgdl }
+    let n: f64 = n_rows.to_f64()
+    let score: f64 = 0.0
+    let pi: u64 = 0
+    while pi < phrases.len() {
+        let ph: Phrase = phrases[pi].clone()
+        let nh: f64 = if pi < n_hits.len() { n_hits[pi].to_f64() } else { 0.0 }
+        let idf: f64 = std.f64.ln((n - nh + 0.5) / (nh + 0.5))
+        if idf <= 0.0 { idf = 1.0e-6 }
+        let ci: u64 = 0
+        while ci < columns.len() && ci < 4u64 {
+            let tf: f64 = count_phrase_hits(columns[ci], ph).to_f64()
+            let wtf: f64 = weights[ci] * tf
+            if wtf > 0.0 {
+                let denom: f64 = wtf + k1 * (1.0 - b + b * dl.to_f64() / avg)
+                score += idf * (wtf * (k1 + 1.0)) / denom
+            }
+            ci += 1u64
+        }
+        pi += 1u64
+    }
+    score
+}
+
+/// Decode SQLite varints (the FTS5 docsize blob format) into column token counts.
+pub fn decode_varints(blob: [u8]) -> Vec<u64> {
+    let out: Vec<u64> = []
+    let i: u64 = 0
+    while i < blob.len() {
+        let v: u64 = 0
+        let k: u64 = 0
+        let done = false
+        while i < blob.len() && k < 8u64 {
+            let byte = blob[i]
+            i += 1u64
+            k += 1u64
+            v = (v << 7u64) | (byte & 0x7fu8).to_u64()
+            if (byte & 0x80u8) == 0u8 {
+                done = true
+                break
+            }
+        }
+        if !done && i < blob.len() {
+            let byte = blob[i]
+            i += 1u64
+            v = (v << 8u64) | byte.to_u64()
+        }
+        out.push(v)
+    }
+    out
+}
