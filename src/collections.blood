@@ -1,0 +1,527 @@
+namespace qmd.collections
+
+// YAML-based collection configuration, ported from `qmd/src/collections.rs`.
+// A collection maps a filesystem directory + glob pattern to an index.
+// Config lives at `~/.config/qmd/{index}.yml`.
+
+/// Default index name.
+pub const DEFAULT_INDEX: str = "index"
+
+/// A single collection: directory + glob pattern + optional context.
+@derive(Eq)
+pub struct Collection {
+    pub path: str
+    pub pattern: str
+    pub context: Option<Map<str, str>> = .None
+    pub update: Option<str> = .None
+}
+
+/// Expand a leading `~` using the supplied home directory (the pure core of
+/// `shellexpand::tilde`).
+pub fn expand_tilde(path: str, home: Option<str>) -> str {
+    if path == "~" {
+        return match home {
+            .Some(h) => h.clone(),
+            .None => "~",
+        }
+    }
+    if path.starts_with("~/") {
+        return match home {
+            .Some(h) => {
+                let rest: view str = path[2u64..]
+                std.path.join(h, rest.to_owned())
+            },
+            .None => path.clone(),
+        }
+    }
+    path.clone()
+}
+
+/// Returns the filesystem path with `~` expanded to the home directory.
+pub fn resolved_path(coll: Collection, home: Option<str>) -> str {
+    expand_tilde(coll.path, home)
+}
+
+/// Converts an absolute filesystem path to a portable tilde-relative form
+/// (`~/...`) when it lives under the home directory; otherwise returns the
+/// path unchanged. The inverse of `resolved_path`.
+pub fn tilde_path(path: str, home: Option<str>) -> str {
+    match home {
+        .None => path.clone(),
+        .Some(h) => {
+            let h: str = trim_trailing_slash(h)
+            if path == h {
+                "~"
+            } else if path.starts_with(h) && path.len() > h.len() && path.byte(h.len()) == 0x2fu8 {
+                "~/${path[h.len() + 1u64..]}"
+            } else {
+                path.clone()
+            }
+        },
+    }
+}
+
+priv fn trim_trailing_slash(p: str) -> str {
+    let end: u64 = p.len()
+    while end > 1u64 && p.byte(end - 1u64) == 0x2fu8 {
+        end -= 1u64
+    }
+    let out: view str = p[0..end]
+    out.to_owned()
+}
+
+/// Root config file: global context + named collections.
+@derive(Eq)
+pub struct Config {
+    pub global_context: Option<str> = .None
+    pub model: Option<qmd.config.ModelPin> = .None
+    pub collections: Map<str, Collection> = Map.new<str, Collection>()
+}
+
+/// Resolve accumulated context for `(collection, file_path)` without re-reading disk.
+pub fn resolve_context(cfg: Config, collection: str, file_path: str) -> Option<str> {
+    let parts: Vec<str> = []
+    if cfg.global_context is .Some(gc) {
+        parts.push(gc.clone())
+    }
+    match cfg.collections.lookup(collection) {
+        .Some(coll) => {
+            match coll.context {
+                .Some(map) => {
+                    let norm: str = if file_path.starts_with("/") {
+                        file_path.clone()
+                    } else {
+                        "/${file_path}"
+                    }
+                    let keys: Vec<str> = sorted_map_keys(map)
+                    let matched: Vec<str> = []
+                    for k in keys {
+                        let p: str = if k.starts_with("/") { k.clone() } else { "/${k}" }
+                        if norm.starts_with(p) {
+                            matched.push(k.clone())
+                        }
+                    }
+                    matched.sort_by({ (a: str, b: str) -> Ordering => a.len().cmp(b.len()) })
+                    for k in matched {
+                        match map.lookup(k) {
+                            .Some(ctx) => parts.push(ctx),
+                            .None => (),
+                        }
+                    }
+                },
+                .None => (),
+            }
+        },
+        .None => (),
+    }
+    if parts.is_empty() {
+        .None
+    } else {
+        .Some(std.text.join(parts, "\n\n"))
+    }
+}
+
+/// Sorted keys of a `Map<str, V>` (mirrors `BTreeMap` iteration order).
+pub fn sorted_map_keys<V>(m: Map<str, V>) -> Vec<str> {
+    let keys: Vec<str> = []
+    for k in m.keys_view() {
+        keys.push(k.clone())
+    }
+    keys.sort()
+    keys
+}
+
+/// Validate a collection name (alphanumeric, `-`, `_`).
+pub fn is_valid_name(name: str) -> bool {
+    if name.is_empty() {
+        return false
+    }
+    for c in name.chars() {
+        let alnum: bool = (c >= 0x30u32 && c <= 0x39u32)
+            || (c >= 0x41u32 && c <= 0x5au32)
+            || (c >= 0x61u32 && c <= 0x7au32)
+            || c >= 0x80u32
+        if !(alnum || c == 0x5fu32 || c == 0x2du32) {
+            return false
+        }
+    }
+    true
+}
+
+// ─── Pure config mutations (the ConfigManager methods wrap these with disk I/O) ───
+
+/// Add or update a collection, preserving existing context.
+pub fn config_add(move cfg: Config, name: str, path: str, pattern: str) -> Config {
+    let existing_ctx: Option<Map<str, str>> = match cfg.collections.lookup(name) {
+        .Some(c) => c.context,
+        .None => .None,
+    }
+    cfg.collections.insert(name.clone(), Collection {
+        path: path.clone(),
+        pattern: pattern.clone(),
+        context: existing_ctx,
+        update: .None,
+    })
+    cfg
+}
+
+/// Remove a collection. Returns `(config, existed)`.
+pub fn config_remove(move cfg: Config, name: str) -> (Config, bool) {
+    let removed: bool = cfg.collections.remove(name).is_some()
+    (cfg, removed)
+}
+
+/// Rename a collection. Fails if `new_name` already exists.
+pub fn config_rename(move cfg: Config, old_name: str, new_name: str) -> Config fails { qmd.error.Error } {
+    let coll: Collection = match cfg.collections.remove(old_name) {
+        .Some(c) => c,
+        .None => return cfg,
+    }
+    if cfg.collections.contains(new_name) {
+        fail qmd.error.Error.Config("collection '${new_name}' already exists")
+    }
+    cfg.collections.insert(new_name.clone(), coll)
+    cfg
+}
+
+/// Set (or clear) the global context.
+pub fn config_set_global_context(move cfg: Config, context: Option<str>) -> Config {
+    cfg.global_context = context.clone()
+    cfg
+}
+
+/// Add or update a context entry. Returns `(config, collection_found)`.
+pub fn config_add_context(move cfg: Config, collection: str, prefix: str, text: str) -> (Config, bool) {
+    match cfg.collections.lookup(collection) {
+        .Some(coll) => {
+            let map: Map<str, str> = match coll.context {
+                .Some(m) => m,
+                .None => Map.new<str, str>(),
+            }
+            map.insert(prefix.clone(), text.clone())
+            coll.context = .Some(map)
+            cfg.collections.insert(collection.clone(), coll)
+            (cfg, true)
+        },
+        .None => (cfg, false),
+    }
+}
+
+/// Remove a context entry. Returns `(config, removed)`.
+pub fn config_remove_context(move cfg: Config, collection: str, prefix: str) -> (Config, bool) {
+    match cfg.collections.lookup(collection) {
+        .Some(coll) => {
+            let ctx_opt: Option<Map<str, str>> = coll.context
+            match move ctx_opt {
+                .Some(map) => {
+                    let removed: bool = map.remove(prefix).is_some()
+                    if map.len() == 0u64 {
+                        coll.context = .None
+                    } else {
+                        coll.context = .Some(map)
+                    }
+                    cfg.collections.insert(collection.clone(), coll)
+                    (cfg, removed)
+                },
+                .None => (cfg, false),
+            }
+        },
+        .None => (cfg, false),
+    }
+}
+
+// ─── YAML parsing / emitting ─────────────────────────────────────────────────
+
+/// Parse a config YAML document into `Config`.
+pub fn parse_config_yaml(text: str) -> Config fails { qmd.error.Error } {
+    let doc: yaml.Doc = try { yaml.parse(text)? } catch { yaml.Error { .. } => fail qmd.error.Error.Yaml("invalid yaml") }
+    let root = match doc.root_id() {
+        .Some(r) => r,
+        .None => return Config {},
+    }
+    let cfg = Config {}
+    if doc.get(root, "global_context") is .Some(id) {
+        if doc.as_str(id) is .Some(s) {
+            cfg.global_context = .Some(s)
+        }
+    }
+    if doc.get(root, "model") is .Some(mid) {
+        let name: str = match doc.get(mid, "name") {
+            .Some(id) => doc.as_str(id) ?? "",
+            .None => "",
+        }
+        let sha: str = match doc.get(mid, "sha256") {
+            .Some(id) => doc.as_str(id) ?? "",
+            .None => "",
+        }
+        if !name.is_empty() || !sha.is_empty() {
+            cfg.model = .Some(qmd.config.ModelPin { name, sha256: sha })
+        }
+    }
+    if doc.get(root, "collections") is .Some(cid) {
+        let pairs: u64 = doc.pair_count(cid)
+        for i in 0..pairs {
+            let key_id = match doc.at(cid, i * 2u64) {
+                .Some(id) => id,
+                .None => continue,
+            }
+            let val_id = match doc.at(cid, i * 2u64 + 1u64) {
+                .Some(id) => id,
+                .None => continue,
+            }
+            let name: str = doc.as_str(key_id) ?? ""
+            if name.is_empty() {
+                continue
+            }
+            let path: str = match doc.get(val_id, "path") {
+                .Some(id) => doc.as_str(id) ?? "",
+                .None => "",
+            }
+            let pattern: str = match doc.get(val_id, "pattern") {
+                .Some(id) => doc.as_str(id) ?? "",
+                .None => "",
+            }
+            let update: Option<str> = match doc.get(val_id, "update") {
+                .Some(id) => doc.as_str(id),
+                .None => .None,
+            }
+            let context: Option<Map<str, str>> = match doc.get(val_id, "context") {
+                .Some(ctx_id) => {
+                    let m: Map<str, str> = Map.new<str, str>()
+                    let cpairs: u64 = doc.pair_count(ctx_id)
+                    for j in 0..cpairs {
+                        let ck = match doc.at(ctx_id, j * 2u64) {
+                            .Some(id) => id,
+                            .None => continue,
+                        }
+                        let cv = match doc.at(ctx_id, j * 2u64 + 1u64) {
+                            .Some(id) => id,
+                            .None => continue,
+                        }
+                        let k: str = doc.as_str(ck) ?? ""
+                        let v: str = doc.as_str(cv) ?? ""
+                        m.insert(k, v)
+                    }
+                    if m.len() > 0u64 { .Some(m) } else { .None }
+                },
+                .None => .None,
+            }
+            cfg.collections.insert(name, Collection { path, pattern, context, update })
+        }
+    }
+    cfg
+}
+
+/// Serialize a `Config` to YAML (block style, serde_yaml-compatible shape).
+pub fn config_to_yaml(cfg: Config) -> str {
+    let out: str = ""
+    if cfg.global_context is .Some(gc) {
+        out.push("global_context: ${yaml_scalar(gc)}\n")
+    }
+    if cfg.model is .Some(pin) {
+        out.push("model:\n")
+        out.push("  name: ${yaml_scalar(pin.name)}\n")
+        out.push("  sha256: ${yaml_scalar(pin.sha256)}\n")
+    }
+    let names: Vec<str> = qmd.path.sorted_names(cfg.collections)
+    if names.is_empty() {
+        out.push("collections: {}\n")
+    } else {
+        out.push("collections:\n")
+        for name in names {
+            let coll: Collection = match cfg.collections.lookup(name) {
+                .Some(c) => c,
+                .None => continue,
+            }
+            out.push("  ${yaml_scalar(name)}:\n")
+            out.push("    path: ${yaml_scalar(coll.path)}\n")
+            out.push("    pattern: ${yaml_scalar(coll.pattern)}\n")
+            match coll.context {
+                .Some(map) => {
+                    let keys: Vec<str> = sorted_map_keys(map)
+                    if keys.is_empty() {
+                        out.push("    context: {}\n")
+                    } else {
+                        out.push("    context:\n")
+                        for k in keys {
+                            let v: str = map.lookup(k) ?? ""
+                            out.push("      ${yaml_scalar(k)}: ${yaml_scalar(v)}\n")
+                        }
+                    }
+                },
+                .None => (),
+            }
+            if coll.update is .Some(u) {
+                out.push("    update: ${yaml_scalar(u)}\n")
+            }
+        }
+    }
+    out
+}
+
+/// Quote a YAML scalar when plain style would be ambiguous.
+pub fn yaml_scalar(s: str) -> str {
+    if s.is_empty() {
+        return "''"
+    }
+    let lower: str = std.text.ascii_lower_str(s)
+    let reserved: bool = lower == "true" || lower == "false" || lower == "null" || lower == "~"
+        || lower == "yes" || lower == "no" || lower == "on" || lower == "off"
+    let numeric: bool = is_numeric_like(s)
+    let first: u8 = s.byte(0)
+    let bad_first: bool = first == 0x2au8 || first == 0x26u8 || first == 0x21u8 || first == 0x7cu8
+        || first == 0x3eu8 || first == 0x25u8 || first == 0x40u8 || first == 0x60u8
+        || first == 0x22u8 || first == 0x27u8 || first == 0x23u8 || first == 0x2du8
+        || first == 0x3fu8 || first == 0x3au8 || first == 0x5bu8 || first == 0x5du8
+        || first == 0x7bu8 || first == 0x7du8 || first == 0x2cu8 || first == 0x20u8
+        || first == 0x09u8
+    let last: u8 = s.byte(s.len() - 1u64)
+    let bad_last: bool = last == 0x20u8 || last == 0x09u8 || last == 0x3au8
+    let needs: bool = reserved || numeric || bad_first || bad_last
+    if !needs {
+        let i: u64 = 0
+        while i < s.len() {
+            let b: u8 = s.byte(i)
+            if b == 0x0au8 || b == 0x0du8 || b == 0x09u8 || b == 0x23u8 {
+                needs = true
+                break
+            }
+            if b == 0x3au8 && i + 1u64 < s.len() && s.byte(i + 1u64) == 0x20u8 {
+                needs = true
+                break
+            }
+            i += 1u64
+        }
+    }
+    if !needs {
+        return s.clone()
+    }
+    "'${s.replace("'", "''")}'"
+}
+
+priv fn is_numeric_like(s: str) -> bool {
+    let digits: u64 = 0
+    let dots: u64 = 0
+    for i in 0..s.len() {
+        let b: u8 = s.byte(i)
+        if b >= 0x30u8 && b <= 0x39u8 {
+            digits += 1
+        } else if b == 0x2eu8 {
+            dots += 1
+        } else if b == 0x2du8 || b == 0x2bu8 {
+            if i != 0u64 { return false }
+        } else {
+            return false
+        }
+    }
+    digits > 0u64 && dots <= 1u64
+}
+
+// ─── ConfigManager (disk-backed) ─────────────────────────────────────────────
+
+/// Manages collection config for a named index.
+pub struct ConfigManager {
+    pub index_name: str = DEFAULT_INDEX
+}
+
+pub fn ConfigManager.new(index_name: str) -> ConfigManager {
+    ConfigManager { index_name: index_name.clone() }
+}
+
+/// Load config from disk. Returns empty config if absent.
+pub fn ConfigManager.load(m: ConfigManager) -> Config needs { std.sys.Env, std.sys.Fs } fails { qmd.error.Error } {
+    let path: str = qmd.config.config_path(m.index_name)?
+    let exists: bool = try { std.sys.Fs.exists(path)? } catch { std.sys.IoError { .. } => false }
+    if !exists {
+        return Config {}
+    }
+    let content: str = try { std.sys.Fs.read_text(path)? } catch { std.sys.IoError { .. } => fail qmd.error.Error.Io("failed to read $path"), std.Malformed { .. } => fail qmd.error.Error.Io("invalid utf-8 in $path") }
+    parse_config_yaml(content)?
+}
+
+/// Persist config to disk, creating directories as needed.
+pub fn ConfigManager.save(m: ConfigManager, cfg: Config) -> () needs { std.sys.Env, std.sys.Fs } fails { qmd.error.Error } {
+    let dir: str = qmd.config.config_dir()?
+    try { std.sys.Fs.make_dir_all(dir)? } catch { std.sys.IoError { .. } => fail qmd.error.Error.Io("failed to create $dir") }
+    let path: str = qmd.config.config_path(m.index_name)?
+    try { std.sys.write_text(path, config_to_yaml(cfg))? } catch { std.sys.IoError { .. } => fail qmd.error.Error.Io("failed to write $path") }
+}
+
+/// Get a collection by name.
+pub fn ConfigManager.get(m: ConfigManager, name: str) -> Option<Collection> needs { std.sys.Env, std.sys.Fs } fails { qmd.error.Error } {
+    let cfg: Config = m.load()?
+    cfg.collections.lookup(name)
+}
+
+/// List all collections.
+pub fn ConfigManager.list(m: ConfigManager) -> Map<str, Collection> needs { std.sys.Env, std.sys.Fs } fails { qmd.error.Error } {
+    let cfg: Config = m.load()?
+    cfg.collections
+}
+
+/// Add or update a collection (preserves existing context).
+pub fn ConfigManager.add(m: ConfigManager, name: str, path: str, pattern: str) -> () needs { std.sys.Env, std.sys.Fs } fails { qmd.error.Error } {
+    let cfg: Config = m.load()?
+    let next: Config = config_add(cfg, name, path, pattern)
+    m.save(next)?
+}
+
+/// Remove a collection. Returns `true` if it existed.
+pub fn ConfigManager.remove(m: ConfigManager, name: str) -> bool needs { std.sys.Env, std.sys.Fs } fails { qmd.error.Error } {
+    let cfg: Config = m.load()?
+    let (next, removed) = config_remove(cfg, name)
+    if removed {
+        m.save(next)?
+    }
+    removed
+}
+
+/// Rename a collection. Returns `false` if `old_name` was not found.
+pub fn ConfigManager.rename(m: ConfigManager, old_name: str, new_name: str) -> bool needs { std.sys.Env, std.sys.Fs } fails { qmd.error.Error } {
+    let cfg: Config = m.load()?
+    if !cfg.collections.contains(old_name) {
+        return false
+    }
+    let next: Config = config_rename(cfg, old_name, new_name)?
+    m.save(next)?
+    true
+}
+
+/// Get the global context.
+pub fn ConfigManager.global_context(m: ConfigManager) -> Option<str> needs { std.sys.Env, std.sys.Fs } fails { qmd.error.Error } {
+    let cfg: Config = m.load()?
+    cfg.global_context
+}
+
+/// Set (or clear) the global context.
+pub fn ConfigManager.set_global_context(m: ConfigManager, context: Option<str>) -> () needs { std.sys.Env, std.sys.Fs } fails { qmd.error.Error } {
+    let cfg: Config = m.load()?
+    let next: Config = config_set_global_context(cfg, context)
+    m.save(next)?
+}
+
+/// Add or update a context entry. Returns `false` if collection not found.
+pub fn ConfigManager.add_context(m: ConfigManager, collection: str, prefix: str, text: str) -> bool needs { std.sys.Env, std.sys.Fs } fails { qmd.error.Error } {
+    let cfg: Config = m.load()?
+    let (next, found) = config_add_context(cfg, collection, prefix, text)
+    if found {
+        m.save(next)?
+    }
+    found
+}
+
+/// Remove a context entry. Returns `true` if it existed.
+pub fn ConfigManager.remove_context(m: ConfigManager, collection: str, prefix: str) -> bool needs { std.sys.Env, std.sys.Fs } fails { qmd.error.Error } {
+    let cfg: Config = m.load()?
+    let (next, removed) = config_remove_context(cfg, collection, prefix)
+    if removed {
+        m.save(next)?
+    }
+    removed
+}
+
+/// Resolve context for a file path using hierarchical accumulation.
+pub fn ConfigManager.find_context(m: ConfigManager, collection: str, file_path: str) -> Option<str> needs { std.sys.Env, std.sys.Fs } fails { qmd.error.Error } {
+    let cfg: Config = m.load()?
+    resolve_context(cfg, collection, file_path)
+}

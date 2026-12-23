@@ -1,0 +1,299 @@
+namespace qmd.config
+
+// Platform-aware path resolution (XDG-style), ported from `qmd/src/config.rs`.
+//
+// All qmd data lives under standard platform directories:
+// - Database: `~/.cache/qmd/{index}.sqlite`
+// - Config:   `~/.config/qmd/{index}.yml` (override: `$QMD_CONFIG_DIR`)
+// - Models:   `~/.cache/qmd/models/` (override: `$LLM_CACHE_DIR`)
+// - LLM config: `~/.config/qmd/llm.toml`
+
+/// Default glob pattern for markdown file discovery.
+pub const DEFAULT_GLOB: str = "**/*.md"
+
+/// Directories always excluded from indexing.
+pub const EXCLUDE_DIRS: [str; 7] = [
+    "node_modules",
+    ".git",
+    ".cache",
+    "vendor",
+    "dist",
+    "build",
+    "target",
+]
+
+/// Optional embedding-model pin declared in an index config
+/// (`model: { name, sha256 }`).
+@derive(Eq)
+pub struct ModelPin {
+    pub name: str
+    pub sha256: str
+}
+
+/// SHA-256 of a file as lowercase hex. Used by `doctor` to verify a pinned
+/// embedding model matches the declared digest.
+pub fn sha256_file(path: str) -> str needs { std.sys.Fs } fails { qmd.error.Error } {
+    let bytes: Vec<u8> = try { std.sys.Fs.read(path)? } catch { std.sys.IoError { .. } => fail qmd.error.Error.Io("failed to read $path") }
+    qmd.sha256.sha256_hex(bytes.view_of())
+}
+
+/// Read an environment variable, treating empty or whitespace-only values as unset.
+pub fn non_empty_env(name: str) -> Option<str> needs { std.sys.Env } {
+    match std.sys.Env.var(name) {
+        .Some(v) => non_empty_opt(.Some(v)),
+        .None => .None,
+    }
+}
+
+/// Filter out empty or whitespace-only string options.
+pub fn non_empty_opt(value: Option<str>) -> Option<str> {
+    match value {
+        .Some(v) => {
+            if v.trim().is_empty() { .None } else { .Some(v.clone()) }
+        },
+        .None => .None,
+    }
+}
+
+/// Join a fallback subdirectory onto `$HOME`, failing closed if `$HOME` is unset.
+pub fn home_subdir(home: Option<str>, subdir: str) -> str fails { qmd.error.Error } {
+    match home {
+        .Some(h) => std.path.join(h, subdir),
+        .None => fail qmd.error.Error.Config("home directory could not be determined"),
+    }
+}
+
+/// Resolve the qmd cache directory from `XDG_CACHE_HOME` or `<home>/.cache/qmd`.
+pub fn resolve_cache_dir(xdg_cache: Option<str>, home: Option<str>) -> str fails { qmd.error.Error } {
+    let base: str = match non_empty_opt(xdg_cache) {
+        .Some(xdg_dir) => xdg_dir,
+        .None => home_subdir(home, ".cache")?,
+    }
+    std.path.join(base, "qmd")
+}
+
+/// Resolve the qmd config directory from `QMD_CONFIG_DIR`, `XDG_CONFIG_HOME`,
+/// or `<home>/.config/qmd`.
+pub fn resolve_config_dir(qmd_config: Option<str>, xdg_config: Option<str>, home: Option<str>) -> str fails { qmd.error.Error } {
+    if qmd_config is .Some(explicit) {
+        if !explicit.trim().is_empty() {
+            return explicit.clone()
+        }
+    }
+    let base: str = match non_empty_opt(xdg_config) {
+        .Some(xdg_dir) => xdg_dir,
+        .None => home_subdir(home, ".config")?,
+    }
+    std.path.join(base, "qmd")
+}
+
+/// Resolve the model cache directory from `LLM_CACHE_DIR`, `XDG_CACHE_HOME`,
+/// or `<home>/.cache/qmd/models`.
+pub fn resolve_model_cache_dir(llm_cache: Option<str>, xdg_cache: Option<str>, home: Option<str>) -> str fails { qmd.error.Error } {
+    if llm_cache is .Some(explicit) {
+        if !explicit.trim().is_empty() {
+            return explicit.clone()
+        }
+    }
+    std.path.join(resolve_cache_dir(xdg_cache, home)?, "models")
+}
+
+/// Home directory from the environment (`$HOME`), treating blank as unset.
+pub fn home_dir() -> Option<str> needs { std.sys.Env } {
+    non_empty_env("HOME")
+}
+
+/// Resolve the qmd XDG cache directory (`$XDG_CACHE_HOME/qmd` or `~/.cache/qmd`)
+/// without creating it on disk.
+pub fn cache_dir() -> str needs { std.sys.Env } fails { qmd.error.Error } {
+    resolve_cache_dir(non_empty_env("XDG_CACHE_HOME"), home_dir())?
+}
+
+/// Resolve the database path for a named index, creating parent dirs.
+pub fn db_path(index_name: str) -> str needs { std.sys.Env, std.sys.Fs } fails { qmd.error.Error } {
+    let dir: str = cache_dir()?
+    try { std.sys.Fs.make_dir_all(dir)? } catch { std.sys.IoError { .. } => fail qmd.error.Error.Io("failed to create $dir") }
+    std.path.join(dir, "${index_name}.sqlite")
+}
+
+/// Resolve the config directory (`$QMD_CONFIG_DIR`, `$XDG_CONFIG_HOME/qmd`, or `~/.config/qmd`).
+pub fn config_dir() -> str needs { std.sys.Env } fails { qmd.error.Error } {
+    resolve_config_dir(non_empty_env("QMD_CONFIG_DIR"), non_empty_env("XDG_CONFIG_HOME"), home_dir())?
+}
+
+/// Resolve the config file path for a named index (`~/.config/qmd/{index}.yml`).
+pub fn config_path(index_name: str) -> str needs { std.sys.Env } fails { qmd.error.Error } {
+    std.path.join(config_dir()?, "${index_name}.yml")
+}
+
+/// Resolve the model cache path (`$LLM_CACHE_DIR`, `$XDG_CACHE_HOME/qmd/models`,
+/// or `~/.cache/qmd/models`) without creating it on disk.
+pub fn model_cache_path() -> str needs { std.sys.Env } fails { qmd.error.Error } {
+    resolve_model_cache_dir(non_empty_env("LLM_CACHE_DIR"), non_empty_env("XDG_CACHE_HOME"), home_dir())?
+}
+
+/// Resolve the model cache directory, creating it if needed.
+pub fn model_cache_dir() -> str needs { std.sys.Env, std.sys.Fs } fails { qmd.error.Error } {
+    let dir: str = model_cache_path()?
+    try { std.sys.Fs.make_dir_all(dir)? } catch { std.sys.IoError { .. } => fail qmd.error.Error.Io("failed to create $dir") }
+    dir
+}
+
+// ─── LLM / Embedding configuration ──────────────────────────────────────────
+
+/// LLM operating mode.
+@derive(Eq, Copy, Show)
+pub enum LlmMode {
+    Local
+    Remote
+}
+
+/// LLM configuration loaded from `~/.config/qmd/llm.toml` or environment variables.
+/// Environment variables take precedence over the config file.
+@derive(Eq)
+pub struct LlmConfig {
+    pub mode: LlmMode = .Local
+    pub base_url: Option<str> = .None
+    pub api_key: Option<str> = .None
+    pub model: str = "local-model"
+    pub embed_mode: Option<LlmMode> = .None
+    pub embed_url: Option<str> = .None
+    pub embed_model: Option<str> = .None
+}
+
+/// Parse a simple TOML key/value document (the subset `llm.toml` uses).
+pub fn parse_llm_toml(text: str) -> LlmConfig {
+    let cfg = LlmConfig {}
+    for raw_line in text.lines() {
+        let line: str = strip_toml_comment(raw_line).trim()
+        if line.is_empty() {
+            continue
+        }
+        if !line.contains("=") { continue }
+        let eq: u64 = line.find("=") ?? 0
+        let key: str = line[0..eq].trim()
+        let raw_val: str = line[eq + 1u64..].trim()
+        let val: str = unquote_toml(raw_val)
+        if key == "mode" {
+            cfg.mode = parse_llm_mode(val)
+        } else if key == "base_url" {
+            cfg.base_url = .Some(val)
+        } else if key == "api_key" {
+            cfg.api_key = .Some(val)
+        } else if key == "model" {
+            cfg.model = val
+        } else if key == "embed_mode" {
+            cfg.embed_mode = .Some(parse_llm_mode(val))
+        } else if key == "embed_url" {
+            cfg.embed_url = .Some(val)
+        } else if key == "embed_model" {
+            cfg.embed_model = .Some(val)
+        }
+    }
+    cfg
+}
+
+priv fn strip_toml_comment(line: str) -> str {
+    let in_double: bool = false
+    let in_single: bool = false
+    let i: u64 = 0
+    while i < line.len() {
+        let b: u8 = line.byte(i)
+        if b == 0x22u8 && !in_single {
+            in_double = !in_double
+        } else if b == 0x27u8 && !in_double {
+            in_single = !in_single
+        } else if b == 0x23u8 && !in_double && !in_single {
+            return line[0..i]
+        }
+        i += 1
+    }
+    line.clone()
+}
+
+priv fn unquote_toml(raw: str) -> str {
+    let t: str = raw.trim()
+    if t.len() >= 2u64 && t.starts_with("\"") && t.ends_with("\"") {
+        let inner: view str = t[1u64..t.len() - 1u64]
+        return inner.to_owned().replace("\\\"", "\"").replace("\\\\", "\\")
+    }
+    if t.len() >= 2u64 && t.starts_with("'") && t.ends_with("'") {
+        let inner: view str = t[1u64..t.len() - 1u64]
+        return inner.to_owned()
+    }
+    t.clone()
+}
+
+/// Parse an `LlmMode` from text (case-insensitive; anything but `remote` is `local`).
+pub fn parse_llm_mode(value: str) -> LlmMode {
+    if std.text.ascii_lower_str(value) == "remote" { .Remote } else { .Local }
+}
+
+/// Overlay environment variables onto a config using a lookup function.
+pub fn apply_env_with(mut cfg: LlmConfig, lookup: str -> Option<str>) -> LlmConfig {
+    if lookup("QMD_LLM_MODE") is .Some(v) {
+        cfg.mode = parse_llm_mode(v)
+    }
+    if lookup("QMD_LLM_URL") is .Some(v) {
+        cfg.base_url = .Some(v)
+    }
+    if lookup("QMD_LLM_KEY") is .Some(v) {
+        cfg.api_key = .Some(v)
+    }
+    if lookup("QMD_LLM_MODEL") is .Some(v) {
+        cfg.model = v
+    }
+    if lookup("QMD_EMBED_MODE") is .Some(v) {
+        cfg.embed_mode = .Some(parse_llm_mode(v))
+    }
+    if lookup("QMD_EMBED_URL") is .Some(v) {
+        cfg.embed_url = .Some(v)
+    }
+    if lookup("QMD_EMBED_MODEL") is .Some(v) {
+        cfg.embed_model = .Some(v)
+    }
+    cfg.clone()
+}
+
+/// Overlay process environment variables onto a config.
+pub fn apply_env(mut cfg: LlmConfig) -> LlmConfig needs { std.sys.Env } {
+    apply_env_with(mut cfg, { name: str => std.sys.Env.var(name) })
+}
+
+/// Load config from `~/.config/qmd/llm.toml` if present, then overlay environment variables.
+pub fn load_llm_config() -> LlmConfig needs { std.sys.Env, std.sys.Fs } {
+    let dir: str = config_dir() ?? ""
+    if dir.is_empty() {
+        let empty = LlmConfig {}
+        return apply_env(mut empty)
+    }
+    let path: str = std.path.join(dir, "llm.toml")
+    let text: str = std.sys.Fs.read_text(path) ?? ""
+    if text.is_empty() {
+        let empty = LlmConfig {}
+        return apply_env(mut empty)
+    }
+    let cfg: LlmConfig = parse_llm_toml(text)
+    apply_env(mut cfg)
+}
+
+/// Returns true if LLM is configured for remote mode.
+pub fn is_remote(cfg: LlmConfig) -> bool {
+    cfg.mode == LlmMode.Remote
+}
+
+/// Returns true if embedding is configured for remote mode.
+pub fn embed_is_remote(cfg: LlmConfig) -> bool {
+    match cfg.embed_mode {
+        .Some(m) => m == LlmMode.Remote,
+        .None => cfg.mode == LlmMode.Remote,
+    }
+}
+
+/// Effective embedding base URL (falls back to `base_url`).
+pub fn effective_embed_url(cfg: LlmConfig) -> Option<str> {
+    match cfg.embed_url {
+        .Some(u) => .Some(u.clone()),
+        .None => cfg.base_url.clone(),
+    }
+}

@@ -1,0 +1,48 @@
+namespace qmd.document
+
+/// An indexed document in the store, mirroring `qmd::document::Document`.
+@derive(Eq)
+pub struct Document {
+    pub collection: str
+    pub path: str
+    pub title: str
+    pub hash: str
+    pub modified_at: str
+    pub body_len: u64
+    pub body: Option<str> = .None
+    pub gist: Option<str> = .None
+    pub context: Option<str> = .None
+}
+
+/// Short document id (first 6 hex chars of the hash).
+pub fn Document.docid(d: Document) -> str {
+    let n: u64 = if d.hash.len() < 6u64 { d.hash.len() } else { 6u64 }
+    let out: view str = d.hash[0..n]
+    out.to_owned()
+}
+
+/// Virtual path: `qmd://collection/path`.
+pub fn Document.virtual_path(d: Document) -> str {
+    qmd.path.build_virtual(d.collection, d.path)
+}
+
+/// Display path: `collection/path`.
+pub fn Document.display_path(d: Document) -> str {
+    "${d.collection}/${d.path}"
+}
+
+/// Search result with relevance score.
+@derive(Eq)
+pub struct SearchResult {
+    pub doc: Document
+    pub score: f64
+    pub source: SearchSource
+    pub chunk_pos: Option<u64> = .None
+}
+
+/// Which search backend produced a result.
+@derive(Eq, Copy, Show)
+pub enum SearchSource {
+    Fts
+    Vec
+}

@@ -1,0 +1,60 @@
+namespace qmd.document_tests
+
+test "document: docid takes first six hash chars" {
+    let d = qmd.document.Document {
+        collection: "notes",
+        path: "a/b.md",
+        title: "B",
+        hash: "abcdef0123456789",
+        modified_at: "2026-01-01T00:00:00Z",
+        body_len: 10,
+    }
+    assert d.docid() == "abcdef"
+    assert d.virtual_path() == "qmd://notes/a/b.md"
+    assert d.display_path() == "notes/a/b.md"
+}
+
+test "document: docid handles short and empty hashes" {
+    let short = qmd.document.Document {
+        collection: "c",
+        path: "p",
+        title: "t",
+        hash: "abc",
+        modified_at: "",
+        body_len: 0,
+    }
+    assert short.docid() == "abc"
+    let empty = qmd.document.Document {
+        collection: "c",
+        path: "p",
+        title: "t",
+        hash: "",
+        modified_at: "",
+        body_len: 0,
+    }
+    assert empty.docid() == ""
+}
+
+test "document: search result carries source and chunk position" {
+    let d = qmd.document.Document {
+        collection: "c",
+        path: "p.md",
+        title: "T",
+        hash: "0123456789",
+        modified_at: "now",
+        body_len: 3,
+        body: .Some("abc"),
+        gist: .Some("g"),
+        context: .Some("ctx"),
+    }
+    let r = qmd.document.SearchResult {
+        doc: d,
+        score: 0.75,
+        source: qmd.document.SearchSource.Vec,
+        chunk_pos: .Some(4),
+    }
+    assert r.doc.docid() == "012345"
+    assert r.source == qmd.document.SearchSource.Vec
+    assert r.chunk_pos == .Some(4)
+    assert r.score == 0.75
+}

@@ -1,0 +1,174 @@
+namespace qmd.chunker
+
+// Legacy smart chunker (simple token-count-based), ported from
+// `qmd/src/chunker.rs`.
+
+/// Default chunk size in tokens.
+pub const DEFAULT_CHUNK_SIZE: u64 = 900u64
+
+/// Default overlap between chunks in tokens.
+pub const DEFAULT_OVERLAP: u64 = 135u64
+
+/// A single chunk of a document produced by the chunking algorithm.
+@derive(Eq)
+pub struct Chunk {
+    pub content: str
+    pub start_line: u64
+    pub end_line: u64
+    pub title_path: str
+    pub file_path: str
+}
+
+/// Simple token-count-based chunker with configurable overlap.
+@derive(Copy, Eq)
+pub struct SmartChunker {
+    pub max_tokens: u64
+    pub overlap: u64
+}
+
+pub fn SmartChunker.new(max_tokens: u64, overlap: u64) -> SmartChunker {
+    SmartChunker { max_tokens, overlap }
+}
+
+pub fn SmartChunker.default_config() -> SmartChunker {
+    SmartChunker.new(DEFAULT_CHUNK_SIZE, DEFAULT_OVERLAP)
+}
+
+/// Chunk a file read from disk, extracting a title path automatically.
+pub fn SmartChunker.chunk_file(c: SmartChunker, file_path: str, content: str) -> Vec<Chunk> {
+    let title_path: str = c.extract_title_path(content, file_path)
+    c.chunk_content(content, file_path, title_path)
+}
+
+/// Extract a hierarchical title path from the first heading in content.
+pub fn SmartChunker.extract_title_path(_c: SmartChunker, content: str, file_path: str) -> str {
+    let file_name: str = file_stem(file_path)
+    for line in content.lines() {
+        let trimmed: str = line.trim()
+        if trimmed.starts_with("# ") {
+            let start: u64 = 0
+            while start < trimmed.len() && trimmed.byte(start) == 0x23u8 {
+                start += 1u64
+            }
+            let heading: view str = trimmed[start..]
+            return "${file_name} > ${heading.trim()}"
+        }
+    }
+    file_name
+}
+
+/// Chunk raw content, returning a list of chunks.
+pub fn SmartChunker.chunk_content(c: SmartChunker, content: str, file_path: str, title_path: str) -> Vec<Chunk> {
+    let lines: Vec<str> = content.lines()
+    let chunks: Vec<Chunk> = []
+    if lines.len() == 0u64 {
+        return chunks
+    }
+    let start: u64 = 0
+    while start < lines.len() {
+        let end: u64 = start
+        let token_count: u64 = 0
+        while end < lines.len() && token_count < c.max_tokens {
+            token_count += estimate_tokens(lines[end])
+            end += 1u64
+        }
+        if end > start {
+            let joined: str = ""
+            for i in start..end {
+                if i > start {
+                    joined.push("\n")
+                }
+                joined.push(lines[i])
+            }
+            chunks.push(Chunk {
+                content: joined,
+                start_line: start + 1u64,
+                end_line: end,
+                title_path: title_path.clone(),
+                file_path: file_path.clone(),
+            })
+        }
+        let overlap_tokens: u64 = c.overlap
+        let overlap_count: u64 = 0
+        let new_start: u64 = start
+        let i: u64 = end
+        while i > start {
+            i -= 1u64
+            overlap_count += estimate_tokens(lines[i])
+            new_start = i
+            if overlap_count >= overlap_tokens {
+                break
+            }
+        }
+        if new_start == start {
+            let next: u64 = start + 1u64
+            new_start = if next < lines.len() { next } else { lines.len() }
+        }
+        start = new_start
+    }
+    chunks
+}
+
+/// Estimate token count from character count (chars / 4).
+pub fn estimate_tokens(text: str) -> u64 {
+    qmd.ingest.char_count(text) / 4u64
+}
+
+/// Find logical split points (heading boundaries) in the content.
+pub fn SmartChunker.find_split_points(_c: SmartChunker, content: str) -> Vec<u64> {
+    let points: Vec<u64> = []
+    let lines: Vec<str> = content.lines()
+    for i in 0..lines.len() {
+        let trimmed: str = lines[i].trim()
+        if i > 0u64 && (trimmed.starts_with("# ") || trimmed.starts_with("## ") || trimmed.starts_with("### ")) {
+            points.push(i)
+        }
+    }
+    points
+}
+
+/// Rust `Path::file_stem` for POSIX/Windows separators; `"Unknown"` when empty.
+pub fn file_stem(path: str) -> str {
+    let base: str = basename(path)
+    if base.is_empty() || base == "." || base == ".." {
+        return "Unknown"
+    }
+    let dot: Option<u64> = .None
+    let i: u64 = base.len()
+    while i > 0u64 {
+        if base.byte(i - 1u64) == 0x2eu8 {
+            dot = .Some(i - 1u64)
+            break
+        }
+        i -= 1u64
+    }
+    match dot {
+        .Some(pos) => {
+            if pos == 0u64 {
+                base
+            } else {
+                let stem: view str = base[0..pos]
+                stem.to_owned()
+            }
+        },
+        .None => base,
+    }
+}
+
+priv fn basename(path: str) -> str {
+    let end: u64 = path.len()
+    while end > 0u64 && (path.byte(end - 1u64) == 0x2fu8 || path.byte(end - 1u64) == 0x5cu8) {
+        end -= 1u64
+    }
+    let start: u64 = 0
+    let i: u64 = 0
+    while i < end {
+        let b: u8 = path.byte(i)
+        if b == 0x2fu8 || b == 0x5cu8 {
+            start = i + 1u64
+        }
+        i += 1u64
+    }
+    let out: view str = path[start..end]
+    out.to_owned()
+}

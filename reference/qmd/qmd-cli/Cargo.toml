@@ -1,0 +1,35 @@
+[package]
+name = "qmd-cli"
+version.workspace = true
+edition.workspace = true
+description = "CLI and MCP server for qmd knowledge-base search engine"
+license.workspace = true
+repository.workspace = true
+readme = "../README.md"
+keywords = ["search", "bm25", "vector", "mcp", "knowledge-base"]
+categories = ["command-line-utilities", "database", "search"]
+
+[[bin]]
+name = "qmd"
+path = "src/main.rs"
+
+[dependencies]
+qmd.workspace = true
+anyhow.workspace = true
+clap.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+colored.workspace = true
+humantime.workspace = true
+indicatif.workspace = true
+dirs.workspace = true
+tokio.workspace = true
+axum.workspace = true
+tower-service.workspace = true
+http-body-util.workspace = true
+hyper.workspace = true
+hyper-util.workspace = true
+futures.workspace = true
+
+[lints]
+workspace = true

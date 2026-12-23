@@ -1,0 +1,582 @@
+namespace qmd.chunk
+
+// Smart document chunking for embedding pipelines, ported from
+// `qmd/src/chunk.rs`. Splits documents into overlapping chunks using scored
+// break points, code fence protection, and distance decay.
+
+/// Default chunk size in tokens.
+pub const DEFAULT_CHUNK_TOKENS: u64 = 800u64
+
+/// Default overlap in tokens (~15 % of chunk size).
+pub const DEFAULT_OVERLAP_TOKENS: u64 = 120u64
+
+/// Maximum number of chunks embedded per document to bound worst-case files.
+pub const MAX_CHUNKS_PER_DOC: u64 = 256u64
+
+/// Chars-per-token estimate (prose ≈ 4, code ≈ 2, mixed ≈ 3).
+pub const CHARS_PER_TOKEN: u64 = 4u64
+
+/// Max character budget for frontmatter summary / folder context in chunk prefixes.
+pub const MAX_PREFIX_FIELD_CHARS: u64 = 200u64
+
+/// Snap `idx` down to the nearest UTF-8 character boundary within `s`.
+pub fn floor_char_boundary(s: str, idx: u64) -> u64 {
+    let i: u64 = if idx < s.len() { idx } else { s.len() }
+    while i > 0u64 && !s.is_char_boundary(i) {
+        i -= 1u64
+    }
+    i
+}
+
+/// Snap `idx` up to the nearest UTF-8 character boundary within `s`.
+pub fn ceil_char_boundary(s: str, idx: u64) -> u64 {
+    let i: u64 = if idx < s.len() { idx } else { s.len() }
+    while i < s.len() && !s.is_char_boundary(i) {
+        i += 1u64
+    }
+    i
+}
+
+/// Truncate `s` to at most `max_chars` Unicode scalar values.
+pub fn truncate_chars(s: str, max_chars: u64) -> str {
+    let trimmed: str = s.trim()
+    if qmd.ingest.char_count(trimmed) <= max_chars {
+        return trimmed
+    }
+    let keep: u64 = if max_chars >= 3u64 { max_chars - 3u64 } else { 0u64 }
+    let out: str = ""
+    let taken: u64 = 0
+    for c in trimmed.chars() {
+        if taken >= keep {
+            break
+        }
+        out.push(std.text.from_scalar(c))
+        taken += 1u64
+    }
+    out.push("...")
+    out
+}
+
+/// A text chunk produced by `Chunker`.
+@derive(Eq)
+pub struct Chunk {
+    pub text: str
+    pub pos: u64
+    pub token_count: Option<u64> = .None
+}
+
+/// Convert this chunk's byte offset into a Unicode scalar (`char`) offset in `content`.
+pub fn Chunk.char_offset(ch: Chunk, content: str) -> u64 {
+    let clamped: u64 = floor_char_boundary(content, if ch.pos < content.len() { ch.pos } else { content.len() })
+    let prefix: view str = content[0..clamped]
+    qmd.ingest.char_count(prefix)
+}
+
+/// Structural metadata attached to chunks for deterministic contextual retrieval.
+@derive(Eq)
+pub struct DocumentContext {
+    pub collection: str
+    pub path: str
+    pub title: str
+    pub folder_context: Option<str> = .None
+}
+
+pub fn DocumentContext.new(
+    collection: str,
+    path: str,
+    title: str,
+    folder_context: Option<str>,
+) -> DocumentContext {
+    DocumentContext {
+        collection: collection.clone(),
+        path: path.clone(),
+        title: title.clone(),
+        folder_context: folder_context.clone(),
+    }
+}
+
+/// A document chunk paired with its deterministic contextual embedding payload.
+@derive(Eq)
+pub struct PreparedChunk {
+    pub seq: u64
+    pub char_pos: u64
+    pub embed_title: str
+    pub embed_text: str
+}
+
+/// Trait for token counting, decoupling chunking from a specific model.
+pub trait Tokenizer {
+    fn count_tokens(tok: Self, text: str) -> u64 fails { qmd.error.Error };
+}
+
+/// Configurable document chunker.
+@derive(Copy, Eq)
+pub struct Chunker {
+    pub max_tokens: u64
+    pub overlap_tokens: u64
+}
+
+pub fn Chunker.default() -> Chunker {
+    Chunker { max_tokens: DEFAULT_CHUNK_TOKENS, overlap_tokens: DEFAULT_OVERLAP_TOKENS }
+}
+
+pub fn Chunker.new(max_tokens: u64, overlap_tokens: u64) -> Chunker {
+    Chunker { max_tokens, overlap_tokens }
+}
+
+/// Split a document into token-aware chunks.
+pub fn Chunker.split<T: Tokenizer>(c: Chunker, tok: T, content: str) -> Vec<Chunk> fails { qmd.error.Error } {
+    let total: u64 = tok.count_tokens(content)?
+    if total <= c.max_tokens {
+        return [Chunk { text: content.clone(), pos: 0u64, token_count: .Some(total) }]
+    }
+    let char_chunks: Vec<Chunk> = c.split_chars(content)
+    let result: Vec<Chunk> = []
+    for chunk in move char_chunks {
+        let tokens: u64 = tok.count_tokens(chunk.text)?
+        if tokens <= c.max_tokens {
+            let pos: u64 = chunk.pos
+            let text: str = chunk.text
+            result.push(Chunk { text, pos, token_count: .Some(tokens) })
+        } else {
+            let ratio: f64 = chunk.text.len().to_f64() / tokens.to_f64()
+            let safe_chars: u64 = (c.max_tokens.to_f64() * ratio * 0.95).to_u64()
+            let sub = Chunker.new(safe_chars / CHARS_PER_TOKEN, c.overlap_tokens / 2u64)
+            let subs: Vec<Chunk> = sub.split_chars(chunk.text)
+            for sc in move subs {
+                let t: u64 = tok.count_tokens(sc.text)?
+                let sc_pos: u64 = sc.pos
+                result.push(Chunk {
+                    text: sc.text,
+                    pos: chunk.pos + sc_pos,
+                    token_count: .Some(t),
+                })
+            }
+        }
+    }
+    result
+}
+
+/// Split a document using smart character-based heuristics.
+pub fn Chunker.split_chars(c: Chunker, content: str) -> Vec<Chunk> {
+    let max_chars: u64 = c.max_tokens * CHARS_PER_TOKEN
+    let overlap_chars: u64 = c.overlap_tokens * CHARS_PER_TOKEN
+    let window_chars: u64 = c.max_tokens
+    if content.len() <= max_chars {
+        return [Chunk { text: content.clone(), pos: 0u64, token_count: .None }]
+    }
+    let breaks: Vec<BreakPoint> = scan_break_points(content)
+    let fences: Vec<FenceRange> = scan_code_fences(content)
+    let chunks: Vec<Chunk> = []
+    let pos: u64 = 0
+    while pos < content.len() {
+        let target_raw: u64 = if max_chars > content.len() - pos { content.len() } else { pos + max_chars }
+        let target_end: u64 = floor_char_boundary(content, target_raw)
+        let end: u64 = target_end
+        if end < content.len() {
+            match find_best_cutoff(breaks, target_end, window_chars, fences) {
+                .Some(bp) => {
+                    if bp > pos && bp <= target_end && content.is_char_boundary(bp) {
+                        end = bp
+                    }
+                },
+                .None => (),
+            }
+        }
+        if end <= pos || !content.is_char_boundary(end) {
+            let step: u64 = if max_chars > 1u64 { max_chars } else { 1u64 }
+            let raw: u64 = if step > content.len() - pos { content.len() } else { pos + step }
+            let fallback: u64 = ceil_char_boundary(content, raw)
+            if fallback > pos {
+                end = fallback
+            } else {
+                end = ceil_char_boundary(content, pos + 1u64)
+            }
+        }
+        let piece: view str = content[pos..end]
+        chunks.push(Chunk { text: piece.to_owned(), pos, token_count: .None })
+        if end >= content.len() {
+            break
+        }
+        let back: u64 = if overlap_chars > end { 0u64 } else { end - overlap_chars }
+        let next: u64 = floor_char_boundary(content, back)
+        let last_pos: u64 = chunks[chunks.len() - 1u64].pos
+        if next <= last_pos {
+            pos = end
+        } else {
+            pos = next
+        }
+    }
+    chunks
+}
+
+/// A scored position where the document may be cut.
+@derive(Copy, Eq)
+pub struct BreakPoint {
+    pub pos: u64
+    pub score: u32
+}
+
+/// Ranked break-point patterns (descending importance).
+pub const PATTERNS: [(str, u32); 15] = [
+    ("\n# ", 100u32),
+    ("\n## ", 90u32),
+    ("\n### ", 85u32),
+    ("\n#### ", 80u32),
+    ("\n```", 75u32),
+    ("\n---", 70u32),
+    ("\n\n", 60u32),
+    ("\n- ", 45u32),
+    ("\n* ", 45u32),
+    ("\n1. ", 45u32),
+    (". ", 30u32),
+    (".\n", 30u32),
+    ("? ", 25u32),
+    ("! ", 25u32),
+    ("\n", 10u32),
+]
+
+/// Scan the entire document for break points, returning them sorted by position.
+pub fn scan_break_points(content: str) -> Vec<BreakPoint> {
+    let points: Vec<BreakPoint> = []
+    for i in 0..PATTERNS.len() {
+        let pat: str = PATTERNS[i].0
+        let score: u32 = PATTERNS[i].1
+        let start: u64 = 0
+        while start <= content.len() {
+            let idx: u64 = try { content.find_from(pat, start)? } catch { std.NotFound { .. } => break }
+            let abs: u64 = idx
+            let cut: u64 = if pat.starts_with("\n") { abs + 1u64 } else { abs + pat.len() }
+            if cut > 0u64 && cut < content.len() {
+                points.push(BreakPoint { pos: cut, score })
+            }
+            let step: u64 = if pat.len() > 1u64 { pat.len() } else { 1u64 }
+            start = abs + step
+        }
+    }
+    points.sort_by({ (a: BreakPoint, b: BreakPoint) -> Ordering => a.pos.cmp(b.pos) })
+    let deduped: Vec<BreakPoint> = []
+    for bp in points {
+        if deduped.len() == 0u64 || deduped[deduped.len() - 1u64].pos != bp.pos {
+            deduped.push(bp)
+        }
+    }
+    deduped
+}
+
+/// A byte range `[start, end)` inside a fenced code block.
+@derive(Copy, Eq)
+pub struct FenceRange {
+    pub start: u64
+    pub end: u64
+}
+
+/// Scan for fenced code blocks (triple-backtick or triple-tilde).
+pub fn scan_code_fences(content: str) -> Vec<FenceRange> {
+    let ranges: Vec<FenceRange> = []
+    let open: Option<u64> = .None
+    let pos: u64 = 0
+    while pos <= content.len() {
+        let line_end: u64 = match find_byte(content, 0x0au8, pos) {
+            .Some(i) => i,
+            .None => content.len(),
+        }
+        let line: view str = content[pos..line_end]
+        let trimmed: view str = line.trim()
+        if trimmed.starts_with("```") || trimmed.starts_with("~~~") {
+            match open {
+                .Some(start) => {
+                    ranges.push(FenceRange { start, end: pos + line.len() })
+                    open = .None
+                },
+                .None => open = .Some(pos),
+            }
+        }
+        if line_end >= content.len() {
+            break
+        }
+        pos = line_end + 1u64
+    }
+    ranges
+}
+
+/// Check if a position falls inside any fenced code block.
+pub fn inside_fence(pos: u64, fences: Vec<FenceRange>) -> bool {
+    for f in fences {
+        if pos > f.start && pos < f.end {
+            return true
+        }
+    }
+    false
+}
+
+/// Find the best break point near `target` within `±window` chars.
+pub fn find_best_cutoff(breaks: Vec<BreakPoint>, target: u64, window: u64, fences: Vec<FenceRange>) -> Option<u64> {
+    let lo: u64 = if target > window { target - window } else { 0u64 }
+    let hi: u64 = target + window / 4u64
+    let found: bool = false
+    let best_pos: u64 = 0
+    let best_score: f64 = 0.0
+    for bp in breaks {
+        if bp.pos >= lo && bp.pos <= hi && !inside_fence(bp.pos, fences) {
+            let score: f64 = weighted_score(bp, target, window)
+            if !found || score >= best_score {
+                found = true
+                best_pos = bp.pos
+                best_score = score
+            }
+        }
+    }
+    if found { .Some(best_pos) } else { .None }
+}
+
+/// Score a break point factoring in distance decay from `target`.
+pub fn weighted_score(bp: BreakPoint, target: u64, window: u64) -> f64 {
+    let dist: f64 = (if bp.pos > target { bp.pos - target } else { target - bp.pos }).to_f64()
+    let w: f64 = window.to_f64()
+    let ratio: f64 = dist / w
+    let raw: f64 = 1.0 - ratio * ratio
+    let proximity: f64 = if raw > 0.0 { raw } else { 0.0 }
+    bp.score.to_f64() * proximity
+}
+
+/// Extract a compact frontmatter summary (`description` or `summary`) if present.
+pub fn extract_frontmatter_description(body: str) -> Option<str> {
+    let fm: str = match qmd.ingest.frontmatter_block(body) {
+        .Some(f) => f,
+        .None => return .None,
+    }
+    let keys: [str; 2] = ["description", "summary"]
+    for i in 0..2u64 {
+        match qmd.ingest.frontmatter_field(fm, keys[i]) {
+            .Some(raw) => {
+                let cleaned: str = collapse_whitespace(qmd.ingest.trim_char(qmd.ingest.trim_char(raw.trim(), 0x22u8), 0x27u8))
+                if !cleaned.is_empty() {
+                    return .Some(truncate_chars(cleaned, MAX_PREFIX_FIELD_CHARS))
+                }
+            },
+            .None => (),
+        }
+    }
+    .None
+}
+
+priv fn collapse_whitespace(s: str) -> str {
+    let out: str = ""
+    let pending_space: bool = false
+    for i in 0..s.len() {
+        let b: u8 = s.byte(i)
+        let ws: bool = b == 0x20u8 || b == 0x09u8 || b == 0x0au8 || b == 0x0du8
+        if ws {
+            if out.len() > 0u64 {
+                pending_space = true
+            }
+        } else {
+            if pending_space {
+                out.push(" ")
+                pending_space = false
+            }
+            let ch: view str = s[i..i + 1u64]
+            out.push(ch)
+        }
+    }
+    out
+}
+
+/// Parse a markdown ATX heading (`# ` .. `###### `), returning level and cleaned title.
+pub fn parse_atx_heading(line: str) -> Option<(u8, str)> {
+    let start: u64 = 0
+    while start < line.len() && (line.byte(start) == 0x20u8 || line.byte(start) == 0x09u8) {
+        start += 1u64
+    }
+    let trimmed_start: view str = line[start..]
+    let hashes: u64 = 0
+    while hashes < trimmed_start.len() && trimmed_start.byte(hashes) == 0x23u8 {
+        hashes += 1u64
+    }
+    if hashes < 1u64 || hashes > 6u64 {
+        return .None
+    }
+    let after_hashes: view str = trimmed_start[hashes..]
+    if !(after_hashes.starts_with(" ") || after_hashes.starts_with("\t")) {
+        return .None
+    }
+    let text: str = after_hashes.trim().clone()
+    let end: u64 = text.len()
+    while end > 0u64 && text.byte(end - 1u64) == 0x23u8 {
+        end -= 1u64
+    }
+    if end < text.len() {
+        let without: view str = text[0..end]
+        if without.is_empty() || without.ends_with(" ") || without.ends_with("\t") {
+            text = without.trim().clone()
+        }
+    }
+    if text.is_empty() {
+        return .None
+    }
+    .Some((hashes.to_u8(), text))
+}
+
+/// Return the hierarchical ATX heading breadcrumb active at `byte_offset` in `body`.
+pub fn heading_path_at(body: str, byte_offset: u64) -> Vec<str> {
+    let stack: Vec<(u8, str)> = []
+    let offset: u64 = 0
+    let line_idx: u64 = 0
+    let in_frontmatter: bool = false
+    let active_fence: u8 = 0u8
+    while offset < body.len() {
+        if offset > byte_offset {
+            break
+        }
+        let line_end: u64 = match find_byte(body, 0x0au8, offset) {
+            .Some(i) => i + 1u64,
+            .None => body.len(),
+        }
+        let raw_line: view str = body[offset..line_end]
+        let line: view str = trim_crlf(raw_line)
+        let trimmed: view str = line.trim()
+        if line_idx == 0u64 && trimmed == "---" {
+            in_frontmatter = true
+            offset = line_end
+            line_idx += 1u64
+            continue
+        }
+        if in_frontmatter {
+            if trimmed.len() >= 3u64 && all_dashes(trimmed) {
+                in_frontmatter = false
+            }
+            offset = line_end
+            line_idx += 1u64
+            continue
+        }
+        if active_fence != 0u8 {
+            if (active_fence == 1u8 && trimmed.starts_with("```")) || (active_fence == 2u8 && trimmed.starts_with("~~~")) {
+                active_fence = 0u8
+            }
+            offset = line_end
+            line_idx += 1u64
+            continue
+        }
+        if trimmed.starts_with("```") {
+            active_fence = 1u8
+            offset = line_end
+            line_idx += 1u64
+            continue
+        }
+        if trimmed.starts_with("~~~") {
+            active_fence = 2u8
+            offset = line_end
+            line_idx += 1u64
+            continue
+        }
+        match parse_atx_heading(line) {
+            .Some((level, heading)) => {
+                while stack.len() > 0u64 && stack[stack.len() - 1u64].0 >= level {
+                    stack.truncate(stack.len() - 1u64)
+                }
+                stack.push((level, heading))
+            },
+            .None => (),
+        }
+        offset = line_end
+        line_idx += 1u64
+    }
+    let out: Vec<str> = []
+    for i in 0..stack.len() {
+        out.push(stack[i].1.clone())
+    }
+    out
+}
+
+/// Split `body` into UTF-8-safe chunks and prepend deterministic structural context.
+pub fn prepare_document_chunks(chunker: Chunker, ctx: DocumentContext, body: str) -> Vec<PreparedChunk> {
+    let doc_title: str = if ctx.title.trim().is_empty() { ctx.path.clone() } else { ctx.title.trim().clone() }
+    let base_title: str = if ctx.collection.is_empty() {
+        doc_title.clone()
+    } else {
+        "[${ctx.collection}] ${doc_title}"
+    }
+    let folder_ctx: Option<str> = match ctx.folder_context {
+        .Some(fc) => {
+            let t: str = fc.trim()
+            if t.is_empty() { .None } else { .Some(truncate_chars(t, MAX_PREFIX_FIELD_CHARS)) }
+        },
+        .None => .None,
+    }
+    let summary: Option<str> = extract_frontmatter_description(body)
+    let chunks: Vec<Chunk> = chunker.split_chars(body)
+    let out: Vec<PreparedChunk> = []
+    let seq: u64 = 0
+    for chunk in chunks {
+        if seq >= MAX_CHUNKS_PER_DOC {
+            break
+        }
+        let headings: Vec<str> = heading_path_at(body, chunk.pos)
+        let section_headings: Vec<str> = if headings.len() == 1u64 && std.text.eq_ignore_ascii_case(headings[0], doc_title) {
+            []
+        } else {
+            headings
+        }
+        let embed_title: str = if section_headings.len() == 0u64 {
+            base_title.clone()
+        } else {
+            "${base_title} | ${std.text.join(section_headings, " > ")}"
+        }
+        let header_lines: Vec<str> = []
+        if !ctx.path.is_empty() {
+            header_lines.push("Document: ${ctx.path}")
+        }
+        match folder_ctx {
+            .Some(fc) => header_lines.push("Context: ${fc}"),
+            .None => (),
+        }
+        match summary {
+            .Some(desc) => header_lines.push("Summary: ${desc}"),
+            .None => (),
+        }
+        if section_headings.len() > 0u64 {
+            header_lines.push("Section: ${std.text.join(section_headings, " > ")}")
+        }
+        let char_pos: u64 = chunk.char_offset(body)
+        let embed_text: str = if header_lines.len() == 0u64 {
+            chunk.text.clone()
+        } else {
+            "${std.text.join(header_lines, "\n")}\n\n${chunk.text}"
+        }
+        out.push(PreparedChunk { seq, char_pos, embed_title, embed_text })
+        seq += 1u64
+    }
+    out
+}
+
+priv fn find_byte(s: str, needle: u8, from: u64) -> Option<u64> {
+    let i: u64 = from
+    while i < s.len() {
+        if s.byte(i) == needle {
+            return .Some(i)
+        }
+        i += 1u64
+    }
+    .None
+}
+
+priv fn trim_crlf(raw: view str) -> view str {
+    let end: u64 = raw.len()
+    while end > 0u64 && (raw.byte(end - 1u64) == 0x0au8 || raw.byte(end - 1u64) == 0x0du8) {
+        end -= 1u64
+    }
+    raw[0..end]
+}
+
+priv fn all_dashes(s: view str) -> bool {
+    if s.is_empty() {
+        return false
+    }
+    for i in 0..s.len() {
+        if s.byte(i) != 0x2du8 {
+            return false
+        }
+    }
+    true
+}

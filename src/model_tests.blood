@@ -1,0 +1,68 @@
+namespace qmd.model_tests
+
+test "model: default specs match the Rust constants" {
+    assert qmd.model.EMBED.filename == "embeddinggemma-300M-Q8_0.gguf"
+    assert qmd.model.EMBED.uri == "hf:ggml-org/embeddinggemma-300M-GGUF/embeddinggemma-300M-Q8_0.gguf"
+    assert qmd.model.RERANK.filename == "bge-reranker-v2-m3-Q4_K_M.gguf"
+    assert qmd.model.GENERATE.filename == "qmd-query-expansion-1.7B-q4_k_m.gguf"
+    let specs = qmd.model.default_specs()
+    assert specs.len() == 3u64
+    assert specs[0].filename == qmd.model.EMBED.filename
+}
+
+test "model: parse_hf_uri and hf_url" {
+    let hf = qmd.model.parse_hf_uri("hf:ggml-org/embeddinggemma-300M-GGUF/embeddinggemma-300M-Q8_0.gguf") ?? qmd.model.HfRef { repo: "", file: "" }
+    assert hf.repo == "ggml-org/embeddinggemma-300M-GGUF"
+    assert hf.file == "embeddinggemma-300M-Q8_0.gguf"
+    assert qmd.model.hf_url(hf) == "https://huggingface.co/ggml-org/embeddinggemma-300M-GGUF/resolve/main/embeddinggemma-300M-Q8_0.gguf"
+    assert qmd.model.parse_hf_uri("plain.gguf") == .None
+    assert qmd.model.parse_hf_uri("hf:only/two") == .None
+    let nested = qmd.model.parse_hf_uri("hf:user/repo/sub/file.gguf") ?? qmd.model.HfRef { repo: "", file: "" }
+    assert nested.file == "sub/file.gguf"
+    assert qmd.model.filename_from_uri("hf:user/repo/file.gguf") == "file.gguf"
+    assert qmd.model.filename_from_uri("plain.gguf") == "plain.gguf"
+}
+
+test "model: model_path_in joins cache dir" {
+    assert qmd.model.model_path_in("/cache/models", "a.gguf") == "/cache/models/a.gguf"
+}
+
+test "model: cache pin counts nest and release on last drop" {
+    let state = qmd.model.ModelCacheState {}
+    assert state.strong_pins == 0u64
+    let state = qmd.model.pin_acquire(state)
+    assert state.strong_pins == 1u64
+    let state = qmd.model.pin_cache_entry(state)
+    assert state.strong_entries == 1u64
+    let state = qmd.model.pin_acquire(state)
+    assert state.strong_pins == 2u64
+    let state = qmd.model.pin_release(state)
+    assert state.strong_pins == 1u64
+    assert state.strong_entries == 1u64
+    let state = qmd.model.pin_release(state)
+    assert state.strong_pins == 0u64
+    assert state.strong_entries == 0u64
+    let state = qmd.model.pin_release(state)
+    assert state.strong_pins == 0u64
+}
+
+test "model: cache_entry ignored when unpinned" {
+    let state = qmd.model.ModelCacheState {}
+    let state = qmd.model.pin_cache_entry(state)
+    assert state.strong_entries == 0u64
+}
+
+test "model: get_path, exists, and list_cached over MemFs" {
+    let env = std.sys.EnvMap.empty().set("HOME", "/home/u")?.set("LLM_CACHE_DIR", "/models")?
+    provide { std.sys.MemFs, std.sys.Env.Fixed(env) } {
+        std.sys.Fs.create_dir("/models")?
+        std.sys.write_text("/models/a.gguf", "x")?
+        std.sys.write_text("/models/b.txt", "y")?
+        assert qmd.model.exists("a.gguf")?
+        assert !qmd.model.exists("b.gguf")?
+        assert qmd.model.get_path("a.gguf")? == "/models/a.gguf"
+        assert (qmd.model.get_path("missing.gguf") ?? "missing") == "missing"
+        let cached = qmd.model.list_cached()?
+        assert cached == ["a.gguf"]
+    }
+}

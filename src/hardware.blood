@@ -1,0 +1,53 @@
+namespace qmd.hardware
+
+// Hardware detection and resource estimation, ported from
+// `qmd/src/hardware.rs`. Parsing is pure; `total_memory` runs the platform
+// probe through `std.sys.Process`.
+
+/// Fallback total memory (4 GiB) when detection fails.
+pub const FALLBACK_MEMORY: u64 = 4294967296u64
+
+/// Parse `sysctl -n hw.memsize` output.
+pub fn parse_macos_memsize(output: str) -> Option<u64> {
+    let t: str = output.trim()
+    if t.is_empty() {
+        return .None
+    }
+    let v: u64 = try { std.text.parse_u64(t)? } catch { std.Overflow { .. } => return .None, std.Malformed { .. } => return .None }
+    .Some(v)
+}
+
+/// Parse `grep MemTotal /proc/meminfo` output (kB → bytes).
+pub fn parse_linux_meminfo(output: str) -> Option<u64> {
+    let parts: Vec<str> = qmd.search.split_whitespace(output)
+    if parts.len() < 2u64 {
+        return .None
+    }
+    let kb: u64 = try { std.text.parse_u64(parts[1])? } catch { std.Overflow { .. } => return .None, std.Malformed { .. } => return .None }
+    .Some(kb * 1024u64)
+}
+
+/// Get total system memory in bytes (4 GiB fallback if detection fails).
+pub fn total_memory() -> u64 needs { std.sys.Process } {
+    if std.os.macos() {
+        let cmd = std.sys.command("sysctl")
+        std.sys.arg(mut cmd, "-n")
+        std.sys.arg(mut cmd, "hw.memsize")
+        let out: std.sys.Output = try { std.sys.Process.run_status(cmd)? } catch { std.sys.IoError { .. } => return FALLBACK_MEMORY }
+        match parse_macos_memsize(out.stdout) {
+            .Some(v) => return v,
+            .None => return FALLBACK_MEMORY,
+        }
+    }
+    if std.os.linux() {
+        let cmd = std.sys.command("grep")
+        std.sys.arg(mut cmd, "MemTotal")
+        std.sys.arg(mut cmd, "/proc/meminfo")
+        let out: std.sys.Output = try { std.sys.Process.run_status(cmd)? } catch { std.sys.IoError { .. } => return FALLBACK_MEMORY }
+        match parse_linux_meminfo(out.stdout) {
+            .Some(v) => return v,
+            .None => return FALLBACK_MEMORY,
+        }
+    }
+    FALLBACK_MEMORY
+}

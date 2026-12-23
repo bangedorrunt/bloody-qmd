@@ -1,0 +1,83 @@
+namespace qmd
+
+// QMD — Query Markdown Documents. Public API surface for the pure core.
+//
+// Module map:
+// - `qmd.config`       platform paths, env overrides, LLM config, sha256_file
+// - `qmd.collections`  YAML collection config, context resolution, ConfigManager
+// - `qmd.path`         virtual `qmd://` paths, exclusions, docids
+// - `qmd.document`     Document, SearchResult, SearchSource
+// - `qmd.ingest`       frontmatter, gist, title, drift, content hash
+// - `qmd.chunker`      legacy SmartChunker (line/token based)
+// - `qmd.chunk`        smart scored-break-point Chunker, heading paths, prepared chunks
+// - `qmd.search`       Query types, FTS5 query builder, RRF, snippets, validation
+// - `qmd.formatter`    JSON/CSV/XML/Markdown/Files/CLI output
+// - `qmd.generate`     query-expansion prompt + parsing + TextGenerator seam
+// - `qmd.model`        ModelSpec/URIs/cache paths + pin state machine
+// - `qmd.models.manager` known model list, cache manager
+// - `qmd.hardware`     memory detection
+// - `qmd.doctor`       pure health checks
+// - `qmd.sha256`       pure SHA-256 (content hashes, model pins)
+// - `qmd.verify.*`     pkg/verify models over the pure code
+
+/// Library version, matching the Rust reference (`qmd` v1.3.0).
+pub const VERSION: str = "1.3.0"
+
+/// Return the library version string.
+pub fn version() -> str { VERSION }
+
+/// Default smart chunker (800 tokens, 120 overlap).
+pub fn default_chunker() -> qmd.chunk.Chunker {
+    qmd.chunk.Chunker.default()
+}
+
+/// Parse a virtual path into `(collection, file_path)`.
+pub fn parse_virtual_path(path: str) -> Option<(str, str)> {
+    qmd.path.parse_virtual(path)
+}
+
+/// Build a virtual path `qmd://collection/path`.
+pub fn virtual_path(collection: str, path: str) -> str {
+    qmd.path.build_virtual(collection, path)
+}
+
+/// Chunk markdown with the default smart chunker.
+pub fn chunk_markdown(content: str) -> Vec<qmd.chunk.Chunk> {
+    qmd.chunk.Chunker.default().split_chars(content)
+}
+
+/// Prepare contextual embedding chunks for a document.
+pub fn prepare_chunks(
+    collection: str,
+    path: str,
+    title: str,
+    folder_context: Option<str>,
+    body: str,
+) -> Vec<qmd.chunk.PreparedChunk> {
+    let ctx = qmd.chunk.DocumentContext.new(collection, path, title, folder_context)
+    qmd.chunk.prepare_document_chunks(qmd.chunk.Chunker.default(), ctx, body)
+}
+
+/// Generate a gist for document content.
+pub fn gist(content: str) -> str {
+    qmd.ingest.generate_gist(content)
+}
+
+/// Extract a title from content and filename.
+pub fn title(content: str, filename: str) -> str {
+    qmd.ingest.extract_title(content, filename)
+}
+
+/// Format search results.
+pub fn format_search_results(
+    results: Vec<qmd.document.SearchResult>,
+    fmt: qmd.formatter.Format,
+    opts: qmd.formatter.FormatOptions,
+) -> str {
+    qmd.formatter.format_results(results, fmt, opts)
+}
+
+/// Model specs for embedding, rerank, and generation.
+pub fn model_specs() -> [qmd.model.ModelSpec; 3] {
+    qmd.model.default_specs()
+}

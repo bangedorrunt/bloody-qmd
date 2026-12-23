@@ -1,0 +1,35 @@
+namespace qmd.error
+
+/// Unified error type for all qmd operations, mirroring `qmd::error::Error`.
+@derive(Eq, Show)
+pub enum Error {
+    Database(str)
+    Io(str)
+    Yaml(str)
+    Json(str)
+    Http(str)
+    Config(str)
+    CollectionNotFound(str)
+    DocumentNotFound(str)
+    Model(str)
+}
+
+/// Render an error the way the Rust `Display` impl does.
+pub fn Error.message(e: Error) -> str {
+    match e {
+        Error.Database(m) => "database: $m",
+        Error.Io(m) => "io: $m",
+        Error.Yaml(m) => "yaml: $m",
+        Error.Json(m) => "json: $m",
+        Error.Http(m) => "http: $m",
+        Error.Config(m) => "config: $m",
+        Error.CollectionNotFound(m) => "collection not found: $m",
+        Error.DocumentNotFound(m) => "document not found: $m",
+        Error.Model(m) => "model: $m",
+    }
+}
+
+/// Convenience constructor for a configuration error.
+pub fn config_error(message: str) -> Error {
+    Error.Config(message.clone())
+}

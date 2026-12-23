@@ -1,0 +1,390 @@
+namespace qmd.verify.chunk_model
+
+/// Abstract state of the line-based chunking loop (`SmartChunker.chunk_content`
+/// in `src/chunker.blood`): document line count, token budget, overlap, and the
+/// chunk sequence invariants (progress, coverage, overlap, 1-based starts,
+/// token budget).
+@derive(Eq, Ord, Hash, Copy)
+pub struct ChunkState {
+    pub lines: u8
+    pub max_tokens: u8
+    pub overlap: u8
+    pub phase: u8
+    pub chunks: u8
+    pub first_start: u8
+    pub last_end: u8
+    pub max_chunk_lines: u8
+    pub progress: bool
+    pub covered: bool
+    pub overlap_ok: bool
+}
+
+@derive(Eq, Ord, Hash, Copy)
+pub enum ChunkAct {
+    SetDoc { lines: u8 }
+    SetConfig { max_tokens: u8, overlap: u8 }
+    Run
+}
+
+/// `bug` 0 honest; 1 skips overlap; 2 drops the forward-progress guard;
+/// 3 drops the last chunk; 4 emits 0-based start lines; 5 ignores max_tokens;
+/// 6 always restarts overlap at line 0.
+@derive(Copy)
+pub struct ChunkModel {
+    pub bug: u8,
+}
+
+priv fn initial_state() -> ChunkState {
+    ChunkState {
+        lines: 0,
+        max_tokens: 0,
+        overlap: 0,
+        phase: 0,
+        chunks: 0,
+        first_start: 0,
+        last_end: 0,
+        max_chunk_lines: 0,
+        progress: true,
+        covered: false,
+        overlap_ok: true,
+    }
+}
+
+priv fn action_name(a: ChunkAct) -> str {
+    match a {
+        ChunkAct.SetDoc { lines } => "set-doc ${lines}",
+        ChunkAct.SetConfig { max_tokens, overlap } => "set-config ${max_tokens} ${overlap}",
+        ChunkAct.Run => "run",
+    }
+}
+
+impl verify.Named<ChunkAct> for ChunkModel {
+    fn action_name(_m: Self, a: ChunkAct) -> str { action_name(a) }
+}
+
+priv fn model_step(m: ChunkModel, s: ChunkState, a: ChunkAct) -> Option<ChunkState> {
+    match a {
+        ChunkAct.SetDoc { lines } => {
+            if s.phase != 0u8 || lines == 0u8 || lines > 6u8 { return .None }
+            .Some(ChunkState { lines, ..s })
+        },
+        ChunkAct.SetConfig { max_tokens, overlap } => {
+            if s.phase != 0u8 || max_tokens == 0u8 || max_tokens > 4u8 || overlap > 3u8 { return .None }
+            .Some(ChunkState { max_tokens, overlap, ..s })
+        },
+        ChunkAct.Run => {
+            if s.phase != 0u8 || s.lines == 0u8 || s.max_tokens == 0u8 { return .None }
+            let out = ChunkState {
+                phase: 1,
+                chunks: 0,
+                first_start: 0,
+                last_end: 0,
+                max_chunk_lines: 0,
+                progress: true,
+                covered: false,
+                overlap_ok: true,
+                ..s
+            }
+            let start: u8 = 0
+            let prev_start: u8 = 0
+            let prev_end: u8 = 0
+            let prev_len: u8 = 0
+            let guard: u8 = 0
+            while start < s.lines && guard < 32u8 {
+                guard += 1u8
+                let end: u8 = start
+                let token_count: u8 = 0
+                if m.bug == 5u8 {
+                    end = s.lines
+                } else {
+                    while end < s.lines && token_count < s.max_tokens {
+                        token_count += 1u8
+                        end += 1u8
+                    }
+                }
+                if end > start {
+                    let drop_last: bool = m.bug == 3u8 && end == s.lines && out.chunks > 0u8
+                    if !drop_last {
+                        out.chunks += 1u8
+                        if out.chunks == 1u8 {
+                            out.first_start = if m.bug == 4u8 { start } else { start + 1u8 }
+                        }
+                        out.last_end = end
+                        let len: u8 = end - start
+                        if len > out.max_chunk_lines {
+                            out.max_chunk_lines = len
+                        }
+                        if out.chunks > 1u8 {
+                            if start <= prev_start {
+                                out.progress = false
+                            }
+                            if s.overlap > 0u8 && prev_len > 1u8 && start >= prev_end {
+                                out.overlap_ok = false
+                            }
+                        }
+                        prev_start = start
+                        prev_end = end
+                        prev_len = len
+                    }
+                }
+                let new_start: u8 = start
+                if m.bug == 1u8 {
+                    new_start = end
+                } else if m.bug == 6u8 {
+                    new_start = 0u8
+                } else {
+                    let overlap_count: u8 = 0
+                    let i: u8 = end
+                    while i > start {
+                        i -= 1u8
+                        overlap_count += 1u8
+                        new_start = i
+                        if overlap_count >= s.overlap {
+                            break
+                        }
+                    }
+                    if new_start == start {
+                        if m.bug == 2u8 {
+                            // no forward-progress guard
+                        } else {
+                            new_start = if start + 1u8 < s.lines { start + 1u8 } else { s.lines }
+                        }
+                    }
+                }
+                if new_start == start && m.bug == 2u8 {
+                    out.progress = false
+                    break
+                }
+                start = new_start
+            }
+            out.covered = out.last_end == s.lines
+            .Some(out)
+        },
+    }
+}
+
+priv fn model_check(s: ChunkState, mut broken: Vec<verify.FailureId>) {
+    if s.phase == 1u8 {
+        if s.chunks == 0u8 {
+            broken.push(verify.FailureId.invariant("chunks-nonempty", verify.FailureKind.Custom("no-chunks")))
+        }
+        if s.first_start != 1u8 {
+            broken.push(verify.FailureId.invariant("start-one-based", verify.FailureKind.Custom("bad-first-start")))
+        }
+        if !s.progress {
+            broken.push(verify.FailureId.invariant("forward-progress", verify.FailureKind.Custom("stalled")))
+        }
+        if !s.covered {
+            broken.push(verify.FailureId.invariant("covers-all-lines", verify.FailureKind.Custom("dropped-tail")))
+        }
+        if !s.overlap_ok {
+            broken.push(verify.FailureId.invariant("overlap-when-configured", verify.FailureKind.Custom("missing-overlap")))
+        }
+        if s.max_chunk_lines > s.max_tokens {
+            broken.push(verify.FailureId.invariant("max-tokens-respected", verify.FailureKind.Custom("chunk-too-large")))
+        }
+        if s.chunks > s.lines {
+            broken.push(verify.FailureId.invariant("chunks-bounded", verify.FailureKind.Custom("too-many-chunks")))
+        }
+    }
+    if s.phase == 0u8 && (s.chunks != 0u8 || s.first_start != 0u8 || s.last_end != 0u8) {
+        broken.push(verify.FailureId.invariant("idle-clean", verify.FailureKind.Custom("configured-with-output")))
+    }
+}
+
+impl verify.Model<ChunkState, ChunkAct> for ChunkModel {
+    fn init(_m: Self, mut out: Vec<ChunkState>) {
+        out.push(initial_state())
+    }
+
+    fn actions(_m: Self, s: ChunkState, mut out: Vec<ChunkAct>) {
+        if s.phase == 0u8 {
+            for lines in 1..=6u8 {
+                out.push(ChunkAct.SetDoc { lines })
+            }
+            for max_tokens in 1..=4u8 {
+                for overlap in 0..=3u8 {
+                    out.push(ChunkAct.SetConfig { max_tokens, overlap })
+                }
+            }
+            if s.lines > 0u8 && s.max_tokens > 0u8 {
+                out.push(ChunkAct.Run)
+            }
+        }
+    }
+
+    fn step(m: Self, s: ChunkState, a: ChunkAct) -> Option<ChunkState> {
+        model_step(m, s, a)
+    }
+
+    fn check(_m: Self, s: ChunkState, mut broken: Vec<verify.FailureId>) {
+        model_check(s, mut broken)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// SUT wrapping the real pure SmartChunker.chunk_content
+// ---------------------------------------------------------------------------
+
+pub struct ChunkSut {
+    pub lines: u8,
+    pub max_tokens: u8,
+    pub overlap: u8,
+    pub phase: u8,
+    pub chunks: Vec<qmd.chunker.Chunk>,
+}
+
+priv fn new_sut() -> ChunkSut {
+    ChunkSut { lines: 0, max_tokens: 0, overlap: 0, phase: 0, chunks: [] }
+}
+
+priv fn make_content(lines: u8) -> str {
+    let content: str = ""
+    for i in 0..lines {
+        if i > 0u8 {
+            content.push("\n")
+        }
+        content.push("abcd")
+    }
+    content
+}
+
+priv fn observe_chunks(sut: ChunkSut) -> ChunkState {
+    let chunks: u8 = sut.chunks.len().to_u8()
+    let first_start: u8 = if chunks > 0u8 { sut.chunks[0].start_line.to_u8() } else { 0u8 }
+    let last_end: u8 = if chunks > 0u8 { sut.chunks[chunks - 1u8].end_line.to_u8() } else { 0u8 }
+    let max_chunk_lines: u8 = 0u8
+    let progress: bool = true
+    let overlap_ok: bool = true
+    let prev_start: u8 = 0u8
+    let prev_end: u8 = 0u8
+    let prev_len: u8 = 0u8
+    for i in 0..chunks {
+        let ch = sut.chunks[i]
+        let len: u8 = (ch.end_line - ch.start_line + 1u64).to_u8()
+        if len > max_chunk_lines {
+            max_chunk_lines = len
+        }
+        if i > 0u8 {
+            if ch.start_line.to_u8() <= prev_start {
+                progress = false
+            }
+            if sut.overlap > 0u8 && prev_len > 1u8 && ch.start_line.to_u8() > prev_end {
+                overlap_ok = false
+            }
+        }
+        prev_start = ch.start_line.to_u8()
+        prev_end = ch.end_line.to_u8()
+        prev_len = len
+    }
+    ChunkState {
+        lines: sut.lines,
+        max_tokens: sut.max_tokens,
+        overlap: sut.overlap,
+        phase: sut.phase,
+        chunks,
+        first_start,
+        last_end,
+        max_chunk_lines,
+        progress,
+        covered: sut.phase == 1u8 && last_end == sut.lines,
+        overlap_ok,
+    }
+}
+
+impl verify.Sut<ChunkState, ChunkAct> for ChunkSut {
+    fn reset(mut sut: Self) {
+        sut.lines = 0
+        sut.max_tokens = 0
+        sut.overlap = 0
+        sut.phase = 0
+        sut.chunks = []
+    }
+
+    fn apply(mut sut: Self, a: ChunkAct) fails { verify.Refused } {
+        match a {
+            ChunkAct.SetDoc { lines } => {
+                if sut.phase != 0u8 || lines == 0u8 || lines > 6u8 { fail verify.Refused {} }
+                sut.lines = lines
+            },
+            ChunkAct.SetConfig { max_tokens, overlap } => {
+                if sut.phase != 0u8 || max_tokens == 0u8 || max_tokens > 4u8 || overlap > 3u8 { fail verify.Refused {} }
+                sut.max_tokens = max_tokens
+                sut.overlap = overlap
+            },
+            ChunkAct.Run => {
+                if sut.phase != 0u8 || sut.lines == 0u8 || sut.max_tokens == 0u8 { fail verify.Refused {} }
+                let content: str = make_content(sut.lines)
+                let c = qmd.chunker.SmartChunker.new(sut.max_tokens.to_u64(), sut.overlap.to_u64())
+                sut.chunks = c.chunk_content(content, "f.md", "T")
+                sut.phase = 1u8
+            },
+        }
+    }
+
+    fn observe(sut: Self) -> ChunkState {
+        observe_chunks(sut)
+    }
+}
+
+/// Deliberately broken SUT over the real chunker: `bug` 1 ignores overlap,
+/// 2 drops the last chunk, 3 emits 0-based start lines.
+pub struct BrokenChunkSut {
+    pub lines: u8,
+    pub max_tokens: u8,
+    pub overlap: u8,
+    pub phase: u8,
+    pub chunks: Vec<qmd.chunker.Chunk>,
+    pub bug: u8,
+}
+
+impl verify.Sut<ChunkState, ChunkAct> for BrokenChunkSut {
+    fn reset(mut sut: Self) {
+        sut.lines = 0
+        sut.max_tokens = 0
+        sut.overlap = 0
+        sut.phase = 0
+        sut.chunks = []
+    }
+
+    fn apply(mut sut: Self, a: ChunkAct) fails { verify.Refused } {
+        match a {
+            ChunkAct.SetDoc { lines } => {
+                if sut.phase != 0u8 || lines == 0u8 || lines > 6u8 { fail verify.Refused {} }
+                sut.lines = lines
+            },
+            ChunkAct.SetConfig { max_tokens, overlap } => {
+                if sut.phase != 0u8 || max_tokens == 0u8 || max_tokens > 4u8 || overlap > 3u8 { fail verify.Refused {} }
+                sut.max_tokens = max_tokens
+                sut.overlap = overlap
+            },
+            ChunkAct.Run => {
+                if sut.phase != 0u8 || sut.lines == 0u8 || sut.max_tokens == 0u8 { fail verify.Refused {} }
+                let content: str = make_content(sut.lines)
+                let eff_overlap: u64 = if sut.bug == 1u8 { 0u64 } else { sut.overlap.to_u64() }
+                let c = qmd.chunker.SmartChunker.new(sut.max_tokens.to_u64(), eff_overlap)
+                let chunks = c.chunk_content(content, "f.md", "T")
+                if sut.bug == 2u8 && chunks.len() > 0u64 {
+                    chunks.truncate(chunks.len() - 1u64)
+                }
+                if sut.bug == 3u8 {
+                    for ch in mut chunks {
+                        ch.start_line -= 1u64
+                    }
+                }
+                sut.chunks = chunks
+                sut.phase = 1u8
+            },
+        }
+    }
+
+    fn observe(sut: Self) -> ChunkState {
+        observe_chunks(ChunkSut {
+            lines: sut.lines,
+            max_tokens: sut.max_tokens,
+            overlap: sut.overlap,
+            phase: sut.phase,
+            chunks: sut.chunks.clone(),
+        })
+    }
+}

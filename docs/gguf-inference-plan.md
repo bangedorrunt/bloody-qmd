@@ -1,0 +1,382 @@
+# Pure-Blood GGUF inference plan
+
+Status: Phase 0 feasibility study (2026-12-23). This document covers the three
+GGUF models qmd v1.3.0 uses and the path to running them in pure Blood: no
+Rust, no C, no FFI, no llama.cpp.
+
+## 1. What `pkg/gguf` gives us
+
+`pkg/gguf` is a pure-Blood, zero-copy GGUF v2/v3 reader (`caps: []`, zero
+`unsafe`, zero FFI). It provides:
+
+- `inspect(buf, file_size)` / `inspect_strict(buf, file_size)` — validates the
+  header, KV metadata, and tensor table, returning `Info` (version, file type,
+  alignment, data offset, `arch`/`name` spans, counts, status).
+- `TensorIter.new(info)` / `TensorIter.next(it, buf)` and
+  `find_tensor(buf, info, name)` / `find_tensor_bytes` — tensor descriptors
+  (`TensorInfo`: name, dims, ggml type, offset, byte length).
+- `tensor_data_span(info, t)` — absolute byte span of a tensor payload.
+- `block_layout(ggml_type)` — `(elements, bytes)` per quant block for F32, F16,
+  Q4_0/Q4_1/Q5_0/Q5_1/Q8_0/Q8_1, Q2_K..Q8_K, IQ*, BF16, TQ*, MXFP4, etc.
+- `Span.slice` / `Span.to_str` — borrow views into the caller's buffer.
+
+It does **not** provide dequantization, tokenizers, model graphs, sampling,
+memory mapping, or file I/O. The caller supplies the GGUF bytes and file size.
+The three models below need only F32, Q8_0, Q4_K, and Q6_K blocks.
+
+## 2. Model inventory (from the cached GGUFs)
+
+All three files are GGUF v3. Sizes are on-disk bytes from
+`~/.cache/qmd/models/`.
+
+| Model | Arch | Size | Blocks | Emb | Heads / KV | Head dim | FFN | Ctx | Rope | Tokenizer | Vocab |
+| --- | --- | ---: | ---: | ---: | --- | ---: | ---: | ---: | --- | --- | ---: |
+| `embeddinggemma-300M-Q8_0.gguf` | `gemma-embedding` | 333,590,944 | 24 | 768 | 3 / 1 | 256 | 1152 | 2048 | base 1e6, SWA 1e4 | `llama` (SPM) | 262,144 |
+| `bge-reranker-v2-m3-Q4_K_M.gguf` | `bert` | 438,376,864 | 24 | 1024 | 16 / 16 | 64 | 4096 | 8192 | none (absolute positions) | `t5` (UGM) | 250,002 |
+| `qmd-query-expansion-1.7B-q4_k_m.gguf` | `qwen3` | 1,282,438,912 | 28 | 2048 | 16 / 8 | 128 | 6144 | 40960 | base 1e6 | `gpt2` (BPE, pre `qwen2`) | 151,936 |
+
+### 2.1 EmbeddingGemma 300M
+
+- `gemma-embedding`: 24 blocks, 768 embedding, 3 query heads, 1 KV head,
+  key/value length 256, FFN 1152, context 2048, sliding window 512,
+  `pooling_type = 1` (mean), RMS epsilon 1e-6.
+- Rope bases: `rope.freq_base = 1e6`, `rope.freq_base_swa = 1e4`.
+- Dense head: `dense_2.weight` `[768, 3072]` Q8_0, `dense_3.weight`
+  `[3072, 768]` Q8_0; `output_norm.weight` F32 `[768]`.
+- `token_embd.weight` `[768, 262144]` Q8_0.
+- Per block: `attn_q/k/v/output` Q8_0, `ffn_gate/up/down` Q8_0;
+  `attn_norm`, `attn_q_norm`, `attn_k_norm`, `post_attention_norm`,
+  `ffn_norm`, `post_ffw_norm` F32.
+- Tokenizer: `llama` (SPM), vocab 262,144, scores + token types present,
+  `bos = 2`, `eos = 1`, `unk = 3`, `pad = 0`, `add_bos_token = true`,
+  `add_eos_token = true`, `add_space_prefix = false`, `pre = default`.
+
+### 2.2 BGE reranker v2 m3
+
+- `bert`: 24 blocks, 1024 embedding, 16 heads, head dim 64, FFN 4096,
+  context 8192, LayerNorm epsilon 1e-5, `attention.causal = false`.
+- `token_embd.weight` `[1024, 250002]` Q6_K; `position_embd.weight`
+  `[1024, 8192]` F32; `token_types.weight` `[1024]` F32;
+  `token_embd_norm.weight/bias` F32.
+- Classification head: `cls.weight` `[1024, 1024]` Q4_K, `cls.bias` `[1024]`
+  F32, `cls.output.weight` `[1024]` F32, `cls.output.bias` `[1]` F32.
+- Per block: `attn_q/k/output` Q4_K, `attn_v` Q6_K, `ffn_up` Q4_K,
+  `ffn_down` Q6_K; all attention/FFN biases F32; `attn_output_norm` and
+  `layer_output_norm` weight+bias F32.
+- Tokenizer: `t5` (UGM), vocab 250,002, scores present, `bos = 0`, `eos = 2`,
+  `pad = 1`, `add_bos_token = true`, `add_eos_token = true`,
+  `add_space_prefix = true`, `pre = default`. No `precompiled_charsmap` key.
+
+### 2.3 Qwen3 1.7B query expansion
+
+- `qwen3`: 28 blocks, 2048 embedding, 16 query heads, 8 KV heads, head dim 128,
+  FFN 6144, context 40960, rope base 1e6, RMS epsilon 1e-6.
+- `token_embd.weight` `[2048, 151936]` Q4_K; `output.weight`
+  `[2048, 151936]` Q6_K; `output_norm.weight` F32 `[2048]`.
+- Per block: `attn_q/k/output` Q4_K, `attn_v` Q6_K, `ffn_gate/up` Q4_K,
+  `ffn_down` Q6_K, `attn_q_norm`/`attn_k_norm` F32 `[128]`,
+  `attn_norm`/`ffn_norm` F32 `[2048]`.
+- Tokenizer: `gpt2` (BPE), pre `qwen2`, vocab 151,936, merges 151,387,
+  `bos = 151643`, `eos = 151645`, `pad = 151643`; Qwen3 chat template present
+  in metadata. No `add_bos_token`/`add_eos_token` keys, so llama.cpp's BPE
+  defaults (`add_bos = false`, `add_eos = false`) apply.
+
+## 3. Required components
+
+### 3.1 File access and model loading
+
+`pkg/gguf` inspects a caller-supplied `[u8]` buffer. `std.sys.Fs` has
+`read_os`, `read_regular_bounded`, `read_exact_at`, `open_os`, and
+`advise_file`, but no `mmap` wrapper.
+
+Plan:
+
+- Read a header prefix (start at 16 MiB, grow while `inspect` returns
+  `NeedMoreBytes`) to validate the file and obtain `Info` + tensor table.
+- For small models (333 MiB / 438 MiB), reading the whole file into a `Vec<u8>`
+  is acceptable on a 36 GB machine and gives zero-copy tensor spans.
+- For the 1.28 GiB Qwen3 model, keep the file descriptor and read tensor rows
+  with `read_exact_at` on demand (or read the whole file once if memory allows).
+  `advise_file` can hint sequential/random access.
+- Reuse the pure `ModelCacheState` pin state machine already ported in
+  `src/model.blood` for engine caching.
+
+### 3.2 Dequantization
+
+Implement F32, F16, Q8_0, Q4_K, and Q6_K. Block layouts (from
+`ggml-common.h` / `ggml-quants.c`):
+
+- **F32**: 4 bytes little-endian.
+- **F16**: IEEE half; decode with `std.simd.f16x2/f16x4/f16x8.to_f32` or a
+  bit-level half decoder.
+- **Q8_0** (32 elements, 34 bytes): `d: f16`, `qs: [i8; 32]`;
+  `y[j] = d * qs[j]`.
+- **Q4_K** (256 elements, 144 bytes): `d: f16`, `dmin: f16`,
+  `scales: [u8; 12]`, `qs: [u8; 128]`. Eight sub-blocks of 32 elements. For
+  sub-block index `j` (0..7):
+  - `j < 4`: `sc = scales[j] & 63`, `m = scales[j + 4] & 63`.
+  - `j >= 4`: `sc = (scales[j + 4] & 0xF) | ((scales[j - 4] >> 6) << 4)`,
+    `m = (scales[j + 4] >> 4) | ((scales[j] >> 6) << 4)`.
+  - For each 64-element group, low nibbles of `qs[l]` are the first 32
+    elements and high nibbles are the next 32:
+    `y = d * sc * q - dmin * m`.
+- **Q6_K** (256 elements, 210 bytes): `ql: [u8; 128]`, `qh: [u8; 64]`,
+  `scales: [i8; 16]`, `d: f16`. For each 128-element half and `l` in 0..32:
+  - `q1 = ((ql[l] & 0xF) | (((qh[l] >> 0) & 3) << 4)) - 32`
+  - `q2 = ((ql[l + 32] & 0xF) | (((qh[l] >> 2) & 3) << 4)) - 32`
+  - `q3 = ((ql[l] >> 4) | (((qh[l] >> 4) & 3) << 4)) - 32`
+  - `q4 = ((ql[l + 32] >> 4) | (((qh[l] >> 6) & 3) << 4)) - 32`
+  - `y[l] = d * scales[is] * q1`, `y[l + 32] = d * scales[is + 2] * q2`,
+    `y[l + 64] = d * scales[is + 4] * q3`,
+    `y[l + 96] = d * scales[is + 6] * q4`, with `is = l / 16`.
+
+Start with dequantize-to-f32-scratch + SIMD dot for correctness, then add fused
+quantized dot kernels (Q8_0 × Q8_0, Q4_K × Q8_0, Q6_K × Q8_0) if needed.
+Reference fixtures: extract real blocks from the cached GGUFs and compare
+against a one-off reference dump from `ggml-quants.c` (development-time only;
+fixtures are committed as small binary/JSON files).
+
+### 3.3 Tokenizers
+
+Three distinct tokenizer implementations are needed.
+
+1. **SPM (`llama`) — EmbeddingGemma.** llama.cpp's `llm_tokenizer_spm_session`
+   is a merge algorithm, not unigram Viterbi: split the text into UTF-8
+   characters, seed all adjacent bigrams that exist in the vocab with their
+   token score, repeatedly merge the highest-scoring bigram, then resegment
+   each symbol (direct token, else byte fallback via `<0xXX>` byte tokens).
+   Special tokens are partitioned first (`parse_special`). With
+   `add_space_prefix = false`, `add_bos = true`, `add_eos = true`,
+   `tokenize(text, add_special=true, parse_special=true)` yields
+   `[2, ...tokens..., 1]`.
+2. **UGM (`t5`) — BGE reranker.** SentencePiece unigram Viterbi over
+   normalized text. Normalization: `add_space_prefix = true` prepends `▁`
+   (U+2581) and spaces become `▁`; this GGUF has no precompiled charsmap, so
+   there is no NFKC/charsmap rewrite. Build a token trie over normal,
+   user-defined, and unused tokens; score each path with token scores; unknown
+   penalty is `min_score - 10.0`; backtrack and merge consecutive unknowns.
+   With `add_bos = true`, `add_eos = true`, `tokenize(add_special=true)` yields
+   `[0, ...tokens..., 2]`. For rerank pairs, construct the query/document
+   sequence to match the reference (see §3.4.2).
+3. **BPE (`gpt2`, pre `qwen2`) — Qwen3.** GPT-2 byte encoder (printable
+   ASCII/Latin-1 map, other bytes to `256 + n`), qwen2 pre-tokenizer regex:
+   `(?:'[sS]|'[tT]|'[rR][eE]|'[vV][eE]|'[mM]|'[lL][lL]|'[dD])|[^\r\n\p{L}\p{N}]?\p{L}+|\p{N}| ?[^\s\p{L}\p{N}]+[\r\n]*|\s*[\r\n]+|\s+(?!\S)|\s+`,
+   then BPE merges by rank with byte fallback. `std.text` exposes
+   `is_alphabetic`, `is_alphanumeric`, `is_whitespace`, and ASCII helpers, so
+   the pre-tokenizer can be a hand-written scanner (the `(?!\S)` lookahead is
+   awkward for `pkg/regex`). Special tokens are partitioned first. For Qwen3,
+   `add_bos`/`add_eos` default to false, so `add_special=true` adds neither
+   BOS nor EOS; the prompt text is tokenized as-is.
+
+Parity tests: token IDs for a corpus covering ASCII, Unicode, code,
+punctuation, whitespace, empty strings, and special tokens, compared against
+llama.cpp reference dumps.
+
+### 3.4 Model graphs
+
+#### 3.4.1 EmbeddingGemma (`gemma-embedding`)
+
+From llama.cpp `src/models/gemma-embedding.cpp`:
+
+- SWA pattern: `load_swa_pattern(ml, 6)` with `dense_first = false` means
+  layers `il % 6 < 5` use sliding-window attention (window 512) and layers
+  `il % 6 == 5` are global. `causal_attn = false` (bidirectional).
+- Attention scale: `1 / sqrt(256) = 1/16`; Q is scaled by this before
+  attention.
+- Forward:
+  1. Token embedding lookup; scale by `sqrt(768)` for text tokens.
+  2. Per layer: RMSNorm `attn_norm`; QKV (`Q` 768→768 = 3×256, `K`/`V`
+     768→256 = 1×256, GQA); per-head RMSNorm `attn_q_norm`/`attn_k_norm`
+     (256); RoPE NEOX with base 1e6 (global) or 1e4 (SWA); bidirectional
+     attention with SWA mask on SWA layers; `wo`; RMSNorm
+     `post_attention_norm`; residual add; RMSNorm `ffn_norm`; GeGLU
+     (`ffn_gate` and `ffn_up` → GELU(tanh approx) × up → `ffn_down`); RMSNorm
+     `post_ffw_norm`; residual add.
+  3. Final RMSNorm `output_norm`.
+  4. Mean pool over all token outputs (`pooling_type = 1`).
+  5. Dense head: `dense_2` (768→3072) then `dense_3` (3072→768). llama.cpp's
+     `build_dense_out` applies no activation between them; verify against qmd
+     output. No L2 normalization in the graph; qmd uses cosine similarity
+     downstream.
+- qmd `embed.rs`: document format `title: {t} | text: {text}` (title defaults
+  to `none`), query format `task: search result | query: {query}`; tokenize
+  with `add_special = true`, `parse_special = true`; max tokens
+  `min(model ctx, hardware safe ctx, QMD_MAX_TOKENS)`; `n_ctx = max(tokens + 64, 512)`;
+  returns raw pooled vector.
+
+#### 3.4.2 BGE reranker (`bert`)
+
+From llama.cpp `src/models/bert.cpp` and `src/llama-graph.cpp`:
+
+- Forward:
+  1. `token_embd` + `token_types` row 0 + `position_embd[pos]`.
+  2. LayerNorm `token_embd_norm` (weight + bias).
+  3. Per layer: QKV with biases (1024→1024 each, 16 heads × 64); no RoPE;
+     bidirectional attention with scale `1 / sqrt(64) = 1/8`; `wo` with bias;
+     residual add; LayerNorm `attn_output_norm`; `ffn_up` with bias → GELU
+     (tanh approx) → `ffn_down` with bias; residual add; LayerNorm
+     `layer_output_norm`.
+  4. Final `result_embd` (no extra final norm; `token_embd_norm` is the input
+     norm).
+  5. Pooling `RANK`: take the CLS token (position 0) hidden; `cls.weight`
+     (1024×1024) + `cls.bias`; `tanh`; `cls.output.weight` (1024) +
+     `cls.output.bias` → one logit. llama.cpp's `build_pooling` returns the raw
+     logit for BERT; HF `compute_score(normalize=True)` applies sigmoid.
+     Verify the reference convention (llama.cpp server `/v1/rerank` vs HF).
+- Input template: XLM-RoBERTa cross-encoder pair. Verify exact token IDs
+  (`<s> query </s></s> doc </s>` or equivalent) against the HF tokenizer or
+  llama.cpp server. qmd truncates to `MAX_DOC_TOKENS = 1024` plus
+  `TEMPLATE_OVERHEAD = 200`.
+- **Upstream mismatch (important):** Rust qmd v1.3.0 `rerank.rs` uses the
+  Qwen3-reranker chat template and extracts `yes`/`no` logits from the last
+  token. The cached model is `bge-reranker-v2-m3` (`arch = bert`, `cls.*`
+  head, no chat template). llama.cpp's BERT graph produces embeddings, not
+  logits; qmd's `get_logits_ith` path is incompatible with this model and
+  likely yields a constant score (or an error swallowed to 0.0). The
+  pure-Blood rerank engine should implement the BERT cls-head path and treat
+  llama.cpp server `/v1/rerank` with `--embedding --pooling rank` (or the HF
+  model) as the parity target. Optionally dispatch on `general.architecture`
+  to keep a Qwen3-reranker path for a Qwen3 reranker GGUF.
+
+#### 3.4.3 Qwen3 1.7B (`qwen3`)
+
+From llama.cpp `src/models/qwen3.cpp`:
+
+- Forward: token embedding lookup; per layer: RMSNorm `attn_norm`; QKV
+  (`Q` 2048→2048, `K`/`V` 2048→1024, GQA 2:1); per-head RMSNorm
+  `attn_q_norm`/`attn_k_norm` (128); RoPE NEOX base 1e6; causal attention
+  scale `1 / sqrt(128)`; `wo`; residual add; RMSNorm `ffn_norm`; SwiGLU
+  (`silu(ffn_gate) * ffn_up` → `ffn_down`); residual add. Final RMSNorm
+  `output_norm`; `output.weight` (2048×151936 Q6_K) → logits.
+- Generation (qmd `generate.rs`): prompt
+  `/no_think Expand this search query into different forms for retrieval.\nOutput format (one per line):\nlex: keyword terms for BM25 search\nvec: semantic query for vector search\nhyde: hypothetical document that would answer the query\n\nQuery: {query}\n`,
+  max 300 tokens, `n_ctx = 4096`, tokenize `add_special = true`,
+  `parse_special = true`; sampler chain temp 0.7, top_k 40, top_p 0.9,
+  dist seed 42; stop on EOG; detokenize with `token_to_piece(special=true)`
+  and lossy UTF-8 per piece (matching qmd).
+- Sampler parity: llama.cpp's `dist` uses `std::mt19937` seeded with 42 and
+  `std::uniform_real_distribution<double>(0, 1)`. Exact token-for-token parity
+  can depend on the C++ standard library's distribution implementation. Plan:
+  implement deterministic greedy/temperature sampling for tests; for qmd
+  parity, assert the parsed query structure and semantic validity, and port
+  mt19937 + a fixed uniform mapping if exact parity is required.
+- KV cache: 28 layers × 2 (K/V) × 4096 ctx × 1024 KV dim × 4 bytes ≈ 939 MiB
+  in f32 (≈ 470 MiB in f16). Use incremental decode for generation; use online
+  softmax or chunked attention to avoid materializing a 4096×4096 attention
+  matrix per head.
+
+### 3.5 Compute kernels and measured feasibility
+
+Measured on Mikasa (Apple M4 Max, 36 GB, Blood 0.0.19, single thread) with
+`std.simd.f32x8` and dequantize-to-f32-scratch + SIMD dot:
+
+| Kernel | Time | Throughput |
+| --- | ---: | ---: |
+| f32 dot, 768 elements, scalar | 70.4 ms / 200k reps | 4.365 GFLOP/s |
+| f32 dot, 768 elements, `f32x8` | 11.3 ms / 200k reps | 27.082 GFLOP/s |
+| Q8_0 dequant + dot, 768×768 matvec × 200 | 13.3 ms | 17.760 GFLOP/s |
+| Q4_K dequant + dot, 768×768 matvec × 200 | 16.5 ms | 14.330 GFLOP/s |
+| Q6_K dequant + dot, 768×768 matvec × 200 | 22.6 ms | 10.420 GFLOP/s |
+
+Rough single-thread estimates (ignoring norms/attention overhead):
+
+- **EmbeddingGemma**: ~120M transformer parameters per token (the 201M
+  token-embedding parameters are only a lookup) → ~240 MFLOP/token; at
+  ~15 GFLOP/s ≈ 16 ms/token; 512 tokens ≈ 8 s, a short query ≈ 0.3 s.
+  Row-parallel matmul with `std.tasks.par_for_chunks_mut` should give a
+  multi-core speedup; target ~1–2 s per 512-token document.
+- **BGE reranker**: ~302M transformer parameters per token → ~604 MFLOP/token;
+  at ~12 GFLOP/s ≈ 50 ms/token; 512 tokens ≈ 25 s single-thread. Parallelize
+  across rows and candidates; batch candidates to reuse weights. Target a few
+  seconds per pair on multiple cores.
+- **Qwen3 1.7B**: ~1.29B transformer parameters per token → ~2.58 GFLOP/token;
+  at ~10 GFLOP/s ≈ 0.26 s/token; 300 tokens ≈ 78 s single-thread. With 8–12
+  cores and fused kernels, target ~10–20 s. Query expansion is the
+  latency-sensitive step; pure Blood is feasible but needs threading and
+  fused quantized dot products to be interactive. qmd already supports remote
+  LLM configuration as a fallback.
+
+Optimizations to try after correctness:
+
+- Fused quantized dot (Q8_0/Q4_K/Q6_K weights × Q8_0 activations) to avoid
+  writing f32 scratch and to halve activation bandwidth.
+- Row-parallel matmul with `std.tasks.par_for_chunks_mut`; GGUF tensors are
+  row-major `[in, out]`, so each output row is contiguous in the input
+  dimension.
+- Cache dequantized weights only where memory allows (EmbeddingGemma Q8_0
+  ≈ 1.2 GiB f32; BGE ≈ 2.2 GiB; Qwen3 ≈ 6.8 GiB — not recommended for Qwen3).
+- Use f16 KV cache for Qwen3 if memory matters; keep f32 for parity first.
+
+### 3.6 Verification strategy
+
+- **Unit/fixture tests**: dequant blocks vs reference dumps; tokenizer IDs vs
+  llama.cpp dumps; matmul vs naive; RMSNorm/LayerNorm/GELU/RoPE/softmax;
+  sampler determinism.
+- **Model parity**: dump Rust qmd embeddings and (for rerank) llama.cpp server
+  `/v1/rerank` scores on the cached models; compare pure-Blood outputs within
+  tolerance (embedding cosine > 0.999; rerank score diff < 1e-3; generation
+  structure/semantics, greedy exact where possible).
+- **Property tests**: block layout invariants against `pkg/gguf.block_layout`,
+  tokenizer determinism/roundtrip, attention mask invariants, KV cache
+  append/read consistency.
+- **`pkg/verify` model**: generation loop / KV cache state machine (append,
+  context limit, stop on EOG, sampler state) with planted bugs; input-shaped
+  tokenizer/dequant logic stays in property + fixture tests per crew rules.
+- **Differential harness**: once the CLI exists, compare pure-Blood CLI output
+  against the Rust qmd binary for embed/rerank/query.
+
+### 3.7 Phased plan
+
+1. **Phase 1 — engine core**: GGUF loader (header prefix + tensor spans +
+   `read_exact_at`), dequant F32/F16/Q8_0/Q4_K/Q6_K + fixtures, matmul/norm/
+   activation/RoPE/attention primitives, tokenizers SPM/UGM/BPE + fixtures,
+   microbenchmarks + threading benchmark. Gate: tokenizer parity on the
+   fixture corpus, dequant parity ≤ 1e-5, Q8_0 matmul ≥ 10 GFLOP/s
+   single-thread.
+2. **Phase 2 — embedding**: EmbeddingGemma graph + mean pool + dense head;
+   parity vs qmd embeddings (cosine > 0.999, dim 768); benchmark 512-token
+   document.
+3. **Phase 3 — rerank**: BERT graph + cls head + sigmoid; parity vs llama.cpp
+   server `/v1/rerank`; document the qmd rerank mismatch; benchmark 20
+   candidates.
+4. **Phase 4 — generation**: Qwen3 graph + KV cache + sampler + detokenizer;
+   parity vs qmd query expansion (structure/semantics; greedy exact);
+   benchmark 300 tokens.
+5. **Phase 5 — integration**: engine facade matching qmd embed/rerank/generate
+   traits, model cache, CLI/MCP wiring, differential harness vs Rust qmd.
+
+### 3.8 Risks and open questions
+
+- **Rerank mismatch (high)**: qmd's Qwen3 template/yes-no logits vs the BERT
+  `bge-reranker-v2-m3` model. Decide the parity target (llama.cpp server or
+  HF) and document the divergence.
+- **EmbeddingGemma details**: dense_2/dense_3 activation (llama.cpp has none),
+  mean pooling over all tokens, `sqrt(n_embd)` input scaling, 5:1 SWA pattern,
+  bidirectional attention, per-layer RoPE base. Verify against qmd output.
+- **Tokenizer parity**: SPM merge algorithm (not Viterbi), UGM normalization
+  (no charsmap in this GGUF; `add_space_prefix`), BPE qwen2 regex lookahead.
+  Generate reference fixtures from llama.cpp.
+- **Sampler RNG parity**: mt19937 + uniform distribution may differ across
+  C++ standard libraries; test structure/greedy, port RNG if exact parity is
+  required.
+- **Performance**: Qwen3 1.7B may be too slow for interactive use without
+  threading/fused kernels; measure in Phase 1 and keep remote LLM fallback.
+- **Memory**: 1.28 GiB file + KV cache; use `read_exact_at`/streaming and f16
+  KV cache if needed.
+- **No mmap in `std.sys`**: only `read_exact_at`/`advise_file`; per-row file
+  reads may be slow, so read small models whole and chunk large ones.
+- **`pkg/gguf` header prefix**: `inspect` needs the full tensor table; grow
+  the prefix until `Status.Ok`.
+- **Special token parsing**: match `tokenizer_st_partition` semantics for
+  `parse_special = true/false` and EOG ids.
+- **BERT input template and sigmoid**: verify against HF/llama.cpp server.
+
+## 4. Recommendation
+
+Use `pkg/gguf` for validation, metadata, tensor spans, and block geometry;
+implement dequantization, tokenizers, graphs, and sampling in pure Blood.
+Measured SIMD throughput makes EmbeddingGemma and BGE rerank feasible in pure
+Blood; Qwen3 query expansion is feasible but needs threading and fused kernels
+to be interactive. Start Phase 1 with dequant/tokenizer/matmul parity fixtures
+and a multi-thread benchmark gate; do not block store/search work on the
+inference engine.

@@ -1,0 +1,90 @@
+namespace qmd.models.manager
+
+// Local GGUF model file management, ported from `qmd/src/models/manager.rs`.
+// Downloading is left to the inference/CLI phase; the pure URL builder and
+// cache operations are here.
+
+/// Known AI model files with their Hugging Face repositories.
+pub const MODEL_LIST: [(str, str); 3] = [
+    ("embeddinggemma-300M-Q8_0.gguf", "ggml-org/embeddinggemma-300M-GGUF"),
+    ("bge-reranker-v2-m3-Q4_K_M.gguf", "gpustack/bge-reranker-v2-m3-GGUF"),
+    ("qmd-query-expansion-1.7B-q4_k_m.gguf", "tobil/qmd-query-expansion-1.7B-gguf"),
+]
+
+/// Download mirror priority list (tried in order).
+pub const MIRROR_PRIORITY: [str; 2] = ["https://hf-mirror.com", "https://huggingface.co"]
+
+/// Manages local GGUF model files in the cache directory.
+@derive(Eq)
+pub struct ModelManager {
+    pub cache_dir: str
+}
+
+/// Create a `ModelManager` using the XDG model cache directory.
+pub fn ModelManager.new() -> ModelManager needs { std.sys.Env } fails { qmd.error.Error } {
+    ModelManager { cache_dir: qmd.config.model_cache_path()? }
+}
+
+/// Create a `ModelManager` with an explicit base directory (`<dir>/models`).
+pub fn ModelManager.with_dir(cache_dir: str) -> ModelManager {
+    ModelManager { cache_dir: std.path.join(cache_dir, "models") }
+}
+
+/// Return the models cache directory.
+pub fn ModelManager.models_dir(m: ModelManager) -> str {
+    m.cache_dir.clone()
+}
+
+/// Return the expected path for a named model file.
+pub fn ModelManager.get_model_path(m: ModelManager, model_name: str) -> str {
+    std.path.join(m.cache_dir, model_name)
+}
+
+/// Check whether a model file is already present on disk.
+pub fn ModelManager.model_exists(m: ModelManager, model_name: str) -> bool needs { std.sys.Fs } {
+    let path: str = m.get_model_path(model_name)
+    try { std.sys.Fs.exists(path)? } catch { std.sys.IoError { .. } => false }
+}
+
+/// List all known models with their repo and download status.
+pub fn ModelManager.list_models(m: ModelManager) -> Vec<(str, str, bool)> needs { std.sys.Fs } {
+    let out: Vec<(str, str, bool)> = []
+    for i in 0..MODEL_LIST.len() {
+        let name: str = MODEL_LIST[i].0
+        let repo: str = MODEL_LIST[i].1
+        out.push((name.clone(), repo.clone(), m.model_exists(name)))
+    }
+    out
+}
+
+/// Build the download URL for a mirror, repo, and model filename.
+pub fn download_url(mirror: str, repo: str, model_name: str) -> str {
+    "${mirror}/${repo}/resolve/main/${model_name}"
+}
+
+/// Remove a single model file from the cache.
+pub fn ModelManager.remove_model(m: ModelManager, model_name: str) -> () needs { std.sys.Fs } fails { qmd.error.Error } {
+    let path: str = m.get_model_path(model_name)
+    let exists: bool = try { std.sys.Fs.exists(path)? } catch { std.sys.IoError { .. } => false }
+    if exists {
+        try { std.sys.Fs.remove(path)? } catch { std.sys.IoError { .. } => fail qmd.error.Error.Io("failed to remove ${path}") }
+    }
+}
+
+/// Remove all downloaded models from the cache directory.
+pub fn ModelManager.clean(m: ModelManager) -> u64 needs { std.sys.Fs } fails { qmd.error.Error } {
+    let count: u64 = 0
+    let models = m.list_models()
+    for i in 0..models.len() {
+        if models[i].2 {
+            m.remove_model(models[i].0)?
+            count += 1u64
+        }
+    }
+    count
+}
+
+/// Default manager, falling back to `/tmp/qmd_models/models` when the cache path fails.
+pub fn ModelManager.default() -> ModelManager needs { std.sys.Env } {
+    ModelManager.new() ?? ModelManager { cache_dir: "/tmp/qmd_models/models" }
+}

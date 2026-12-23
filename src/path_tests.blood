@@ -1,0 +1,93 @@
+namespace qmd.path_tests
+
+test "path: should_exclude hidden and build dirs" {
+    assert qmd.path.should_exclude("node_modules/a.md")
+    assert qmd.path.should_exclude(".git/config")
+    assert qmd.path.should_exclude(".hidden/x")
+    assert qmd.path.should_exclude("a/.cache/b.md")
+    assert qmd.path.should_exclude("vendor/x.md")
+    assert qmd.path.should_exclude("dist/x.md")
+    assert qmd.path.should_exclude("build/x.md")
+    assert qmd.path.should_exclude("target/x.md")
+    assert qmd.path.should_exclude("a/node_modules/b.md")
+    assert !qmd.path.should_exclude("docs/a.md")
+    assert !qmd.path.should_exclude("a/b/c.md")
+    assert !qmd.path.should_exclude("./docs/a.md")
+    assert !qmd.path.should_exclude("")
+}
+
+test "path: is_virtual accepts qmd and // prefixes" {
+    assert qmd.path.is_virtual("qmd://notes/a.md")
+    assert qmd.path.is_virtual("//notes/a.md")
+    assert qmd.path.is_virtual("qmd:notes/a.md")
+    assert qmd.path.is_virtual("  qmd://x")
+    assert !qmd.path.is_virtual("notes/a.md")
+    assert !qmd.path.is_virtual("/abs/path")
+}
+
+test "path: parse_virtual splits collection and file path" {
+    assert qmd.path.parse_virtual("qmd://notes/a/b.md") == .Some(("notes", "a/b.md"))
+    assert qmd.path.parse_virtual("//notes/a.md") == .Some(("notes", "a.md"))
+    assert qmd.path.parse_virtual("qmd:notes/a.md") == .Some(("notes", "a.md"))
+    assert qmd.path.parse_virtual("qmd://notes") == .Some(("notes", ""))
+    assert qmd.path.parse_virtual("qmd:///notes/a") == .Some(("notes", "a"))
+    assert qmd.path.parse_virtual("qmd://") == .Some(("", ""))
+    assert qmd.path.parse_virtual("notes/a") == .None
+    assert qmd.path.build_virtual("notes", "a/b.md") == "qmd://notes/a/b.md"
+}
+
+test "path: is_docid checks six hex chars after hashes" {
+    assert qmd.path.is_docid("#abcdef")
+    assert qmd.path.is_docid("abcdef")
+    assert qmd.path.is_docid("##abcdef")
+    assert qmd.path.is_docid("#ABCDEF")
+    assert !qmd.path.is_docid("#abcde")
+    assert !qmd.path.is_docid("#abcdef0")
+    assert !qmd.path.is_docid("#abcdeg")
+    assert !qmd.path.is_docid(" #abcdef")
+    assert !qmd.path.is_docid("")
+}
+
+test "path: to_virtual and resolve_virtual use collection roots" {
+    let colls: Map<str, qmd.collections.Collection> = Map.new<str, qmd.collections.Collection>()
+    colls.insert("notes", qmd.collections.Collection { path: "~/notes", pattern: "**/*.md" })
+    colls.insert("docs", qmd.collections.Collection { path: "/srv/docs", pattern: "**/*.md" })
+    let home: Option<str> = .Some("/home/u")
+    assert qmd.path.to_virtual_with("/home/u/notes/sub/a.md", colls, home) == .Some("qmd://notes/sub/a.md")
+    assert qmd.path.to_virtual_with("/srv/docs/x.md", colls, home) == .Some("qmd://docs/x.md")
+    assert qmd.path.to_virtual_with("/other/x.md", colls, home) == .None
+    assert qmd.path.to_virtual_with("/home/u/notes2/a.md", colls, home) == .None
+    assert qmd.path.resolve_virtual_with("qmd://notes/sub/a.md", colls, home) == .Some("/home/u/notes/sub/a.md")
+    assert qmd.path.resolve_virtual_with("qmd://docs/x.md", colls, home) == .Some("/srv/docs/x.md")
+    assert qmd.path.resolve_virtual_with("qmd://unknown/x.md", colls, home) == .None
+    assert qmd.path.resolve_virtual_with("not-virtual", colls, home) == .None
+}
+
+test "path property: virtual path round-trips" {
+    verify.property(seed: 41, trials: 150) { mut t =>
+        let n: u64 = t.uint_span(1u64, 12u64)
+        let coll: str = ""
+        for _ in 0..n {
+            let c: u64 = t.uint_span(97u64, 122u64)
+            coll.push(std.text.from_scalar(c.to_u32()))
+        }
+        let m: u64 = t.uint_span(0u64, 20u64)
+        let file: str = ""
+        for _ in 0..m {
+            let c: u64 = t.uint_span(97u64, 122u64)
+            file.push(std.text.from_scalar(c.to_u32()))
+        }
+        let v: str = qmd.path.build_virtual(coll, file)
+        qmd.path.is_virtual(v) && qmd.path.parse_virtual(v) == .Some((coll, file))
+    }
+}
+
+test "path property: should_exclude matches hidden or excluded component" {
+    verify.property(seed: 42, trials: 100) { mut t =>
+        let pick: u64 = t.uint_span(0u64, 3u64)
+        let comp: str = if pick == 0u64 { "node_modules" } else if pick == 1u64 { ".git" } else if pick == 2u64 { "docs" } else { "target" }
+        let path: str = "a/${comp}/b.md"
+        let expected: bool = pick != 2u64
+        qmd.path.should_exclude(path) == expected
+    }
+}

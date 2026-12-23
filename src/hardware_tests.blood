@@ -1,0 +1,21 @@
+namespace qmd.hardware_tests
+
+test "hardware: parse_macos_memsize" {
+    assert qmd.hardware.parse_macos_memsize("38654705664\n") == .Some(38654705664u64)
+    assert qmd.hardware.parse_macos_memsize("  ") == .None
+    assert qmd.hardware.parse_macos_memsize("not-a-number") == .None
+}
+
+test "hardware: parse_linux_meminfo" {
+    assert qmd.hardware.parse_linux_meminfo("MemTotal:       16384000 kB\n") == .Some(16777216000u64)
+    assert qmd.hardware.parse_linux_meminfo("MemTotal:") == .None
+    assert qmd.hardware.parse_linux_meminfo("") == .None
+    assert qmd.hardware.parse_linux_meminfo("MemTotal: abc kB") == .None
+}
+
+test "hardware: total_memory returns a positive byte count" {
+    provide { std.sys.SystemProcess } {
+        let mem = qmd.hardware.total_memory()
+        assert mem > 0u64
+    }
+}

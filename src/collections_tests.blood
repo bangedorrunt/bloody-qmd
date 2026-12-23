@@ -1,0 +1,152 @@
+namespace qmd.collections_tests
+
+test "collections: tilde expansion and tilde_path inverse" {
+    assert qmd.collections.expand_tilde("~/notes", .Some("/home/u")) == "/home/u/notes"
+    assert qmd.collections.expand_tilde("~", .Some("/home/u")) == "/home/u"
+    assert qmd.collections.expand_tilde("/abs", .Some("/home/u")) == "/abs"
+    assert qmd.collections.expand_tilde("~/notes", .None) == "~/notes"
+    assert qmd.collections.tilde_path("/home/u/notes", .Some("/home/u")) == "~/notes"
+    assert qmd.collections.tilde_path("/home/u", .Some("/home/u")) == "~"
+    assert qmd.collections.tilde_path("/other/notes", .Some("/home/u")) == "/other/notes"
+    assert qmd.collections.tilde_path("/home/u/notes", .None) == "/home/u/notes"
+}
+
+test "collections: resolve_context accumulates global and prefix matches" {
+    let ctx: Map<str, str> = Map.new<str, str>()
+    ctx.insert("/docs", "Docs root")
+    ctx.insert("/docs/api", "API docs")
+    ctx.insert("docs/api/v2", "V2 docs")
+    ctx.insert("/other", "Other")
+    let colls: Map<str, qmd.collections.Collection> = Map.new<str, qmd.collections.Collection>()
+    colls.insert("notes", qmd.collections.Collection {
+        path: "~/notes",
+        pattern: "**/*.md",
+        context: .Some(ctx),
+    })
+    let cfg = qmd.collections.Config {
+        global_context: .Some("Global"),
+        collections: colls,
+    }
+    assert qmd.collections.resolve_context(cfg, "notes", "docs/api/v2/x.md")
+        == .Some("Global\n\nDocs root\n\nAPI docs\n\nV2 docs")
+    assert qmd.collections.resolve_context(cfg, "notes", "/docs/api/x.md")
+        == .Some("Global\n\nDocs root\n\nAPI docs")
+    assert qmd.collections.resolve_context(cfg, "notes", "other/x.md")
+        == .Some("Global\n\nOther")
+    assert qmd.collections.resolve_context(cfg, "notes", "unmatched/x.md") == .Some("Global")
+    assert qmd.collections.resolve_context(cfg, "missing", "docs/x.md") == .Some("Global")
+    let empty = qmd.collections.Config {}
+    assert qmd.collections.resolve_context(empty, "notes", "docs/x.md") == .None
+}
+
+test "collections: is_valid_name" {
+    assert qmd.collections.is_valid_name("notes")
+    assert qmd.collections.is_valid_name("my-notes_2")
+    assert !qmd.collections.is_valid_name("")
+    assert !qmd.collections.is_valid_name("a/b")
+    assert !qmd.collections.is_valid_name("a b")
+}
+
+test "collections: pure add preserves context and remove/rename work" {
+    let cfg = qmd.collections.Config {}
+    let cfg = qmd.collections.config_add(cfg, "notes", "~/notes", "**/*.md")
+    let (cfg, found) = qmd.collections.config_add_context(cfg, "notes", "/docs", "Docs")
+    assert found
+    let cfg = qmd.collections.config_add(cfg, "notes", "~/new-notes", "**/*.md")
+    let coll = cfg.collections.lookup("notes") ?? qmd.collections.Collection { path: "", pattern: "" }
+    assert coll.path == "~/new-notes"
+    assert coll.context.is_some()
+    let cfg = qmd.collections.config_rename(cfg, "notes", "renamed")?
+    assert !cfg.collections.contains("notes")
+    assert cfg.collections.contains("renamed")
+    let cfg2 = qmd.collections.config_add(cfg, "other", "/tmp", "**/*.md")
+    let conflict = qmd.collections.config_rename(cfg2.clone(), "renamed", "other") ?? qmd.collections.Config {}
+    assert conflict.collections.len() == 0u64
+    let (cfg3, removed) = qmd.collections.config_remove(cfg2, "other")
+    assert removed
+    assert !cfg3.collections.contains("other")
+    let (cfg4, removed2) = qmd.collections.config_remove(cfg3, "absent")
+    assert !removed2
+    let (cfg5, removed_ctx) = qmd.collections.config_remove_context(cfg4, "renamed", "/docs")
+    assert removed_ctx
+    let coll5 = cfg5.collections.lookup("renamed") ?? qmd.collections.Collection { path: "", pattern: "" }
+    assert coll5.context == .None
+    let cfg6 = qmd.collections.config_set_global_context(cfg5, .Some("G"))
+    assert cfg6.global_context == .Some("G")
+    let cfg7 = qmd.collections.config_set_global_context(cfg6, .None)
+    assert cfg7.global_context == .None
+}
+
+test "collections: YAML round-trip preserves config" {
+    let ctx: Map<str, str> = Map.new<str, str>()
+    ctx.insert("/docs", "Docs root")
+    ctx.insert("/docs/api", "API docs")
+    let colls: Map<str, qmd.collections.Collection> = Map.new<str, qmd.collections.Collection>()
+    colls.insert("notes", qmd.collections.Collection {
+        path: "~/notes",
+        pattern: "**/*.md",
+        context: .Some(ctx),
+        update: .Some("git pull"),
+    })
+    let cfg = qmd.collections.Config {
+        global_context: .Some("Global context"),
+        model: .Some(qmd.config.ModelPin { name: "embeddinggemma-300M-Q8_0.gguf", sha256: "abc123" }),
+        collections: colls,
+    }
+    let text = qmd.collections.config_to_yaml(cfg)
+    let parsed = qmd.collections.parse_config_yaml(text)?
+    assert parsed.global_context == .Some("Global context")
+    assert parsed.model == .Some(qmd.config.ModelPin { name: "embeddinggemma-300M-Q8_0.gguf", sha256: "abc123" })
+    let coll = parsed.collections.lookup("notes") ?? qmd.collections.Collection { path: "", pattern: "" }
+    assert coll.path == "~/notes"
+    assert coll.pattern == "**/*.md"
+    assert coll.update == .Some("git pull")
+    let cctx = coll.context ?? Map.new<str, str>()
+    assert cctx.lookup("/docs") == .Some("Docs root")
+    assert cctx.lookup("/docs/api") == .Some("API docs")
+}
+
+test "collections: parse_config_yaml reads a hand-written config" {
+    let text = "global_context: \"Shared notes\"\ncollections:\n  notes:\n    path: ~/notes\n    pattern: '**/*.md'\n    context:\n      /docs: Docs root\n    update: git pull\n"
+    let cfg = qmd.collections.parse_config_yaml(text)?
+    assert cfg.global_context == .Some("Shared notes")
+    let coll = cfg.collections.lookup("notes") ?? qmd.collections.Collection { path: "", pattern: "" }
+    assert coll.path == "~/notes"
+    assert coll.pattern == "**/*.md"
+    assert coll.update == .Some("git pull")
+    let ctx = coll.context ?? Map.new<str, str>()
+    assert ctx.lookup("/docs") == .Some("Docs root")
+}
+
+test "collections: parse_config_yaml rejects malformed YAML" {
+    let bad = qmd.collections.parse_config_yaml("collections: [unclosed") ?? qmd.collections.Config {}
+    assert bad.collections.len() == 0u64
+}
+
+test "collections: ConfigManager round-trips through MemFs" {
+    let env = std.sys.EnvMap.empty().set("HOME", "/home/u")?.set("QMD_CONFIG_DIR", "/cfg")?
+    provide { std.sys.MemFs, std.sys.Env.Fixed(env) } {
+        let m = qmd.collections.ConfigManager.new("index")
+        assert m.index_name == "index"
+        assert m.list()?.len() == 0u64
+        m.add("notes", "~/notes", "**/*.md")?
+        let got = m.get("notes")?
+        let coll = match got { .Some(c) => c, .None => qmd.collections.Collection { path: "", pattern: "" } }
+        assert coll.path == "~/notes"
+        assert coll.pattern == "**/*.md"
+        assert m.add_context("notes", "/docs", "Docs root")?
+        assert !m.add_context("missing", "/docs", "x")?
+        assert m.find_context("notes", "docs/a.md")? == .Some("Docs root")
+        assert m.remove_context("notes", "/docs")?
+        assert !m.remove_context("notes", "/docs")?
+        m.set_global_context(.Some("Global"))?
+        assert m.global_context()? == .Some("Global")
+        assert m.rename("notes", "renamed")?
+        assert !m.rename("absent", "x")?
+        assert m.get("notes")? == .None
+        assert m.get("renamed")?.is_some()
+        assert m.remove("renamed")?
+        assert !m.remove("renamed")?
+        assert m.list()?.len() == 0u64
+    }
+}

@@ -1,0 +1,144 @@
+namespace qmd.model
+
+// GGUF model specs, HuggingFace URIs, cache paths, and the pure model-cache
+// pin state machine, ported from `qmd/src/model.rs`. Network download and
+// llama.cpp loading belong to the inference phase.
+
+/// A named model with its local filename and remote URI.
+@derive(Eq)
+pub struct ModelSpec {
+    pub filename: str
+    pub uri: str
+}
+
+/// Default embedding model.
+pub const EMBED: ModelSpec = ModelSpec {
+    filename: "embeddinggemma-300M-Q8_0.gguf",
+    uri: "hf:ggml-org/embeddinggemma-300M-GGUF/embeddinggemma-300M-Q8_0.gguf",
+}
+
+/// Default rerank model.
+pub const RERANK: ModelSpec = ModelSpec {
+    filename: "bge-reranker-v2-m3-Q4_K_M.gguf",
+    uri: "hf:gpustack/bge-reranker-v2-m3-GGUF/bge-reranker-v2-m3-Q4_K_M.gguf",
+}
+
+/// Default generation model.
+pub const GENERATE: ModelSpec = ModelSpec {
+    filename: "qmd-query-expansion-1.7B-q4_k_m.gguf",
+    uri: "hf:tobil/qmd-query-expansion-1.7B-gguf/qmd-query-expansion-1.7B-q4_k_m.gguf",
+}
+
+/// All default model specs in the order the Rust `MODEL_LIST` uses.
+pub fn default_specs() -> [ModelSpec; 3] {
+    [EMBED, RERANK, GENERATE]
+}
+
+/// Parsed HuggingFace model reference.
+@derive(Eq)
+pub struct HfRef {
+    pub repo: str
+    pub file: str
+}
+
+/// Parse `hf:user/repo/file.gguf` into components.
+pub fn parse_hf_uri(uri: str) -> Option<HfRef> {
+    if !uri.starts_with("hf:") {
+        return .None
+    }
+    let rest: view str = uri[3u64..]
+    let parts: Vec<str> = qmd.search.split_char(rest, 0x2fu8)
+    if parts.len() < 3u64 {
+        return .None
+    }
+    let repo: str = "${parts[0]}/${parts[1]}"
+    let file: str = parts[2].clone()
+    for i in 3..parts.len() {
+        file.push("/")
+        file.push(parts[i])
+    }
+    .Some(HfRef { repo, file })
+}
+
+/// Build the HuggingFace download URL.
+pub fn hf_url(hf: HfRef) -> str {
+    "https://huggingface.co/${hf.repo}/resolve/main/${hf.file}"
+}
+
+/// Local filename implied by a model URI (plain filenames pass through).
+pub fn filename_from_uri(uri: str) -> str {
+    match parse_hf_uri(uri) {
+        .Some(hf) => hf.file,
+        .None => uri.clone(),
+    }
+}
+
+/// Expected local path for a model filename inside `cache_dir`.
+pub fn model_path_in(cache_dir: str, name: str) -> str {
+    std.path.join(cache_dir, name)
+}
+
+/// Local path of a cached model. Fails if not found.
+pub fn get_path(name: str) -> str needs { std.sys.Env, std.sys.Fs } fails { qmd.error.Error } {
+    let dir: str = qmd.config.model_cache_dir()?
+    let path: str = std.path.join(dir, name)
+    let exists: bool = try { std.sys.Fs.exists(path)? } catch { std.sys.IoError { .. } => false }
+    if !exists {
+        fail qmd.error.Error.Model("model not found: ${path}")
+    }
+    path
+}
+
+/// Whether a model is cached locally.
+pub fn exists(name: str) -> bool needs { std.sys.Env, std.sys.Fs } fails { qmd.error.Error } {
+    let dir: str = qmd.config.model_cache_dir()?
+    let path: str = std.path.join(dir, name)
+    try { std.sys.Fs.exists(path)? } catch { std.sys.IoError { .. } => false }
+}
+
+/// List cached `.gguf` model filenames.
+pub fn list_cached() -> Vec<str> needs { std.sys.Env, std.sys.Fs } fails { qmd.error.Error } {
+    let dir: str = qmd.config.model_cache_dir()?
+    let exists: bool = try { std.sys.Fs.exists(dir)? } catch { std.sys.IoError { .. } => false }
+    if !exists {
+        return []
+    }
+    let entries: Vec<std.sys.DirEntry> = try { std.sys.Fs.list(dir)? } catch { std.sys.IoError { .. } => return [] }
+    let out: Vec<str> = []
+    for e in entries {
+        if e.name.len() > 5u64 && e.name.ends_with(".gguf") {
+            out.push(e.name.clone())
+        }
+    }
+    out
+}
+
+// ─── Pure model-cache pin state machine ──────────────────────────────────────
+
+/// Abstract state of the process-wide GGUF model cache pin counter.
+@derive(Eq, Copy)
+pub struct ModelCacheState {
+    pub strong_pins: u64 = 0u64
+    pub strong_entries: u64 = 0u64
+}
+
+/// Acquire one strong-cache pin.
+pub fn pin_acquire(state: ModelCacheState) -> ModelCacheState {
+    ModelCacheState { strong_pins: state.strong_pins + 1u64, strong_entries: state.strong_entries }
+}
+
+/// Release one pin; clearing strong entries when the count reaches zero.
+pub fn pin_release(state: ModelCacheState) -> ModelCacheState {
+    let pins: u64 = if state.strong_pins > 0u64 { state.strong_pins - 1u64 } else { 0u64 }
+    let entries: u64 = if pins == 0u64 { 0u64 } else { state.strong_entries }
+    ModelCacheState { strong_pins: pins, strong_entries: entries }
+}
+
+/// Record that a strong entry was cached while pinned.
+pub fn pin_cache_entry(state: ModelCacheState) -> ModelCacheState {
+    if state.strong_pins > 0u64 {
+        ModelCacheState { strong_pins: state.strong_pins, strong_entries: state.strong_entries + 1u64 }
+    } else {
+        state
+    }
+}

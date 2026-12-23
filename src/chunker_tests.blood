@@ -1,0 +1,80 @@
+namespace qmd.chunker_tests
+
+test "chunker: estimate_tokens is chars / 4" {
+    assert qmd.chunker.estimate_tokens("hello world") == 2u64
+    assert qmd.chunker.estimate_tokens("abc") == 0u64
+    assert qmd.chunker.estimate_tokens("") == 0u64
+}
+
+test "chunker: chunk_content produces chunks and advances" {
+    let c = qmd.chunker.SmartChunker.new(10u64, 3u64)
+    let content = "line1\nline2\nline3\nline4\nline5"
+    let chunks = c.chunk_content(content, "test.md", "Test")
+    assert chunks.len() > 0u64
+    assert chunks[0].start_line == 1u64
+    assert chunks[0].title_path == "Test"
+    assert chunks[0].file_path == "test.md"
+    let last = chunks[chunks.len() - 1u64]
+    assert last.end_line == 5u64
+}
+
+test "chunker: chunk_file extracts title path from first H1" {
+    let c = qmd.chunker.SmartChunker.default_config()
+    let chunks = c.chunk_file("docs/guide.md", "# Guide Title\n\nbody text here")
+    assert chunks.len() > 0u64
+    assert chunks[0].title_path == "guide > Guide Title"
+    let no_heading = c.chunk_file("docs/plain.md", "body only")
+    assert no_heading[0].title_path == "plain"
+}
+
+test "chunker: empty content yields no chunks" {
+    let c = qmd.chunker.SmartChunker.default_config()
+    assert c.chunk_content("", "a.md", "A").len() == 0u64
+}
+
+test "chunker: zero max_tokens makes progress without chunks" {
+    let c = qmd.chunker.SmartChunker.new(0u64, 0u64)
+    let chunks = c.chunk_content("a\nb\nc", "a.md", "A")
+    assert chunks.len() == 0u64
+}
+
+test "chunker: find_split_points finds heading lines after the first" {
+    let c = qmd.chunker.SmartChunker.default_config()
+    let pts = c.find_split_points("# H1\ntext\n## H2\nmore\n### H3\n")
+    assert pts == [2u64, 4u64]
+}
+
+test "chunker: file_stem handles extensions and hidden names" {
+    assert qmd.chunker.file_stem("a/b.md") == "b"
+    assert qmd.chunker.file_stem("a/b.tar.gz") == "b.tar"
+    assert qmd.chunker.file_stem(".hidden") == ".hidden"
+    assert qmd.chunker.file_stem("") == "Unknown"
+    assert qmd.chunker.file_stem("dir/") == "dir"
+}
+
+test "chunker property: chunks cover every line and advance" {
+    verify.property(seed: 61, trials: 100) { mut t =>
+        let n: u64 = t.uint_span(1u64, 20u64)
+        let max_tokens: u64 = t.uint_span(1u64, 6u64)
+        let overlap: u64 = t.uint_span(0u64, 3u64)
+        let content: str = ""
+        for i in 0..n {
+            if i > 0u64 { content.push("\n") }
+            content.push("abcd")
+        }
+        let c = qmd.chunker.SmartChunker.new(max_tokens, overlap)
+        let chunks = c.chunk_content(content, "f.md", "T")
+        let ok: bool = chunks.len() > 0u64
+        let prev_start: u64 = 0u64
+        for ch in chunks {
+            if ch.start_line <= prev_start {
+                ok = false
+            }
+            if ch.end_line < ch.start_line || ch.end_line > n {
+                ok = false
+            }
+            prev_start = ch.start_line
+        }
+        ok && chunks[chunks.len() - 1u64].end_line == n
+    }
+}

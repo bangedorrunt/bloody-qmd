@@ -1,0 +1,105 @@
+namespace qmd.config_tests
+
+test "config: resolve_cache_dir follows XDG and fails without home" {
+    assert qmd.config.resolve_cache_dir(.Some("/tmp/xdg-cache"), .Some("/users/alice"))? == "/tmp/xdg-cache/qmd"
+    assert qmd.config.resolve_cache_dir(.None, .Some("/users/alice"))? == "/users/alice/.cache/qmd"
+    assert qmd.config.resolve_cache_dir(.Some("   "), .Some("/users/alice"))? == "/users/alice/.cache/qmd"
+    assert (qmd.config.resolve_cache_dir(.None, .None) ?? "fallback") == "fallback"
+    assert (qmd.config.resolve_cache_dir(.Some(""), .None) ?? "fallback") == "fallback"
+}
+
+test "config: resolve_model_cache_dir precedence and XDG fallback" {
+    let overridden = qmd.config.resolve_model_cache_dir(.Some("/opt/models"), .Some("/tmp/xdg-cache"), .Some("/users/alice"))?
+    assert overridden == "/opt/models"
+    let xdg_fallback = qmd.config.resolve_model_cache_dir(.Some("  "), .Some("/tmp/xdg-cache"), .Some("/users/alice"))?
+    assert xdg_fallback == "/tmp/xdg-cache/qmd/models"
+    let home_fallback = qmd.config.resolve_model_cache_dir(.None, .None, .Some("/users/alice"))?
+    assert home_fallback == "/users/alice/.cache/qmd/models"
+    assert !home_fallback.contains("Library/Caches")
+}
+
+test "config: resolve_config_dir precedence and fallback" {
+    assert qmd.config.resolve_config_dir(.Some("/etc/qmd"), .Some("/tmp/xdg-cfg"), .Some("/users/alice"))? == "/etc/qmd"
+    assert qmd.config.resolve_config_dir(.Some(" "), .Some("/tmp/xdg-cfg"), .Some("/users/alice"))? == "/tmp/xdg-cfg/qmd"
+    assert qmd.config.resolve_config_dir(.None, .Some(""), .Some("/users/alice"))? == "/users/alice/.config/qmd"
+    assert (qmd.config.resolve_config_dir(.None, .None, .None) ?? "fallback") == "fallback"
+}
+
+test "config: sha256_file hashes file bytes" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.create_dir("/tmp")?
+        std.sys.write_text("/tmp/tiny.gguf", "hello")?
+        let digest = qmd.config.sha256_file("/tmp/tiny.gguf")?
+        assert digest == "2cf24dba5fb0a30e26e83b2ac5b9e29e1b161e5c1fa7425e73043362938b9824"
+    }
+}
+
+test "config: sha256_file fails on missing file" {
+    provide { std.sys.MemFs } {
+        assert (qmd.config.sha256_file("/tmp/absent.gguf") ?? "missing") == "missing"
+    }
+}
+
+test "config: parse_llm_toml reads keys and strips comments" {
+    let text = "# comment\nmode = \"remote\"\nbase_url = \"http://127.0.0.1:1234/v1\"\napi_key = 'secret'\nmodel = \"qwen\"\nembed_mode = \"local\"\nembed_url = \"http://embed\"\nembed_model = \"e.gguf\"\n"
+    let cfg = qmd.config.parse_llm_toml(text)
+    assert cfg.mode == qmd.config.LlmMode.Remote
+    assert cfg.base_url == .Some("http://127.0.0.1:1234/v1")
+    assert cfg.api_key == .Some("secret")
+    assert cfg.model == "qwen"
+    assert cfg.embed_mode == .Some(qmd.config.LlmMode.Local)
+    assert cfg.embed_url == .Some("http://embed")
+    assert cfg.embed_model == .Some("e.gguf")
+}
+
+test "config: parse_llm_toml defaults and unknown keys" {
+    let cfg = qmd.config.parse_llm_toml("unknown = \"x\"\n")
+    assert cfg.mode == qmd.config.LlmMode.Local
+    assert cfg.model == "local-model"
+    assert cfg.base_url == .None
+    assert cfg.api_key == .None
+    assert cfg.embed_mode == .None
+}
+
+test "config: apply_env_with overlays environment" {
+    let base = qmd.config.LlmConfig { model: "file-model", base_url: .Some("http://file") }
+    let cfg = qmd.config.apply_env_with(mut base, { name: str => match name {
+        "QMD_LLM_MODE" => .Some("REMOTE"),
+        "QMD_LLM_URL" => .Some("http://env"),
+        "QMD_LLM_KEY" => .Some("k"),
+        "QMD_LLM_MODEL" => .Some("env-model"),
+        "QMD_EMBED_MODE" => .Some("remote"),
+        "QMD_EMBED_URL" => .Some("http://embed-env"),
+        "QMD_EMBED_MODEL" => .Some("embed.gguf"),
+        _ => .None,
+    } })
+    assert cfg.mode == qmd.config.LlmMode.Remote
+    assert cfg.base_url == .Some("http://env")
+    assert cfg.api_key == .Some("k")
+    assert cfg.model == "env-model"
+    assert cfg.embed_mode == .Some(qmd.config.LlmMode.Remote)
+    assert cfg.embed_url == .Some("http://embed-env")
+    assert cfg.embed_model == .Some("embed.gguf")
+    assert qmd.config.is_remote(cfg)
+    assert qmd.config.embed_is_remote(cfg)
+    assert qmd.config.effective_embed_url(cfg) == .Some("http://embed-env")
+}
+
+test "config: effective_embed_url falls back to base_url" {
+    let cfg = qmd.config.LlmConfig { base_url: .Some("http://base") }
+    assert qmd.config.effective_embed_url(cfg) == .Some("http://base")
+    assert !qmd.config.is_remote(cfg)
+    assert !qmd.config.embed_is_remote(cfg)
+    let remote = qmd.config.LlmConfig { mode: .Remote }
+    assert qmd.config.embed_is_remote(remote)
+    assert qmd.config.effective_embed_url(remote) == .None
+}
+
+test "config: non_empty_opt property" {
+    verify.property(seed: 31, trials: 100) { mut t =>
+        let blank: bool = t.bool()
+        let s: str = if blank { "   " } else { "x" }
+        let got = qmd.config.non_empty_opt(.Some(s))
+        if blank { got == .None } else { got == .Some("x") }
+    }
+}

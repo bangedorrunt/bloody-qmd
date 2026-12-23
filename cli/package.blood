@@ -1,0 +1,9 @@
+Package {
+    name: "qmd_cli"
+    version: "1.3.0"
+    src: "src"
+    entry: "qmd.main"
+    deps: [
+        Dep { name: "qmd", source: .Path { path: ".." }, caps: [.Env, .Fs, .Process, .Stdio] }
+    ]
+}

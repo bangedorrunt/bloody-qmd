@@ -1,0 +1,295 @@
+namespace qmd.ingest
+
+// Pure ingestion helpers ported from `qmd/src/ingest.rs` and the title/hash
+// helpers in `qmd/src/store.rs`: frontmatter splitting, gist generation,
+// title extraction, drift detection, and content hashing. Directory scanning
+// and store writes belong to the later store/ingest phase.
+
+/// Split a leading YAML frontmatter block from the document body.
+/// Returns `(body, Some(frontmatter))` when the document starts with a `---`
+/// delimiter line; `(content, None)` otherwise. An unclosed block yields an
+/// empty body rather than swallowing the document.
+pub fn split_frontmatter(content: str) -> (str, Option<str>) {
+    let lines: Vec<str> = content.lines()
+    if lines.len() == 0u64 {
+        return (content.clone(), .None)
+    }
+    if lines[0].trim() != "---" {
+        return (content.clone(), .None)
+    }
+    let frontmatter: str = ""
+    let body: str = ""
+    let in_frontmatter: bool = true
+    for i in 1..lines.len() {
+        let line: str = lines[i].clone()
+        if in_frontmatter && line.trim().len() >= 3u64 && all_dashes(line.trim()) {
+            in_frontmatter = false
+            continue
+        }
+        if in_frontmatter {
+            frontmatter.push(line)
+            frontmatter.push("\n")
+        } else {
+            body.push(line)
+            body.push("\n")
+        }
+    }
+    (body.trim().clone(), .Some(frontmatter))
+}
+
+priv fn all_dashes(s: str) -> bool {
+    if s.is_empty() {
+        return false
+    }
+    for i in 0..s.len() {
+        if s.byte(i) != 0x2du8 {
+            return false
+        }
+    }
+    true
+}
+
+/// Extract the body of a leading YAML frontmatter block without copying the
+/// whole document.
+pub fn frontmatter_block(content: str) -> Option<str> {
+    let first_end: u64 = match find_byte(content, 0x0au8, 0u64) {
+        .Some(i) => i + 1u64,
+        .None => content.len(),
+    }
+    let first: view str = content[0..first_end]
+    if first.trim() != "---" {
+        return .None
+    }
+    let start: u64 = first_end
+    let offset: u64 = start
+    while offset < content.len() {
+        let line_end: u64 = match find_byte(content, 0x0au8, offset) {
+            .Some(i) => i,
+            .None => content.len(),
+        }
+        let next: u64 = if line_end < content.len() { line_end + 1u64 } else { content.len() }
+        let line: view str = content[offset..line_end]
+        let trimmed: view str = line.trim()
+        if trimmed.len() >= 3u64 && all_dashes(trimmed) {
+            let fm: view str = content[start..offset]
+            return .Some(fm.to_owned())
+        }
+        offset = next
+    }
+    .None
+}
+
+/// Extract the value of a simple `key: value` line from YAML frontmatter.
+pub fn frontmatter_field(frontmatter: str, key: str) -> Option<str> {
+    for line in frontmatter.lines() {
+        let trimmed: str = line.trim()
+        if trimmed.starts_with(key) {
+            let rest: view str = trimmed[key.len()..]
+            let rest_trimmed: view str = rest.trim_start()
+            if rest_trimmed.starts_with(":") {
+                let val: view str = rest_trimmed[1u64..]
+                return .Some(val.trim().clone())
+            }
+        }
+    }
+    .None
+}
+
+/// Generate a lightweight gist/abstract from document content.
+pub fn generate_gist(content: str) -> str {
+    let (body, frontmatter) = split_frontmatter(content)
+    match frontmatter {
+        .Some(fm) => {
+            match frontmatter_field(fm, "description") {
+                .Some(desc) => {
+                    let cleaned: str = trim_char(trim_char(desc.trim(), 0x22u8), 0x27u8)
+                    if !cleaned.is_empty() {
+                        return truncate_gist(cleaned)
+                    }
+                },
+                .None => (),
+            }
+        },
+        .None => (),
+    }
+    for line in body.lines() {
+        let trimmed: str = line.trim()
+        if trimmed.is_empty() || trimmed.starts_with("#") {
+            continue
+        }
+        return truncate_gist(trimmed)
+    }
+    truncate_gist(body.trim())
+}
+
+/// Truncate a gist to at most 350 chars, char-boundary safe.
+pub fn truncate_gist(s: str) -> str {
+    let max_chars: u64 = 350u64
+    let count: u64 = char_count(s)
+    if count <= max_chars {
+        return s.clone()
+    }
+    let keep: u64 = max_chars - 3u64
+    let out: str = ""
+    let taken: u64 = 0
+    for c in s.chars() {
+        if taken >= keep {
+            break
+        }
+        out.push(std.text.from_scalar(c))
+        taken += 1u64
+    }
+    out.push("...")
+    out
+}
+
+/// Count Unicode scalar values in `s`.
+pub fn char_count(s: str) -> u64 {
+    let n: u64 = 0
+    for _c in s.chars() {
+        n += 1u64
+    }
+    n
+}
+
+/// Trim every leading and trailing occurrence of ASCII byte `ch`.
+pub fn trim_char(s: str, ch: u8) -> str {
+    let start: u64 = 0
+    while start < s.len() && s.byte(start) == ch {
+        start += 1u64
+    }
+    let end: u64 = s.len()
+    while end > start && s.byte(end - 1u64) == ch {
+        end -= 1u64
+    }
+    let out: view str = s[start..end]
+    out.to_owned()
+}
+
+/// Whether the on-disk file count has drifted far enough from the DB active
+/// count to warrant a reindex.
+pub fn drift_needs_reindex(active: u64, disk: u64) -> bool {
+    if disk == 0u64 {
+        return false
+    }
+    active == 0u64 || active.to_f64() < disk.to_f64() * 0.5
+}
+
+/// Extract a title from document content (markdown `#`/`##` or Org-mode
+/// `#+TITLE:`/`* `), falling back to the filename.
+pub fn extract_title(content: str, filename: str) -> str {
+    let ext: str = match last_dot(filename) {
+        .Some(i) => {
+            let tail: view str = filename[i..]
+            std.text.ascii_lower_str(tail.to_owned())
+        },
+        .None => "",
+    }
+    let title: Option<str> = if ext == ".org" {
+        title_from_org(content)
+    } else {
+        title_from_markdown(content)
+    }
+    match title {
+        .Some(t) => return t,
+        .None => (),
+    }
+    let base: str = basename(filename)
+    match last_dot(base) {
+        .Some(i) => {
+            let head: view str = base[0..i]
+            head.to_owned()
+        },
+        .None => filename.clone(),
+    }
+}
+
+/// Extract title from markdown content (H1 or H2).
+pub fn title_from_markdown(content: str) -> Option<str> {
+    for line in content.lines() {
+        let trimmed: str = line.trim()
+        if trimmed.starts_with("# ") {
+            let t: str = trimmed[2u64..].trim()
+            if !t.is_empty() {
+                return .Some(t)
+            }
+        }
+        if trimmed.starts_with("## ") {
+            let t: str = trimmed[3u64..].trim()
+            if !t.is_empty() {
+                return .Some(t)
+            }
+        }
+    }
+    .None
+}
+
+/// Extract title from Org-mode content (`#+TITLE:` or first heading).
+pub fn title_from_org(content: str) -> Option<str> {
+    for line in content.lines() {
+        let trimmed: str = line.trim()
+        if trimmed.starts_with("#+TITLE:") {
+            let t: str = trimmed[8u64..].trim()
+            if !t.is_empty() {
+                return .Some(t)
+            }
+        }
+        if trimmed.starts_with("#+title:") {
+            let t: str = trimmed[8u64..].trim()
+            if !t.is_empty() {
+                return .Some(t)
+            }
+        }
+    }
+    for line in content.lines() {
+        let trimmed: str = line.trim()
+        if trimmed.starts_with("* ") {
+            let t: str = trimmed[2u64..].trim()
+            if !t.is_empty() {
+                return .Some(t)
+            }
+        }
+    }
+    .None
+}
+
+/// Content SHA-256 hash as lowercase hex (`Store::hash_content`).
+pub fn hash_content(content: str) -> str {
+    qmd.sha256.sha256_str(content)
+}
+
+priv fn last_dot(s: str) -> Option<u64> {
+    let i: u64 = s.len()
+    while i > 0u64 {
+        if s.byte(i - 1u64) == 0x2eu8 {
+            return .Some(i - 1u64)
+        }
+        i -= 1u64
+    }
+    .None
+}
+
+priv fn basename(filename: str) -> str {
+    let start: u64 = 0
+    let i: u64 = 0
+    while i < filename.len() {
+        let b: u8 = filename.byte(i)
+        if b == 0x2fu8 || b == 0x5cu8 {
+            start = i + 1u64
+        }
+        i += 1u64
+    }
+    let out: view str = filename[start..]
+    out.to_owned()
+}
+
+priv fn find_byte(s: str, needle: u8, from: u64) -> Option<u64> {
+    let i: u64 = from
+    while i < s.len() {
+        if s.byte(i) == needle {
+            return .Some(i)
+        }
+        i += 1u64
+    }
+    .None
+}

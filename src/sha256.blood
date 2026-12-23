@@ -1,0 +1,178 @@
+namespace qmd.sha256
+
+// Pure SHA-256 (FIPS 180-4). The Rust reference uses the `sha2` crate for
+// content hashes and model-pin verification; Blood's std has BLAKE3 but no
+// SHA-256, so qmd carries this small implementation.
+
+const K: [u32; 64] = [
+    0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4, 0xab1c5ed5,
+    0xd807aa98, 0x12835b01, 0x243185be, 0x550c7dc3, 0x72be5d74, 0x80deb1fe, 0x9bdc06a7, 0xc19bf174,
+    0xe49b69c1, 0xefbe4786, 0x0fc19dc6, 0x240ca1cc, 0x2de92c6f, 0x4a7484aa, 0x5cb0a9dc, 0x76f988da,
+    0x983e5152, 0xa831c66d, 0xb00327c8, 0xbf597fc7, 0xc6e00bf3, 0xd5a79147, 0x06ca6351, 0x14292967,
+    0x27b70a85, 0x2e1b2138, 0x4d2c6dfc, 0x53380d13, 0x650a7354, 0x766a0abb, 0x81c2c92e, 0x92722c85,
+    0xa2bfe8a1, 0xa81a664b, 0xc24b8b70, 0xc76c51a3, 0xd192e819, 0xd6990624, 0xf40e3585, 0x106aa070,
+    0x19a4c116, 0x1e376c08, 0x2748774c, 0x34b0bcb5, 0x391c0cb3, 0x4ed8aa4a, 0x5b9cca4f, 0x682e6ff3,
+    0x748f82ee, 0x78a5636f, 0x84c87814, 0x8cc70208, 0x90befffa, 0xa4506ceb, 0xbef9a3f7, 0xc67178f2,
+]
+
+const INITIAL: [u32; 8] = [
+    0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a,
+    0x510e527f, 0x9b05688c, 0x1f83d9ab, 0x5be0cd19,
+]
+
+@overflow(wrap)
+priv fn rotr(x: u32, n: u32) -> u32 {
+    (x >> n) | (x << (32u32 - n))
+}
+
+@overflow(wrap)
+priv fn compress(h: [u32; 8], block: [u8]) -> [u32; 8] {
+    let out: [u32; 8] = h
+    let w: [u32; 64] = [0u32; 64]
+    for i in 0..16u64 {
+        let j: u64 = i * 4u64
+        w[i] = (block[j].to_u32() << 24u32)
+            | (block[j + 1u64].to_u32() << 16u32)
+            | (block[j + 2u64].to_u32() << 8u32)
+            | block[j + 3u64].to_u32()
+    }
+    for i in 16..64u64 {
+        let s0: u32 = rotr(w[i - 15u64], 7u32) ^ rotr(w[i - 15u64], 18u32) ^ (w[i - 15u64] >> 3u32)
+        let s1: u32 = rotr(w[i - 2u64], 17u32) ^ rotr(w[i - 2u64], 19u32) ^ (w[i - 2u64] >> 10u32)
+        w[i] = w[i - 16u64] + s0 + w[i - 7u64] + s1
+    }
+    let a: u32 = out[0]
+    let b: u32 = out[1]
+    let c: u32 = out[2]
+    let d: u32 = out[3]
+    let e: u32 = out[4]
+    let f: u32 = out[5]
+    let g: u32 = out[6]
+    let hh: u32 = out[7]
+    for i in 0..64u64 {
+        let s1: u32 = rotr(e, 6u32) ^ rotr(e, 11u32) ^ rotr(e, 25u32)
+        let ch: u32 = (e & f) ^ ((e ^ 0xffffffffu32) & g)
+        let temp1: u32 = hh + s1 + ch + K[i] + w[i]
+        let s0: u32 = rotr(a, 2u32) ^ rotr(a, 13u32) ^ rotr(a, 22u32)
+        let maj: u32 = (a & b) ^ (a & c) ^ (b & c)
+        let temp2: u32 = s0 + maj
+        hh = g
+        g = f
+        f = e
+        e = d + temp1
+        d = c
+        c = b
+        b = a
+        a = temp1 + temp2
+    }
+    out[0] = out[0] + a
+    out[1] = out[1] + b
+    out[2] = out[2] + c
+    out[3] = out[3] + d
+    out[4] = out[4] + e
+    out[5] = out[5] + f
+    out[6] = out[6] + g
+    out[7] = out[7] + hh
+    out
+}
+
+/// Streaming SHA-256 state.
+pub struct Sha256 {
+    pub h: [u32; 8] = INITIAL
+    pub buf: [u8; 64] = [0u8; 64]
+    pub buf_len: u64 = 0
+    pub total: u64 = 0
+}
+
+pub fn Sha256.new() -> Sha256 {
+    Sha256 {}
+}
+
+pub fn Sha256.update(mut s: Sha256, data: [u8]) {
+    s.total += data.len()
+    let i: u64 = 0
+    if s.buf_len > 0 {
+        while i < data.len() && s.buf_len < 64u64 {
+            s.buf[s.buf_len] = data[i]
+            s.buf_len += 1
+            i += 1
+        }
+        if s.buf_len == 64u64 {
+            s.h = compress(s.h, s.buf)
+            s.buf_len = 0
+        }
+    }
+    while i + 64u64 <= data.len() {
+        s.h = compress(s.h, data[i..i + 64u64])
+        i += 64u64
+    }
+    while i < data.len() {
+        s.buf[s.buf_len] = data[i]
+        s.buf_len += 1
+        i += 1
+    }
+}
+
+pub fn Sha256.finish(mut s: Sha256) -> [u8; 32] {
+    let bit_len: u64 = s.total * 8u64
+    s.buf[s.buf_len] = 0x80u8
+    s.buf_len += 1
+    if s.buf_len > 56u64 {
+        while s.buf_len < 64u64 {
+            s.buf[s.buf_len] = 0u8
+            s.buf_len += 1
+        }
+        s.h = compress(s.h, s.buf)
+        s.buf_len = 0
+    }
+    while s.buf_len < 56u64 {
+        s.buf[s.buf_len] = 0u8
+        s.buf_len += 1
+    }
+    for j in 0..8u64 {
+        let shift: u32 = (7u32 - j.to_u32()) * 8u32
+        s.buf[56u64 + j] = ((bit_len >> shift) & 0xffu64).to_u8()
+    }
+    s.h = compress(s.h, s.buf)
+    let out: [u8; 32] = [0u8; 32]
+    for i in 0..8u64 {
+        let v: u32 = s.h[i]
+        out[i * 4u64] = ((v >> 24u32) & 0xffu32).to_u8()
+        out[i * 4u64 + 1u64] = ((v >> 16u32) & 0xffu32).to_u8()
+        out[i * 4u64 + 2u64] = ((v >> 8u32) & 0xffu32).to_u8()
+        out[i * 4u64 + 3u64] = (v & 0xffu32).to_u8()
+    }
+    out
+}
+
+/// SHA-256 digest of `data`.
+pub fn sha256(data: [u8]) -> [u8; 32] {
+    let s = Sha256.new()
+    s.update(data)
+    s.finish()
+}
+
+/// Lowercase hex encoding of a 32-byte digest.
+pub fn to_hex(digest: [u8; 32]) -> str {
+    let digits: str = "0123456789abcdef"
+    let out: str = ""
+    for i in 0..32u64 {
+        let b: u8 = digest[i]
+        let hi: u64 = (b >> 4u8).to_u64()
+        let lo: u64 = (b & 0x0fu8).to_u64()
+        out.push(digits[hi..hi + 1u64])
+        out.push(digits[lo..lo + 1u64])
+    }
+    out
+}
+
+/// SHA-256 of a string's UTF-8 bytes as lowercase hex.
+pub fn sha256_str(s: str) -> str {
+    let bytes: Vec<u8> = std.bytes.of_str(s)
+    to_hex(sha256(bytes.view_of()))
+}
+
+/// SHA-256 of raw bytes as lowercase hex.
+pub fn sha256_hex(data: [u8]) -> str {
+    to_hex(sha256(data))
+}
