@@ -518,6 +518,215 @@ priv fn sync_document_contexts(mut db: bsqlite.Database, cfg: qmd.collections.Co
     updated
 }
 
+
+// ─── Rust vec1 / scalar-subquery trigger migration ──────────────────────────
+
+priv fn table_exists(mut db: bsqlite.Database, name: str) -> bool needs { std.sys.Fs } fails { qmd.error.Error } {
+    let rows: bsqlite.RowSet = query_params(
+        mut db,
+        "SELECT 1 FROM sqlite_master WHERE type='table' AND name=?1",
+        [text_param(name)],
+    )?
+    rows.len() > 0u64
+}
+
+priv fn rust_index_needs_migration(db_path: str) -> bool needs { std.sys.Fs } fails { qmd.error.Error } {
+    let old = try { bsqlite.Database.open(db_path)? } catch { e => fail db_err(e) }
+    let rows: bsqlite.RowSet = try { query_params(mut old, "SELECT sql FROM sqlite_master WHERE type='trigger'", [])? } catch { e => { bsqlite.Database.close(move old); fail e } }
+    let found: bool = false
+    let i: u64 = 0u64
+    while i < rows.len() {
+        let sql: str = owned_text(cell_owned(rows, i, 0u64) ?? bsqlite.OwnedVal.Null) ?? ""
+        if std.text.contains(sql, "SELECT doc FROM content") || std.text.contains(sql, "(SELECT") {
+            found = true
+            break
+        }
+        i += 1u64
+    }
+    bsqlite.Database.close(move old)
+    found
+}
+
+priv fn copy_content_rows(mut old: bsqlite.Database, mut new: bsqlite.Database) needs { std.sys.Fs } fails { qmd.error.Error } {
+    if !table_exists(mut old, "content")? { return }
+    let rows: bsqlite.RowSet = query_params(mut old, "SELECT hash, doc, abstract, created_at FROM content", [])?
+    let i: u64 = 0u64
+    while i < rows.len() {
+        let v0 = cell_owned(rows, i, 0u64) ?? bsqlite.OwnedVal.Null
+        let v1 = cell_owned(rows, i, 1u64) ?? bsqlite.OwnedVal.Null
+        let v2 = cell_owned(rows, i, 2u64) ?? bsqlite.OwnedVal.Null
+        let v3 = cell_owned(rows, i, 3u64) ?? bsqlite.OwnedVal.Null
+        let _ = exec_params(mut new, "INSERT INTO content (hash, doc, abstract, created_at) VALUES (?1, ?2, ?3, ?4)", [v0, v1, v2, v3])?
+        i += 1u64
+    }
+}
+
+priv fn copy_document_rows(mut old: bsqlite.Database, mut new: bsqlite.Database) needs { std.sys.Fs } fails { qmd.error.Error } {
+    if !table_exists(mut old, "documents")? { return }
+    let rows: bsqlite.RowSet = query_params(mut old, "SELECT id, collection, path, title, hash, created_at, modified_at, active, deactivated_at, context FROM documents", [])?
+    let i: u64 = 0u64
+    while i < rows.len() {
+        let v0 = cell_owned(rows, i, 0u64) ?? bsqlite.OwnedVal.Null
+        let v1 = cell_owned(rows, i, 1u64) ?? bsqlite.OwnedVal.Null
+        let v2 = cell_owned(rows, i, 2u64) ?? bsqlite.OwnedVal.Null
+        let v3 = cell_owned(rows, i, 3u64) ?? bsqlite.OwnedVal.Null
+        let v4 = cell_owned(rows, i, 4u64) ?? bsqlite.OwnedVal.Null
+        let v5 = cell_owned(rows, i, 5u64) ?? bsqlite.OwnedVal.Null
+        let v6 = cell_owned(rows, i, 6u64) ?? bsqlite.OwnedVal.Null
+        let v7 = cell_owned(rows, i, 7u64) ?? bsqlite.OwnedVal.Null
+        let v8 = cell_owned(rows, i, 8u64) ?? bsqlite.OwnedVal.Null
+        let v9 = cell_owned(rows, i, 9u64) ?? bsqlite.OwnedVal.Null
+        let _ = exec_params(mut new, "INSERT INTO documents (id, collection, path, title, hash, created_at, modified_at, active, deactivated_at, context) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)", [v0, v1, v2, v3, v4, v5, v6, v7, v8, v9])?
+        i += 1u64
+    }
+}
+
+priv fn copy_content_vector_rows(mut old: bsqlite.Database, mut new: bsqlite.Database) needs { std.sys.Fs } fails { qmd.error.Error } {
+    if !table_exists(mut old, "content_vectors")? { return }
+    let rows: bsqlite.RowSet = query_params(mut old, "SELECT hash, seq, pos, model, embedded_at FROM content_vectors", [])?
+    let i: u64 = 0u64
+    while i < rows.len() {
+        let v0 = cell_owned(rows, i, 0u64) ?? bsqlite.OwnedVal.Null
+        let v1 = cell_owned(rows, i, 1u64) ?? bsqlite.OwnedVal.Null
+        let v2 = cell_owned(rows, i, 2u64) ?? bsqlite.OwnedVal.Null
+        let v3 = cell_owned(rows, i, 3u64) ?? bsqlite.OwnedVal.Null
+        let v4 = cell_owned(rows, i, 4u64) ?? bsqlite.OwnedVal.Null
+        let _ = exec_params(mut new, "INSERT INTO content_vectors (hash, seq, pos, model, embedded_at) VALUES (?1, ?2, ?3, ?4, ?5)", [v0, v1, v2, v3, v4])?
+        i += 1u64
+    }
+}
+
+priv fn copy_vectors_vec_rows(mut old: bsqlite.Database, mut new: bsqlite.Database) needs { std.sys.Fs } fails { qmd.error.Error } {
+    if !table_exists(mut old, "vectors_vec")? { return }
+    let rows: bsqlite.RowSet = query_params(mut old, "SELECT hash_seq, embedding FROM vectors_vec", [])?
+    let i: u64 = 0u64
+    while i < rows.len() {
+        let v0 = cell_owned(rows, i, 0u64) ?? bsqlite.OwnedVal.Null
+        let v1 = cell_owned(rows, i, 1u64) ?? bsqlite.OwnedVal.Null
+        let _ = exec_params(mut new, "INSERT INTO vectors_vec (hash_seq, embedding) VALUES (?1, ?2)", [v0, v1])?
+        i += 1u64
+    }
+}
+
+priv fn copy_llm_cache_rows(mut old: bsqlite.Database, mut new: bsqlite.Database) needs { std.sys.Fs } fails { qmd.error.Error } {
+    if !table_exists(mut old, "llm_cache")? { return }
+    let rows: bsqlite.RowSet = query_params(mut old, "SELECT hash, result, created_at FROM llm_cache", [])?
+    let i: u64 = 0u64
+    while i < rows.len() {
+        let v0 = cell_owned(rows, i, 0u64) ?? bsqlite.OwnedVal.Null
+        let v1 = cell_owned(rows, i, 1u64) ?? bsqlite.OwnedVal.Null
+        let v2 = cell_owned(rows, i, 2u64) ?? bsqlite.OwnedVal.Null
+        let _ = exec_params(mut new, "INSERT INTO llm_cache (hash, result, created_at) VALUES (?1, ?2, ?3)", [v0, v1, v2])?
+        i += 1u64
+    }
+}
+
+priv fn copy_sqlite_sequence_rows(mut old: bsqlite.Database, mut new: bsqlite.Database) needs { std.sys.Fs } fails { qmd.error.Error } {
+    if !table_exists(mut old, "sqlite_sequence")? { return }
+    if !table_exists(mut new, "sqlite_sequence")? { return }
+    let rows: bsqlite.RowSet = query_params(mut old, "SELECT name, seq FROM sqlite_sequence", [])?
+    let i: u64 = 0u64
+    while i < rows.len() {
+        let v0 = cell_owned(rows, i, 0u64) ?? bsqlite.OwnedVal.Null
+        let v1 = cell_owned(rows, i, 1u64) ?? bsqlite.OwnedVal.Null
+        let _ = exec_params(mut new, "INSERT INTO sqlite_sequence (name, seq) VALUES (?1, ?2)", [v0, v1])?
+        i += 1u64
+    }
+}
+
+priv fn copy_rust_index_rows(mut old: bsqlite.Database, mut new: bsqlite.Database, cfg: qmd.collections.Config) needs { std.sys.Fs } fails { qmd.error.Error } {
+    exec_sql(mut new, "DROP TRIGGER IF EXISTS documents_ai")?
+    exec_sql(mut new, "DROP TRIGGER IF EXISTS documents_ad")?
+    exec_sql(mut new, "DROP TRIGGER IF EXISTS documents_au")?
+    exec_sql(mut new, "CREATE TABLE IF NOT EXISTS vectors_vec (hash_seq TEXT PRIMARY KEY, embedding BLOB NOT NULL)")?
+    exec_sql(mut new, "BEGIN IMMEDIATE")?
+    let committed: bool = false
+    defer {
+        if !committed {
+            let _ = try exec_sql(mut new, "ROLLBACK")
+        }
+    }
+    try { copy_content_rows(mut old, mut new)? } catch { e => fail qmd.error.Error.Context("content: ${qmd.error.Error.message(e)}") }
+    try { copy_document_rows(mut old, mut new)? } catch { e => fail qmd.error.Error.Context("documents: ${qmd.error.Error.message(e)}") }
+    try { copy_content_vector_rows(mut old, mut new)? } catch { e => fail qmd.error.Error.Context("content_vectors: ${qmd.error.Error.message(e)}") }
+    try { copy_vectors_vec_rows(mut old, mut new)? } catch { e => fail qmd.error.Error.Context("vectors_vec: ${qmd.error.Error.message(e)}") }
+    try { copy_llm_cache_rows(mut old, mut new)? } catch { e => fail qmd.error.Error.Context("llm_cache: ${qmd.error.Error.message(e)}") }
+    try { copy_sqlite_sequence_rows(mut old, mut new)? } catch { e => fail qmd.error.Error.Context("sqlite_sequence: ${qmd.error.Error.message(e)}") }
+    try { exec_sql(mut new, "COMMIT")? } catch { e => fail qmd.error.Error.Context("commit: ${qmd.error.Error.message(e)}") }
+    committed = true
+    try { exec_sql(mut new, "PRAGMA user_version = 0")? } catch { e => fail qmd.error.Error.Context("user_version: ${qmd.error.Error.message(e)}") }
+    try { create_fts_triggers(mut new, cfg)? } catch { e => fail qmd.error.Error.Context("fts: ${qmd.error.Error.message(e)}") }
+}
+
+priv fn remove_if_exists(path: str) needs { std.sys.Fs } {
+    if std.sys.Fs.exists(path) ?? false {
+        let _ = try { std.sys.Fs.remove(path)?; true } catch { std.sys.IoError { .. } => false }
+    }
+}
+
+priv fn move_if_exists(from: str, to: str) needs { std.sys.Fs } fails { qmd.error.Error } {
+    if std.sys.Fs.exists(from) ?? false {
+        try { std.sys.Fs.rename(from, to)? } catch { std.sys.IoError { .. } => fail qmd.error.Error.Io("failed to move $from") }
+    }
+}
+
+priv fn migrate_rust_index(db_path: str, cfg: qmd.collections.Config) -> () needs { std.sys.Fs } fails { qmd.error.Error } {
+    let tmp: str = "${db_path}.blood-migrate"
+    remove_if_exists(tmp)
+    remove_if_exists("${tmp}-wal")
+    remove_if_exists("${tmp}-shm")
+    let old = try { bsqlite.Database.open(db_path)? } catch { e => fail db_err(e) }
+    let scratch: str = parent_dir(tmp) ?? "/"
+    let new = try { bsqlite.Database.open_writer(tmp, scratch)? } catch { e => { bsqlite.Database.close(move old); fail db_err(e) } }
+    let init_res: Result<(), qmd.error.Error> = try { init_db(mut new, cfg)?; .Ok(()) } catch { e => .Err(qmd.error.Error.Context("init: ${qmd.error.Error.message(e)}")) }
+    match init_res {
+        .Ok(_) => {},
+        .Err(e) => {
+            bsqlite.Database.close(move old)
+            bsqlite.Database.close(move new)
+            remove_if_exists(tmp)
+            fail e
+        },
+    }
+    let copy_res: Result<(), qmd.error.Error> = try { copy_rust_index_rows(mut old, mut new, cfg)?; .Ok(()) } catch { e => .Err(qmd.error.Error.Context("copy: ${qmd.error.Error.message(e)}")) }
+    bsqlite.Database.close(move old)
+    match copy_res {
+        .Ok(_) => {},
+        .Err(e) => {
+            bsqlite.Database.close(move new)
+            remove_if_exists(tmp)
+            remove_if_exists("${tmp}-wal")
+            remove_if_exists("${tmp}-shm")
+            fail e
+        },
+    }
+    let ck: Result<(), qmd.error.Error> = try { exec_sql(mut new, "PRAGMA wal_checkpoint(TRUNCATE)")?; .Ok(()) } catch { e => .Err(e) }
+    match ck {
+        .Ok(_) => {},
+        .Err(e) => {
+            bsqlite.Database.close(move new)
+            remove_if_exists(tmp)
+            remove_if_exists("${tmp}-wal")
+            remove_if_exists("${tmp}-shm")
+            fail e
+        },
+    }
+    bsqlite.Database.close(move new)
+    remove_if_exists("${tmp}-wal")
+    remove_if_exists("${tmp}-shm")
+    let stamp: str = match try { Option.Some<std.sys.Stat>(std.sys.Fs.stat(db_path)?) } catch { std.sys.IoError { .. } => Option.None<std.sys.Stat> } {
+        .Some(st) => "${st.modified.ns}",
+        .None => "0",
+    }
+    let backup: str = "${db_path}.rust-backup-${stamp}"
+    move_if_exists(db_path, backup)?
+    move_if_exists("${db_path}-wal", "${backup}-wal")?
+    move_if_exists("${db_path}-shm", "${backup}-shm")?
+    remove_if_exists("${db_path}-wal")
+    remove_if_exists("${db_path}-shm")
+    try { std.sys.Fs.rename(tmp, db_path)? } catch { std.sys.IoError { .. } => fail qmd.error.Error.Io("failed to install migrated index") }
+}
+
 // ─── Open / close ───────────────────────────────────────────────────────────
 
 pub fn Store.open_with_home(
@@ -532,6 +741,11 @@ pub fn Store.open_with_home(
             try { std.sys.Fs.make_dir_all(p)? } catch { std.sys.IoError { .. } => fail qmd.error.Error.Io("failed to create $p") }
         },
         .None => (),
+    }
+    if std.sys.Fs.exists(db_path) ?? false {
+        if rust_index_needs_migration(db_path)? {
+            migrate_rust_index(db_path, cfg)?
+        }
     }
     let scratch: str = parent_dir(db_path) ?? "/"
     let db = try { bsqlite.Database.open_writer(db_path, scratch)? } catch { e => fail db_err(e) }

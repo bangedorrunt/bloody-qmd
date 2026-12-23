@@ -789,3 +789,38 @@ test "store: structured_search with rerank changes the top result" {
         assert results[0].score >= results[1].score
     }
 }
+
+test "store: migrates rust scalar-subquery trigger index" {
+    provide { std.sys.SystemFs } {
+        let dir: str = "/tmp/qmd_rust_migration_test"
+        let _ = try { std.sys.Fs.remove_tree(dir.clone())?; true } catch { std.sys.IoError { .. } => false }
+        std.sys.Fs.make_dir_all(dir.clone())?
+        let bytes = std.sys.Fs.read("fixtures/rust-index.sqlite")?
+        let path: str = "${dir}/index.sqlite"
+        std.sys.Fs.write(path.clone(), bytes)?
+        let store = qmd.store.Store.open_path_with(path.clone(), qmd.collections.Config {}, 0u64)?
+        defer qmd.store.Store.close(move store)
+        let hits = qmd.store.Store.search_fts(mut store, "migrated body", 10u64, .None)?
+        assert hits.len() == 1u64
+        assert hits[0].doc.path == "old.md"
+        let emb = qmd.store.Store.get_embedding(mut store, "h1", 0u64)?
+        match emb {
+            .Some(v) => {
+                assert v.len() == 3u64
+                assert v[0] == 1.0f32
+                assert v[2] == 3.0f32
+            },
+            .None => assert false,
+        }
+        let cached = qmd.store.Store.cache_get_at(mut store, "k1", "2026-01-01T12:00:00Z")?
+        assert cached == .Some("cached")
+        let entries = std.sys.Fs.list(dir.clone())?
+        let found_backup: bool = false
+        for e in entries {
+            if std.text.starts_with(e.name.clone(), "index.sqlite.rust-backup-") { found_backup = true }
+        }
+        assert found_backup
+        let _ = try { std.sys.Fs.remove_tree(dir.clone())?; true } catch { std.sys.IoError { .. } => false }
+    }
+}
+
