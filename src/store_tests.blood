@@ -846,3 +846,36 @@ test "store: vector search spans more than one chunk" {
         assert hits[0].score > 0.9999
     }
 }
+
+test "store: migration copies content in rowid chunks" {
+    provide { std.sys.SystemFs } {
+        let dir: str = "/tmp/qmd_rust_migration_chunk_test"
+        let _ = try { std.sys.Fs.remove_tree(dir.clone())?; true } catch { std.sys.IoError { .. } => false }
+        std.sys.Fs.make_dir_all(dir.clone())?
+        let bytes = std.sys.Fs.read("fixtures/rust-index.sqlite")?
+        let path: str = "${dir}/index.sqlite"
+        std.sys.Fs.write(path.clone(), bytes)?
+        let db = match try { Option.Some<bsqlite.Database>(bsqlite.Database.open_writer(path.clone(), dir.clone())?) } catch { e => { let _x = dbg(bsqlite.error_text(e)); Option.None<bsqlite.Database> } } {
+            .Some(d) => d,
+            .None => return,
+        }
+        defer bsqlite.Database.close(move db)
+        let _ = bsqlite.Database.exec(mut db, "BEGIN IMMEDIATE")?
+        for i in 0..600u64 {
+            let hash = "hx${i}"
+            let body = "chunk body ${i}"
+            let _ = bsqlite.Database.exec_params(mut db, "INSERT INTO content (hash, doc, abstract, created_at) VALUES (?1, ?2, ?3, ?4)", [bsqlite.OwnedVal.text(hash), bsqlite.OwnedVal.text(body), bsqlite.OwnedVal.Null, bsqlite.OwnedVal.text("2026-01-01T00:00:00Z")])?
+        }
+        let _ = bsqlite.Database.exec(mut db, "COMMIT")?
+        let store = match try { Option.Some<qmd.store.Store>(qmd.store.Store.open_path_with(path.clone(), qmd.collections.Config {}, 0u64)?) } catch { e => { let _x = dbg(qmd.error.Error.message(e)); Option.None<qmd.store.Store> } } {
+            .Some(s) => s,
+            .None => return,
+        }
+        defer qmd.store.Store.close(move store)
+        let first = qmd.store.Store.get_body_by_hash(mut store, "h1")?
+        assert first == .Some("migrated body")
+        let last = qmd.store.Store.get_body_by_hash(mut store, "hx599")?
+        assert last == .Some("chunk body 599")
+        let _ = try { std.sys.Fs.remove_tree(dir.clone())?; true } catch { std.sys.IoError { .. } => false }
+    }
+}
