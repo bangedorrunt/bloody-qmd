@@ -1,0 +1,55 @@
+namespace qmd.models.manager_tests
+
+test "manager: model list is non-empty and starts with embeddinggemma" {
+    let env = std.sys.EnvMap.empty().set("HOME", "/home/u")?
+    provide { std.sys.MemFs, std.sys.Env.Fixed(env) } {
+        let manager = qmd.models.manager.ModelManager.new()?
+        let models = manager.list_models()
+        assert models.len() == 3u64
+        assert models[0].0 == "embeddinggemma-300M-Q8_0.gguf"
+        assert models[0].1 == "ggml-org/embeddinggemma-300M-GGUF"
+        assert !models[0].2
+    }
+}
+
+test "manager: model path contains the filename" {
+    let env = std.sys.EnvMap.empty().set("HOME", "/home/u")?
+    provide { std.sys.MemFs, std.sys.Env.Fixed(env) } {
+        let manager = qmd.models.manager.ModelManager.new()?
+        let path = manager.get_model_path("test.gguf")
+        assert path.contains("test.gguf")
+    }
+}
+
+test "manager: models dir uses XDG path and avoids Library/Caches" {
+    let env = std.sys.EnvMap.empty().set("HOME", "/home/u")?
+    provide { std.sys.MemFs, std.sys.Env.Fixed(env) } {
+        let manager = qmd.models.manager.ModelManager.new()?
+        let expected = qmd.config.model_cache_path()?
+        assert manager.models_dir() == expected
+        assert !manager.models_dir().contains("Library/Caches")
+    }
+}
+
+test "manager: with_dir appends models and download_url builds mirror URL" {
+    let m = qmd.models.manager.ModelManager.with_dir("/opt/cache")
+    assert m.models_dir() == "/opt/cache/models"
+    assert m.get_model_path("x.gguf") == "/opt/cache/models/x.gguf"
+    assert qmd.models.manager.download_url("https://hf-mirror.com", "user/repo", "x.gguf") == "https://hf-mirror.com/user/repo/resolve/main/x.gguf"
+}
+
+test "manager: list_models reports downloaded files and clean removes them" {
+    let env = std.sys.EnvMap.empty().set("HOME", "/home/u")?.set("LLM_CACHE_DIR", "/models")?
+    provide { std.sys.MemFs, std.sys.Env.Fixed(env) } {
+        std.sys.Fs.create_dir("/models")?
+        std.sys.write_text("/models/embeddinggemma-300M-Q8_0.gguf", "x")?
+        let manager = qmd.models.manager.ModelManager.new()?
+        let models = manager.list_models()
+        assert models[0].2
+        assert !models[1].2
+        assert manager.model_exists("embeddinggemma-300M-Q8_0.gguf")
+        let removed = manager.clean()?
+        assert removed == 1u64
+        assert !manager.model_exists("embeddinggemma-300M-Q8_0.gguf")
+    }
+}

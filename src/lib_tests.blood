@@ -1,0 +1,24 @@
+namespace qmd.lib_tests
+
+test "lib: version matches the reference" {
+    assert qmd.version() == "1.3.0"
+    assert qmd.VERSION == "1.3.0"
+}
+
+test "lib: convenience wrappers delegate to the core modules" {
+    assert qmd.parse_virtual_path("qmd://notes/a.md") == .Some(("notes", "a.md"))
+    assert qmd.virtual_path("notes", "a.md") == "qmd://notes/a.md"
+    assert qmd.default_chunker().max_tokens == 800u64
+    assert qmd.default_chunker().overlap_tokens == 120u64
+    assert qmd.gist("# Title\n\nbody") == "body"
+    assert qmd.title("# Hello\nbody", "a.md") == "Hello"
+    let chunks = qmd.chunk_markdown("short doc")
+    assert chunks.len() == 1u64
+    let prepared = qmd.prepare_chunks("notes", "a.md", "A", .Some("ctx"), "# A\n\nbody")
+    assert prepared.len() == 1u64
+    assert prepared[0].embed_title == "[notes] A"
+    let specs = qmd.model_specs()
+    assert specs.len() == 3u64
+    let results: Vec<qmd.document.SearchResult> = []
+    assert qmd.format_search_results(results, .Json, qmd.formatter.FormatOptions {}) == "[]"
+}

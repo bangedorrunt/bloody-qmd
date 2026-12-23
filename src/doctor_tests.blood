@@ -1,0 +1,126 @@
+namespace qmd.doctor_tests
+
+priv fn coll(path: str, pattern: str) -> qmd.collections.Collection {
+    qmd.collections.Collection { path: path.clone(), pattern: pattern.clone() }
+}
+
+priv fn has_level(checks: Vec<qmd.doctor.Check>, level: qmd.doctor.Level) -> bool {
+    for c in checks {
+        if c.level == level {
+            return true
+        }
+    }
+    false
+}
+
+priv fn has_message(checks: Vec<qmd.doctor.Check>, needle: str) -> bool {
+    for c in checks {
+        if c.message.contains(needle) {
+            return true
+        }
+    }
+    false
+}
+
+test "doctor: classify tilde relative and absolute" {
+    let home: Option<str> = .Some("/home/u")
+    let tilde = coll("~/notes", "**/*.md")
+    assert qmd.doctor.classify_path(tilde.path, qmd.collections.resolved_path(tilde, home), home) == qmd.doctor.PathForm.TildeRelative
+    let inside = coll("/home/u/abs", "**/*.md")
+    assert qmd.doctor.classify_path(inside.path, qmd.collections.resolved_path(inside, home), home) == qmd.doctor.PathForm.AbsoluteInHome
+    let outside = coll("/etc/notes", "**/*.md")
+    assert qmd.doctor.classify_path(outside.path, qmd.collections.resolved_path(outside, home), home) == qmd.doctor.PathForm.AbsoluteOutsideHome
+    assert qmd.doctor.classify_path("/x", "/x", .None) == qmd.doctor.PathForm.AbsoluteInHome
+}
+
+test "doctor: missing path is fatal" {
+    let home: Option<str> = .Some("/home/u")
+    let c = coll("/nonexistent/path/xyz", "**/*.md")
+    let checks = qmd.doctor.collection_checks("notes", c, false, 0u64, 0u64, home)
+    assert has_level(checks, .Fail)
+    assert has_message(checks, "path missing")
+}
+
+test "doctor: zero docs with files is fatal drift" {
+    let home: Option<str> = .Some("/home/u")
+    let c = coll("/home/u/notes", "**/*.md")
+    let checks = qmd.doctor.collection_checks("notes", c, true, 0u64, 3u64, home)
+    assert has_level(checks, .Fail)
+    assert has_message(checks, "drift")
+}
+
+test "doctor: moderate drift is warn not fail" {
+    let home: Option<str> = .Some("/home/u")
+    let c = coll("~/notes", "**/*.md")
+    let checks = qmd.doctor.collection_checks("notes", c, true, 3u64, 10u64, home)
+    assert has_level(checks, .Warn)
+    assert has_message(checks, "drift")
+    assert !has_level(checks, .Fail)
+}
+
+test "doctor: healthy collection is ok only" {
+    let home: Option<str> = .Some("/home/u")
+    let c = coll("~/notes", "**/*.md")
+    let checks = qmd.doctor.collection_checks("notes", c, true, 10u64, 10u64, home)
+    assert checks.len() == 1u64
+    assert checks[0].level == qmd.doctor.Level.Ok
+}
+
+test "doctor: absolute path in home warns" {
+    let home: Option<str> = .Some("/home/u")
+    let c = coll("/home/u/notes", "**/*.md")
+    let checks = qmd.doctor.collection_checks("notes", c, true, 10u64, 10u64, home)
+    assert has_level(checks, .Warn)
+    assert has_message(checks, "prefer ~/ form")
+}
+
+test "doctor: model pin undeclared warns" {
+    let check = qmd.doctor.model_pin_check_with(.None, "/models", false, .None)
+    assert check.level == qmd.doctor.Level.Warn
+    assert check.message.contains("not declared")
+}
+
+test "doctor: model pin declared and verified" {
+    let pin = qmd.config.ModelPin {
+        name: "tiny.gguf",
+        sha256: "2cf24dba5fb0a30e26e83b2ac5b9e29e1b161e5c1fa7425e73043362938b9824",
+    }
+    let check = qmd.doctor.model_pin_check_with(.Some(pin), "/models", true, .Some("2cf24dba5fb0a30e26e83b2ac5b9e29e1b161e5c1fa7425e73043362938b9824"))
+    assert check.level == qmd.doctor.Level.Ok
+    assert check.message.contains("sha256 verified")
+}
+
+test "doctor: model pin sha256 mismatch is fail" {
+    let pin = qmd.config.ModelPin { name: "tiny.gguf", sha256: "0000000000000000000000000000000000000000000000000000000000000000" }
+    let check = qmd.doctor.model_pin_check_with(.Some(pin), "/models", true, .Some("2cf24dba5fb0a30e26e83b2ac5b9e29e1b161e5c1fa7425e73043362938b9824"))
+    assert check.level == qmd.doctor.Level.Fail
+    assert check.message.contains("mismatch")
+}
+
+test "doctor: model pin missing file is fail" {
+    let pin = qmd.config.ModelPin { name: "absent.gguf", sha256: "deadbeef" }
+    let check = qmd.doctor.model_pin_check_with(.Some(pin), "/models", false, .None)
+    assert check.level == qmd.doctor.Level.Fail
+    assert check.message.contains("missing")
+}
+
+test "doctor: model_pin_check reads the file over MemFs" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.create_dir("/models")?
+        std.sys.write_text("/models/tiny.gguf", "hello")?
+        let pin = qmd.config.ModelPin {
+            name: "tiny.gguf",
+            sha256: "2cf24dba5fb0a30e26e83b2ac5b9e29e1b161e5c1fa7425e73043362938b9824",
+        }
+        let check = qmd.doctor.model_pin_check(.Some(pin), "/models")
+        assert check.level == qmd.doctor.Level.Ok
+        let missing = qmd.doctor.model_pin_check(.Some(qmd.config.ModelPin { name: "absent.gguf", sha256: "x" }), "/models")
+        assert missing.level == qmd.doctor.Level.Fail
+    }
+}
+
+test "doctor: short truncates to eight chars" {
+    assert qmd.doctor.short("0123456789abcdef") == "01234567"
+    assert qmd.doctor.short("abc") == "abc"
+    assert qmd.doctor.short("") == ""
+}

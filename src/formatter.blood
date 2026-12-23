@@ -1,0 +1,401 @@
+namespace qmd.formatter
+
+// Output formatting for search results and documents, ported from
+// `qmd/src/formatter.rs`. Supports JSON, CSV, XML, Markdown, file-list, and
+// plain CLI formats.
+
+/// Supported output formats.
+@derive(Eq, Copy, Show)
+pub enum Format {
+    Json
+    Csv
+    Xml
+    Md
+    Files
+    Cli
+}
+
+/// Parse a format string (case-insensitive).
+pub fn Format.parse(s: str) -> Option<Format> {
+    let lower: str = std.text.ascii_lower_str(s)
+    if lower == "json" {
+        .Some(.Json)
+    } else if lower == "csv" {
+        .Some(.Csv)
+    } else if lower == "xml" {
+        .Some(.Xml)
+    } else if lower == "md" || lower == "markdown" {
+        .Some(.Md)
+    } else if lower == "files" || lower == "list" {
+        .Some(.Files)
+    } else if lower == "cli" || lower == "text" {
+        .Some(.Cli)
+    } else {
+        .None
+    }
+}
+
+/// Options controlling output details.
+@derive(Eq)
+pub struct FormatOptions {
+    pub full: bool = false
+    pub query: str = ""
+    pub line_numbers: bool = false
+    pub explain: bool = false
+}
+
+/// Serializable search result for JSON/CSV/XML output.
+@derive(Eq)
+pub struct ResultRow {
+    pub docid: str
+    pub file: str
+    pub title: str
+    pub score: f64
+    pub context: Option<str> = .None
+    pub gist: Option<str> = .None
+    pub snippet: str
+}
+
+/// Format a list of search results.
+pub fn format_results(results: Vec<qmd.document.SearchResult>, fmt: Format, opts: FormatOptions) -> str {
+    if opts.explain {
+        return format_explain_results(results, opts.query)
+    }
+    let rows: Vec<ResultRow> = []
+    for r in results {
+        let snippet: str = if opts.full {
+            match r.doc.body {
+                .Some(b) => b.clone(),
+                .None => "",
+            }
+        } else {
+            match r.doc.body {
+                .Some(b) => qmd.search.extract_snippet(b, opts.query, 300u64, r.chunk_pos).text,
+                .None => "",
+            }
+        }
+        rows.push(ResultRow {
+            docid: "#${r.doc.docid()}",
+            file: r.doc.display_path(),
+            title: r.doc.title.clone(),
+            score: r.score,
+            context: r.doc.context.clone(),
+            gist: r.doc.gist.clone(),
+            snippet,
+        })
+    }
+    match fmt {
+        Format.Json => json_results(rows),
+        Format.Csv => format_csv(rows),
+        Format.Xml => format_xml_results(rows),
+        Format.Md => format_md_results(rows),
+        Format.Files => {
+            let files: Vec<str> = []
+            for r in rows {
+                files.push(r.file.clone())
+            }
+            std.text.join(files, "\n")
+        },
+        Format.Cli => format_cli_results(rows),
+    }
+}
+
+/// Format a single document for output.
+pub fn format_document(doc: qmd.document.Document, fmt: Format, opts: FormatOptions) -> str {
+    let body: str = match doc.body {
+        .Some(b) => b.clone(),
+        .None => "",
+    }
+    let body_out: str = if opts.line_numbers {
+        qmd.search.add_line_numbers(body, 1u64)
+    } else {
+        body
+    }
+    match fmt {
+        Format.Json => json_document(doc, body_out),
+        Format.Xml => {
+            let s: str = "<document>\n"
+            s.push("  <docid>${escape_xml(doc.docid())}</docid>\n")
+            s.push("  <file>${escape_xml(doc.display_path())}</file>\n")
+            s.push("  <title>${escape_xml(doc.title)}</title>\n")
+            match doc.context {
+                .Some(ctx) => s.push("  <context>${escape_xml(ctx)}</context>\n"),
+                .None => (),
+            }
+            s.push("  <body>${escape_xml(body_out)}</body>\n")
+            s.push("</document>")
+            s
+        },
+        Format.Md => {
+            let s: str = "# ${doc.title}\n\n"
+            s.push("**File:** `${doc.display_path()}`  \n")
+            s.push("**Docid:** `#${doc.docid()}`\n\n")
+            match doc.context {
+                .Some(ctx) => s.push("> ${ctx}\n\n"),
+                .None => (),
+            }
+            s.push(body_out)
+            s
+        },
+        _ => body_out,
+    }
+}
+
+/// Terminal environment inputs for `hyperlink_with`.
+@derive(Eq, Copy)
+pub struct HyperlinkEnv {
+    pub no_color: bool
+    pub is_terminal: bool
+}
+
+/// Build an OSC 8 terminal hyperlink with explicit environment inputs.
+pub fn hyperlink_with(uri: str, text: str, env: HyperlinkEnv) -> str {
+    if env.no_color || !env.is_terminal {
+        return text.clone()
+    }
+    "\x1b]8;;${uri}\x1b\\${text}\x1b]8;;\x1b\\"
+}
+
+/// Build an OSC 8 terminal hyperlink (plain text when `NO_COLOR` or non-TTY).
+pub fn hyperlink(uri: str, text: str) -> str needs { std.sys.Env, std.sys.Stdio } {
+    let env = HyperlinkEnv {
+        no_color: std.sys.Env.var("NO_COLOR").is_some(),
+        is_terminal: std.sys.Stdio.is_tty(1),
+    }
+    hyperlink_with(uri, text, env)
+}
+
+/// Build a clickable editor URI from a template with explicit inputs.
+pub fn editor_uri_with(template: Option<str>, file_path: str, line: Option<u64>) -> str {
+    match template {
+        .Some(t) => {
+            let line_str: str = match line {
+                .Some(l) => "${l}",
+                .None => "1",
+            }
+            t.replace("{path}", file_path).replace("{line}", line_str).replace("{column}", "1")
+        },
+        .None => "file://${file_path}",
+    }
+}
+
+/// Build a clickable editor URI from the `QMD_EDITOR_URI` template.
+pub fn editor_uri(file_path: str, line: Option<u64>) -> str needs { std.sys.Env } {
+    editor_uri_with(std.sys.Env.var("QMD_EDITOR_URI"), file_path, line)
+}
+
+/// Escape special XML characters.
+pub fn escape_xml(s: str) -> str {
+    s.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;").replace("\"", "&quot;")
+}
+
+/// Escape a value for CSV (RFC 4180).
+pub fn escape_csv(value: str) -> str {
+    if value.contains(",") || value.contains("\"") || value.contains("\n") {
+        "\"${value.replace("\"", "\"\"")}\""
+    } else {
+        value.clone()
+    }
+}
+
+/// Render search results as CSV.
+pub fn format_csv(rows: Vec<ResultRow>) -> str {
+    let out: str = "docid,file,title,score,context,gist,snippet\n"
+    for r in rows {
+        let ctx: str = match r.context { .Some(c) => c, .None => "" }
+        let gist: str = match r.gist { .Some(g) => g, .None => "" }
+        out.push("${escape_csv(r.docid)},${escape_csv(r.file)},${escape_csv(r.title)},${format_fixed(r.score, 4u64)},${escape_csv(ctx)},${escape_csv(gist)},${escape_csv(r.snippet)}\n")
+    }
+    out
+}
+
+/// Render search results as XML.
+pub fn format_xml_results(rows: Vec<ResultRow>) -> str {
+    let s: str = "<results>\n"
+    for r in rows {
+        s.push("  <result>\n")
+        s.push("    <docid>${escape_xml(r.docid)}</docid>\n")
+        s.push("    <file>${escape_xml(r.file)}</file>\n")
+        s.push("    <title>${escape_xml(r.title)}</title>\n")
+        s.push("    <score>${format_fixed(r.score, 4u64)}</score>\n")
+        match r.context {
+            .Some(ctx) => s.push("    <context>${escape_xml(ctx)}</context>\n"),
+            .None => (),
+        }
+        match r.gist {
+            .Some(gist) => s.push("    <gist>${escape_xml(gist)}</gist>\n"),
+            .None => (),
+        }
+        s.push("    <snippet>${escape_xml(r.snippet)}</snippet>\n")
+        s.push("  </result>\n")
+    }
+    s.push("</results>")
+    s
+}
+
+/// Render search results as a Markdown table.
+pub fn format_md_results(rows: Vec<ResultRow>) -> str {
+    if rows.len() == 0u64 {
+        return "*No results found.*\n"
+    }
+    let s: str = "| # | Score | File | Title |\n|---|-------|------|-------|\n"
+    for i in 0..rows.len() {
+        let r = rows[i]
+        s.push("| ${i + 1u64} | ${format_fixed(r.score * 100.0, 0u64)}% | `${r.file}` | ${r.title} |\n")
+    }
+    s
+}
+
+/// Render search results as human-readable CLI output.
+pub fn format_cli_results(rows: Vec<ResultRow>) -> str {
+    if rows.len() == 0u64 {
+        return "No results found.\n"
+    }
+    let s: str = ""
+    for i in 0..rows.len() {
+        let r = rows[i]
+        s.push("${format_right2(i + 1u64)}. ${r.docid} ${format_fixed(r.score * 100.0, 0u64)}% ${r.file} — ${r.title}\n")
+        let gist: str = match r.gist { .Some(g) => g, .None => "" }
+        let gist_trim: str = gist.trim()
+        if !gist_trim.is_empty() && gist_trim != "---" {
+            s.push("    gist: ${gist}\n")
+        }
+        let snippet: str = r.snippet.trim()
+        if !snippet.is_empty() {
+            s.push("    ${snippet}\n")
+        }
+    }
+    s
+}
+
+/// Render search results with explain/score-trace info.
+pub fn format_explain_results(results: Vec<qmd.document.SearchResult>, _query: str) -> str {
+    if results.len() == 0u64 {
+        return "No results found.\n"
+    }
+    let s: str = ""
+    for i in 0..results.len() {
+        let r = results[i]
+        let source_label: str = match r.source {
+            qmd.document.SearchSource.Fts => "FTS",
+            qmd.document.SearchSource.Vec => "VEC",
+        }
+        let display_id: str = "#${r.doc.docid()}"
+        s.push("${format_right2(i + 1u64)}. ${display_id} ${format_fixed(r.score, 4u64)} ${r.doc.display_path()} — ${r.doc.title}  [${source_label}]\n")
+    }
+    s
+}
+
+// ─── JSON (serde_json::to_string_pretty-compatible) ──────────────────────────
+
+/// Escape a string for JSON (serde_json-compatible).
+pub fn json_escape(s: str) -> str {
+    let out: str = ""
+    for c in s.chars() {
+        if c == 0x22u32 {
+            out.push("\\\"")
+        } else if c == 0x5cu32 {
+            out.push("\\\\")
+        } else if c == 0x0au32 {
+            out.push("\\n")
+        } else if c == 0x0du32 {
+            out.push("\\r")
+        } else if c == 0x09u32 {
+            out.push("\\t")
+        } else if c == 0x08u32 {
+            out.push("\\b")
+        } else if c == 0x0cu32 {
+            out.push("\\f")
+        } else if c < 0x20u32 {
+            out.push("\\u00")
+            out.push(hex_digit((c >> 4u32) & 0x0fu32))
+            out.push(hex_digit(c & 0x0fu32))
+        } else {
+            out.push(std.text.from_scalar(c))
+        }
+    }
+    out
+}
+
+priv fn hex_digit(n: u32) -> str {
+    let digits: str = "0123456789abcdef"
+    let idx: u64 = n.to_u64()
+    let ch: view str = digits[idx..idx + 1u64]
+    ch.to_owned()
+}
+
+/// Format an f64 the way serde_json does (shortest round-trip, exponent signs).
+pub fn json_f64(x: f64) -> str {
+    let scratch: [u8; 24] = [0u8; 24]
+    let at: u64 = 0u64
+    std.json.put_f64(mut scratch, mut at, x)
+    let out: view str = std.text.from_utf8_slice(scratch[0..at]) ?? "null"
+    out.to_owned()
+}
+
+/// Render result rows as pretty JSON (serde_json::to_string_pretty shape).
+pub fn json_results(rows: Vec<ResultRow>) -> str {
+    if rows.len() == 0u64 {
+        return "[]"
+    }
+    let out: str = "[\n"
+    for i in 0..rows.len() {
+        let r = rows[i]
+        out.push("  {\n")
+        out.push("    \"docid\": \"${json_escape(r.docid)}\",\n")
+        out.push("    \"file\": \"${json_escape(r.file)}\",\n")
+        out.push("    \"title\": \"${json_escape(r.title)}\",\n")
+        out.push("    \"score\": ${json_f64(r.score)},\n")
+        match r.context {
+            .Some(ctx) => out.push("    \"context\": \"${json_escape(ctx)}\",\n"),
+            .None => (),
+        }
+        match r.gist {
+            .Some(g) => out.push("    \"gist\": \"${json_escape(g)}\",\n"),
+            .None => (),
+        }
+        out.push("    \"snippet\": \"${json_escape(r.snippet)}\"\n")
+        out.push("  }")
+        if i + 1u64 < rows.len() {
+            out.push(",")
+        }
+        out.push("\n")
+    }
+    out.push("]")
+    out
+}
+
+/// Render a single document as pretty JSON.
+pub fn json_document(doc: qmd.document.Document, body_out: str) -> str {
+    let out: str = "{\n"
+    out.push("  \"docid\": \"${json_escape(doc.docid())}\",\n")
+    out.push("  \"file\": \"${json_escape(doc.display_path())}\",\n")
+    out.push("  \"title\": \"${json_escape(doc.title)}\",\n")
+    match doc.context {
+        .Some(ctx) => out.push("  \"context\": \"${json_escape(ctx)}\",\n"),
+        .None => (),
+    }
+    match doc.gist {
+        .Some(g) => out.push("  \"gist\": \"${json_escape(g)}\",\n"),
+        .None => (),
+    }
+    out.push("  \"body\": \"${json_escape(body_out)}\"\n")
+    out.push("}")
+    out
+}
+
+// ─── numeric formatting helpers ──────────────────────────────────────────────
+
+/// Format `x` with `digits` decimal places (round-half-even, like Rust `{:.N}`).
+pub fn format_fixed(x: f64, digits: u64) -> str {
+    std.text.fmt_f64_fixed_ties_even(x, digits)
+}
+
+/// Right-align a number to width 2 with spaces (Rust `{:>2}`).
+pub fn format_right2(n: u64) -> str {
+    if n < 10u64 {
+        " ${n}"
+    } else {
+        "${n}"
+    }
+}

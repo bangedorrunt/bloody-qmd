@@ -1,0 +1,98 @@
+namespace qmd.verify.chunk_model
+
+test "chunk model: exhaustive exploration and conformance over real SmartChunker" {
+    let model = ChunkModel { bug: 0 }
+    let sp = verify.spec<ChunkModel, ChunkState, ChunkAct>(model)
+    let found = sp.try_explore(.{ name: "chunk_model", deadlock: false })
+    if found.verdict is verify.Proof.Proved { stats: verify.ProofStats.Graph { states, edges, .. } } {
+        assert states > 0u64 && edges > 0u64
+    } else {
+        assert false
+    }
+    let sut = new_sut()
+    let proof = sp.try_conform(found.space, mut sut, .{ name: "chunk_model" })
+    if proof is verify.Proof.Proved { .. } {
+        assert true
+    } else {
+        assert false
+    }
+}
+
+test "chunk model: planted skip-overlap bug is caught" {
+    let mutant = verify.spec<ChunkModel, ChunkState, ChunkAct>(ChunkModel { bug: 1 })
+    let proof = mutant.try_explore(.{ name: "chunk_model_mutant_overlap" }).verdict
+    let verdict = verify.breaks("skip-overlap", proof, op: .Some("overlap-when-configured"), kind: .Some(verify.FailureKind.Custom("missing-overlap")))
+    verdict.assert_caught()
+}
+
+test "chunk model: planted no-progress-guard bug is caught" {
+    let mutant = verify.spec<ChunkModel, ChunkState, ChunkAct>(ChunkModel { bug: 2 })
+    let proof = mutant.try_explore(.{ name: "chunk_model_mutant_progress" }).verdict
+    let verdict = verify.breaks("no-progress-guard", proof, op: .Some("forward-progress"), kind: .Some(verify.FailureKind.Custom("stalled")))
+    verdict.assert_caught()
+}
+
+test "chunk model: planted drop-last-chunk bug is caught" {
+    let mutant = verify.spec<ChunkModel, ChunkState, ChunkAct>(ChunkModel { bug: 3 })
+    let proof = mutant.try_explore(.{ name: "chunk_model_mutant_tail" }).verdict
+    let verdict = verify.breaks("drop-last-chunk", proof, op: .Some("covers-all-lines"), kind: .Some(verify.FailureKind.Custom("dropped-tail")))
+    verdict.assert_caught()
+}
+
+test "chunk model: planted zero-based-start bug is caught" {
+    let mutant = verify.spec<ChunkModel, ChunkState, ChunkAct>(ChunkModel { bug: 4 })
+    let proof = mutant.try_explore(.{ name: "chunk_model_mutant_start" }).verdict
+    let verdict = verify.breaks("zero-based-start", proof, op: .Some("start-one-based"), kind: .Some(verify.FailureKind.Custom("bad-first-start")))
+    verdict.assert_caught()
+}
+
+test "chunk model: planted ignore-max-tokens bug is caught" {
+    let mutant = verify.spec<ChunkModel, ChunkState, ChunkAct>(ChunkModel { bug: 5 })
+    let proof = mutant.try_explore(.{ name: "chunk_model_mutant_budget" }).verdict
+    let verdict = verify.breaks("ignore-max-tokens", proof, op: .Some("max-tokens-respected"), kind: .Some(verify.FailureKind.Custom("chunk-too-large")))
+    verdict.assert_caught()
+}
+
+test "chunk model: planted restart-overlap-at-zero bug is caught" {
+    let mutant = verify.spec<ChunkModel, ChunkState, ChunkAct>(ChunkModel { bug: 6 })
+    let proof = mutant.try_explore(.{ name: "chunk_model_mutant_zero" }).verdict
+    let verdict = verify.breaks("restart-overlap-at-zero", proof, op: .Some("forward-progress"), kind: .Some(verify.FailureKind.Custom("stalled")))
+    verdict.assert_caught()
+}
+
+test "chunk model: honest proof survives the mutation gate" {
+    let honest = verify.spec<ChunkModel, ChunkState, ChunkAct>(ChunkModel { bug: 0 })
+    let proof = honest.try_explore(.{ name: "chunk_model_honest" }).verdict
+    let verdict = verify.breaks("honest", proof, .{})
+    match verdict {
+        .Survived { .. } => assert true,
+        _ => assert false,
+    }
+}
+
+test "chunk model: conformance catches a broken SUT that ignores overlap" {
+    let sp = verify.spec<ChunkModel, ChunkState, ChunkAct>(ChunkModel { bug: 0 })
+    let found = sp.try_explore(.{ name: "chunk_model_sut_overlap" })
+    let broken = BrokenChunkSut { lines: 0, max_tokens: 0, overlap: 0, phase: 0, chunks: [], bug: 1 }
+    let proof = sp.try_conform(found.space, mut broken, .{ name: "chunk_model_sut_overlap" })
+    let verdict = verify.breaks("sut-ignore-overlap", proof, op: .Some("run"), kind: .Some(verify.FailureKind.ConformDrift))
+    verdict.assert_caught()
+}
+
+test "chunk model: conformance catches a broken SUT that drops the last chunk" {
+    let sp = verify.spec<ChunkModel, ChunkState, ChunkAct>(ChunkModel { bug: 0 })
+    let found = sp.try_explore(.{ name: "chunk_model_sut_tail" })
+    let broken = BrokenChunkSut { lines: 0, max_tokens: 0, overlap: 0, phase: 0, chunks: [], bug: 2 }
+    let proof = sp.try_conform(found.space, mut broken, .{ name: "chunk_model_sut_tail" })
+    let verdict = verify.breaks("sut-drop-tail", proof, op: .Some("run"), kind: .Some(verify.FailureKind.ConformDrift))
+    verdict.assert_caught()
+}
+
+test "chunk model: conformance catches a broken SUT with zero-based starts" {
+    let sp = verify.spec<ChunkModel, ChunkState, ChunkAct>(ChunkModel { bug: 0 })
+    let found = sp.try_explore(.{ name: "chunk_model_sut_start" })
+    let broken = BrokenChunkSut { lines: 0, max_tokens: 0, overlap: 0, phase: 0, chunks: [], bug: 3 }
+    let proof = sp.try_conform(found.space, mut broken, .{ name: "chunk_model_sut_start" })
+    let verdict = verify.breaks("sut-zero-start", proof, op: .Some("run"), kind: .Some(verify.FailureKind.ConformDrift))
+    verdict.assert_caught()
+}

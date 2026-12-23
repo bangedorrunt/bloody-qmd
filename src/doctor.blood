@@ -1,0 +1,152 @@
+namespace qmd.doctor
+
+// Health diagnostics for `qmd doctor`, ported from `qmd/src/doctor.rs`.
+// Pure, side-effect-free checks over collection config + counts so they can
+// be unit-tested without a live database. The CLI shim does the I/O
+// (existence probes, sha256 reads) and feeds results in here.
+
+/// Severity of a single diagnostic check.
+@derive(Eq, Copy, Show)
+pub enum Level {
+    Ok
+    Warn
+    Fail
+}
+
+/// One diagnostic finding.
+@derive(Eq)
+pub struct Check {
+    pub level: Level
+    pub message: str
+}
+
+/// How a collection's stored path relates to `$HOME`.
+@derive(Eq, Copy, Show)
+pub enum PathForm {
+    TildeRelative
+    AbsoluteInHome
+    AbsoluteOutsideHome
+}
+
+/// Classify a stored collection path.
+pub fn classify_path(stored: str, resolved: str, home: Option<str>) -> PathForm {
+    if stored.starts_with("~") {
+        return .TildeRelative
+    }
+    match home {
+        .Some(h) => {
+            if resolved.starts_with(h) {
+                .AbsoluteInHome
+            } else {
+                .AbsoluteOutsideHome
+            }
+        },
+        .None => .AbsoluteInHome,
+    }
+}
+
+/// Build the diagnostic checks for a single collection.
+pub fn collection_checks(
+    name: str,
+    coll: qmd.collections.Collection,
+    exists: bool,
+    active: u64,
+    disk: u64,
+    home: Option<str>,
+) -> Vec<Check> {
+    let out: Vec<Check> = []
+    let resolved: str = qmd.collections.resolved_path(coll, home)
+    if exists {
+        out.push(Check { level: .Ok, message: "collection '${name}': ${resolved}" })
+    } else {
+        out.push(Check { level: .Fail, message: "collection '${name}': path missing: ${resolved}" })
+    }
+    match classify_path(coll.path, resolved, home) {
+        PathForm.TildeRelative => (),
+        PathForm.AbsoluteInHome => out.push(Check {
+            level: .Warn,
+            message: "collection '${name}': absolute path; prefer ~/ form for cross-host sync",
+        }),
+        PathForm.AbsoluteOutsideHome => out.push(Check {
+            level: .Warn,
+            message: "collection '${name}': absolute path outside $$HOME (will not sync via tilde-relative config)",
+        }),
+    }
+    if exists && qmd.ingest.drift_needs_reindex(active, disk) {
+        if active == 0u64 {
+            out.push(Check {
+                level: .Fail,
+                message: "collection '${name}': drift — 0 active docs but ${disk} files on disk (needs reindex)",
+            })
+        } else {
+            out.push(Check {
+                level: .Warn,
+                message: "collection '${name}': drift — ${active} active docs < 50% of ${disk} disk files (needs reindex)",
+            })
+        }
+    }
+    out
+}
+
+/// First 8 chars of a hex digest, empty-safe.
+pub fn short(s: str) -> str {
+    if s.len() <= 8u64 {
+        return s.clone()
+    }
+    let head: view str = s[0..8u64]
+    head.to_owned()
+}
+
+/// Verify an optional embedding-model pin using explicit existence/sha inputs.
+pub fn model_pin_check_with(
+    pin: Option<qmd.config.ModelPin>,
+    model_dir: str,
+    exists: bool,
+    actual_sha: Option<str>,
+) -> Check {
+    let p: qmd.config.ModelPin = match pin {
+        .Some(v) => v.clone(),
+        .None => return Check {
+            level: .Warn,
+            message: "model pin: not declared (vector results may drift across hosts; see ADR-0004)",
+        },
+    }
+    let path: str = std.path.join(model_dir, p.name)
+    if !exists {
+        return Check { level: .Fail, message: "model pin: file missing: ${path}" }
+    }
+    match actual_sha {
+        .Some(actual) => {
+            if std.text.eq_ignore_ascii_case(actual, p.sha256) {
+                Check { level: .Ok, message: "model pin: ${p.name} sha256 verified" }
+            } else {
+                Check {
+                    level: .Fail,
+                    message: "model pin: ${p.name} sha256 mismatch (expected ${short(p.sha256)}…, got ${short(actual)}…)",
+                }
+            }
+        },
+        .None => Check { level: .Fail, message: "model pin: sha256 read failed for ${p.name}" },
+    }
+}
+
+/// Verify an optional embedding-model pin against a file in `model_dir`.
+pub fn model_pin_check(pin: Option<qmd.config.ModelPin>, model_dir: str) -> Check needs { std.sys.Fs } {
+    let p: qmd.config.ModelPin = match pin {
+        .Some(v) => v.clone(),
+        .None => return Check {
+            level: .Warn,
+            message: "model pin: not declared (vector results may drift across hosts; see ADR-0004)",
+        },
+    }
+    let path: str = std.path.join(model_dir, p.name)
+    let exists: bool = try { std.sys.Fs.exists(path)? } catch { std.sys.IoError { .. } => false }
+    if !exists {
+        return Check { level: .Fail, message: "model pin: file missing: ${path}" }
+    }
+    let actual: str = qmd.config.sha256_file(path) ?? ""
+    if actual.is_empty() {
+        return Check { level: .Fail, message: "model pin: sha256 read failed for ${p.name}" }
+    }
+    model_pin_check_with(.Some(p), model_dir, true, .Some(actual))
+}

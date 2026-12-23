@@ -1,0 +1,104 @@
+namespace qmd.ingest_tests
+
+test "ingest: gist prefers description frontmatter" {
+    let doc = "---\ntype: concept\ndescription: \"A task-agnostic paradigm\"\n---\n\n# Title\nbody paragraph"
+    assert qmd.ingest.generate_gist(doc) == "A task-agnostic paradigm"
+}
+
+test "ingest: gist skips frontmatter without description" {
+    let doc = "---\ntype: note\n---\n\n# Title\nfirst paragraph\nsecond paragraph"
+    assert qmd.ingest.generate_gist(doc) == "first paragraph"
+}
+
+test "ingest: a longer closer still ends the frontmatter block" {
+    for closer in ["---", "----", "------", "----------"] {
+        let doc = "---\ntype: note\n${closer}\n\n# Title\nfirst paragraph\nsecond paragraph"
+        assert qmd.ingest.generate_gist(doc) == "first paragraph"
+    }
+}
+
+test "ingest: a dash run inside a value does not end the block early" {
+    let doc = "---\ntype: note\ndescription: 'a guide --- with an hrule'\n---\n\nbody"
+    let (body, frontmatter) = qmd.ingest.split_frontmatter(doc)
+    assert body == "body"
+    match frontmatter {
+        .Some(fm) => assert fm.contains("hrule"),
+        .None => assert false,
+    }
+}
+
+test "ingest: gist first paragraph without frontmatter" {
+    assert qmd.ingest.generate_gist("# Title\n\nbody para\nmore") == "body para"
+}
+
+test "ingest: gist unclosed frontmatter yields empty" {
+    let doc = "---\ntype: note\n# Title\nbody para"
+    assert qmd.ingest.generate_gist(doc) == ""
+}
+
+test "ingest: gist truncates long ascii and multibyte" {
+    let long_ascii: str = std.text.repeat("x", 400u64)
+    let g1: str = qmd.ingest.generate_gist(long_ascii)
+    assert g1.ends_with("...")
+    assert qmd.ingest.char_count(g1) == 350u64
+    let long_mb: str = std.text.repeat("é", 400u64)
+    let g2: str = qmd.ingest.generate_gist(long_mb)
+    assert g2.ends_with("...")
+    assert qmd.ingest.char_count(g2) == 350u64
+}
+
+test "ingest: frontmatter_block and field" {
+    let doc = "---\ntitle: Guide\ndescription: \"Hello\"\n---\nbody"
+    let fm = qmd.ingest.frontmatter_block(doc) ?? ""
+    assert fm.contains("title: Guide")
+    assert qmd.ingest.frontmatter_field(fm, "title") == .Some("Guide")
+    assert qmd.ingest.frontmatter_field(fm, "description") == .Some("\"Hello\"")
+    assert qmd.ingest.frontmatter_field(fm, "missing") == .None
+    assert qmd.ingest.frontmatter_block("no frontmatter") == .None
+    assert qmd.ingest.frontmatter_block("---\nunclosed") == .None
+}
+
+test "ingest: drift predicate boundaries" {
+    assert !qmd.ingest.drift_needs_reindex(0, 0)
+    assert qmd.ingest.drift_needs_reindex(0, 5)
+    assert !qmd.ingest.drift_needs_reindex(10, 0)
+    assert qmd.ingest.drift_needs_reindex(2, 10)
+    assert !qmd.ingest.drift_needs_reindex(6, 10)
+    assert !qmd.ingest.drift_needs_reindex(5, 10)
+}
+
+test "ingest: extract_title markdown, org, and filename fallback" {
+    assert qmd.ingest.extract_title("# Hello\nbody", "a.md") == "Hello"
+    assert qmd.ingest.extract_title("## Second\nbody", "a.md") == "Second"
+    assert qmd.ingest.extract_title("no heading", "docs/my-note.md") == "my-note"
+    assert qmd.ingest.extract_title("no heading", "docs/plain") == "docs/plain"
+    assert qmd.ingest.extract_title("#+TITLE: Org Title\n* Heading", "a.org") == "Org Title"
+    assert qmd.ingest.extract_title("* Org Heading\nbody", "a.org") == "Org Heading"
+    assert qmd.ingest.extract_title("no heading", "a.org") == "a"
+}
+
+test "ingest: hash_content matches sha256" {
+    assert qmd.ingest.hash_content("hello") == "2cf24dba5fb0a30e26e83b2ac5b9e29e1b161e5c1fa7425e73043362938b9824"
+}
+
+test "ingest property: gist length bounded and non-empty for prose" {
+    verify.property(seed: 51, trials: 80) { mut t =>
+        let n: u64 = t.uint_span(1u64, 500u64)
+        let s: str = std.text.repeat("a", n)
+        let g: str = qmd.ingest.generate_gist(s)
+        qmd.ingest.char_count(g) <= 350u64 && g.len() > 0u64
+    }
+}
+
+test "ingest property: frontmatter description round-trips" {
+    verify.property(seed: 52, trials: 80) { mut t =>
+        let n: u64 = t.uint_span(1u64, 20u64)
+        let desc: str = ""
+        for _ in 0..n {
+            let c: u64 = t.uint_span(97u64, 122u64)
+            desc.push(std.text.from_scalar(c.to_u32()))
+        }
+        let doc: str = "---\ndescription: \"${desc}\"\n---\nbody"
+        qmd.ingest.generate_gist(doc) == desc
+    }
+}

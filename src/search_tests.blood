@@ -1,0 +1,178 @@
+namespace qmd.search_tests
+
+test "search: snippet window never slices inside a multibyte char" {
+    let body: str = "${std.text.repeat("a", 100u64)}→${std.text.repeat("b", 200u64)}"
+    let snippet = qmd.search.extract_snippet(body, "no-match-term", 101u64, .None)
+    assert snippet.text == body
+    assert snippet.line == 1u64
+}
+
+test "search: snippet truncates at a boundary not mid char" {
+    let first: str = "${std.text.repeat("a", 100u64)}→${std.text.repeat("b", 200u64)}"
+    let body: str = "${first}\ntail"
+    let snippet = qmd.search.extract_snippet(body, "no-match-term", 101u64, .None)
+    assert snippet.text == first
+    assert snippet.line == 1u64
+}
+
+test "search: chunk_pos is read as a char offset" {
+    let first: str = "${std.text.repeat("x", 50u64)}→${std.text.repeat("y", 300u64)}"
+    let body: str = "${first}\ntail"
+    let snippet = qmd.search.extract_snippet(body, "", 100u64, .Some(51u64))
+    assert snippet.text == first
+    assert snippet.line == 1u64
+}
+
+test "search: extract_snippet finds query term and line number" {
+    let body: str = "line one\nline two has lots and lots of padding words before the needle appears here\nline three"
+    let snippet = qmd.search.extract_snippet(body, "needle", 20u64, .None)
+    assert snippet.line == 2u64
+    assert snippet.text.contains("needle")
+}
+
+test "search: build_fts5_query examples" {
+    assert qmd.search.build_fts5_query("performance -sports") == .Some("\"performance\"* NOT \"sports\"*")
+    assert qmd.search.build_fts5_query("\"machine learning\"") == .Some("\"machine learning\"")
+    assert qmd.search.build_fts5_query("2026.4.10") == .Some("\"2026\"* AND \"4\"* AND \"10\"*")
+    assert qmd.search.build_fts5_query("") == .None
+    assert qmd.search.build_fts5_query("   ") == .None
+    assert qmd.search.build_fts5_query("-only") == .None
+    assert qmd.search.build_fts5_query("!!!") == .None
+    assert qmd.search.build_fts5_query("hello, world!") == .Some("\"hello\"* \"world\"*")
+}
+
+test "search: Query.from_llm_output parses typed lines with overlap" {
+    let output = "lex: rust ownership\nvec: how does rust ownership work\nhyde: Rust ownership guide\n"
+    let qs = qmd.search.Query.from_llm_output(output, "rust ownership")
+    assert qs.len() == 3u64
+    assert qs[0].kind == qmd.search.QueryType.Lex
+    assert qs[0].text == "rust ownership"
+    assert qs[1].kind == qmd.search.QueryType.Vec
+    assert qs[2].kind == qmd.search.QueryType.Hyde
+}
+
+test "search: Query.from_llm_output falls back when no overlap" {
+    let output = "lex: completely unrelated\nvec: nothing shared\n"
+    let qs = qmd.search.Query.from_llm_output(output, "rust ownership")
+    assert qs.len() == 3u64
+    assert qs[0].kind == qmd.search.QueryType.Lex
+    assert qs[0].text == "rust ownership"
+    assert qs[1].kind == qmd.search.QueryType.Vec
+    assert qs[2].kind == qmd.search.QueryType.Hyde
+    assert qs[2].text == "Information about rust ownership"
+}
+
+test "search: Query.from_llm_output accepts lines for short queries" {
+    let output = "lex: xyz\n"
+    let qs = qmd.search.Query.from_llm_output(output, "hi")
+    assert qs.len() == 1u64
+    assert qs[0].text == "xyz"
+}
+
+test "search: Query.from_llm_output ignores malformed lines and falls back" {
+    let qs = qmd.search.Query.from_llm_output("not a line\nlex:\nfoo: bar\n", "query")
+    assert qs.len() == 3u64
+    assert qs[0].text == "query"
+}
+
+test "search: normalize_bm25 and has_strong_signal" {
+    assert qmd.search.normalize_bm25(0.0) == 0.0
+    assert qmd.search.normalize_bm25(1.0) == 0.5
+    assert qmd.search.normalize_bm25(-1.0) == 0.5
+    assert qmd.search.normalize_bm25(3.0) == 0.75
+    assert !qmd.search.has_strong_signal([0.9, 0.8])
+    assert qmd.search.has_strong_signal([0.9, 0.8, 0.7, 0.6, 0.5])
+    assert !qmd.search.has_strong_signal([0.9, 0.8, 0.7, 0.6, 0.8])
+    assert !qmd.search.has_strong_signal([0.8, 0.7, 0.6])
+}
+
+test "search: rrf fuses ranked lists with bonuses" {
+    let lists: Vec<Vec<str>> = [["a", "b"], ["b", "c"]]
+    let hits = qmd.search.rrf(lists, .None, 60u64)
+    assert hits.len() == 3u64
+    assert hits[0].key == "b"
+    assert hits[0].best_rank == 0u64
+    assert hits[1].key == "a"
+    assert hits[2].key == "c"
+    assert hits[0].score > hits[1].score
+    assert hits[1].score > hits[2].score
+}
+
+test "search: rrf honors weights" {
+    let lists: Vec<Vec<str>> = [["a"], ["b"]]
+    let hits = qmd.search.rrf(lists, .Some([2.0, 1.0]), 60u64)
+    assert hits[0].key == "a"
+    assert hits[1].key == "b"
+}
+
+test "search: normalize_scores min-max and constant" {
+    assert qmd.search.normalize_scores([]).len() == 0u64
+    assert qmd.search.normalize_scores([5.0, 5.0]) == [1.0, 1.0]
+    assert qmd.search.normalize_scores([0.0, 5.0, 10.0]) == [0.0, 0.5, 1.0]
+}
+
+test "search: validate_lex_query" {
+    assert qmd.search.validate_lex_query("") == .Some("query is empty")
+    assert qmd.search.validate_lex_query("   ") == .Some("query is empty")
+    assert qmd.search.validate_lex_query("!!!") == .Some("query contains only punctuation")
+    assert qmd.search.validate_lex_query("a") == .Some("query too short (minimum 2 characters for ASCII queries)")
+    assert qmd.search.validate_lex_query("ab") == .None
+    assert qmd.search.validate_lex_query("a b") == .None
+    assert qmd.search.validate_lex_query("中") == .None
+}
+
+test "search: validate_vec_query" {
+    assert qmd.search.validate_vec_query("") == .Some("query is empty")
+    assert qmd.search.validate_vec_query("a") == .Some("query too short for semantic search (minimum 2 characters for ASCII queries)")
+    assert qmd.search.validate_vec_query("ab") == .None
+    assert qmd.search.validate_vec_query("中") == .None
+    let words200: str = std.text.repeat("w ", 200u64)
+    assert qmd.search.validate_vec_query(words200) == .None
+    let words201: str = std.text.repeat("w ", 201u64)
+    assert qmd.search.validate_vec_query(words201) == .Some("query too long (maximum 200 words)")
+}
+
+test "search: add_line_numbers and Snippet headers" {
+    assert qmd.search.add_line_numbers("a\nb\nc", 1u64) == "1: a\n2: b\n3: c"
+    assert qmd.search.add_line_numbers("a\nb", 5u64) == "5: a\n6: b"
+    assert qmd.search.add_line_numbers("", 1u64) == ""
+    let s = qmd.search.Snippet { text: "a\nb", line: 3u64 }
+    assert s.header() == "@@ -3,2 @@"
+    assert s.with_header() == "@@ -3,2 @@\na\nb"
+}
+
+test "search: sanitize_fts5_term keeps alnum and apostrophes" {
+    assert qmd.search.sanitize_fts5_term("Hello, world!") == "helloworld"
+    assert qmd.search.sanitize_fts5_term("don't") == "don't"
+    assert qmd.search.sanitize_fts5_term("2026") == "2026"
+    assert qmd.search.sanitize_fts5_term("--") == ""
+}
+
+test "search property: build_fts5_query quotes plain terms" {
+    verify.property(seed: 81, trials: 100) { mut t =>
+        let n: u64 = t.uint_span(1u64, 10u64)
+        let word: str = ""
+        for _ in 0..n {
+            let c: u64 = t.uint_span(97u64, 122u64)
+            word.push(std.text.from_scalar(c.to_u32()))
+        }
+        qmd.search.build_fts5_query(word) == .Some("\"${word}\"*")
+    }
+}
+
+test "search property: extract_snippet stays within body and reports a line" {
+    verify.property(seed: 82, trials: 100) { mut t =>
+        let n: u64 = t.uint_span(1u64, 200u64)
+        let body: str = ""
+        for _ in 0..n {
+            let pick: u64 = t.uint_span(0u64, 3u64)
+            if pick == 0u64 { body.push("a") }
+            else if pick == 1u64 { body.push("→") }
+            else if pick == 2u64 { body.push("\n") }
+            else { body.push("needle ") }
+        }
+        let max_chars: u64 = t.uint_span(1u64, 80u64)
+        let s = qmd.search.extract_snippet(body, "needle", max_chars, .None)
+        s.line >= 1u64 && s.text.len() <= body.len()
+    }
+}

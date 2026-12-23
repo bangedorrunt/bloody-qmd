@@ -1,0 +1,236 @@
+namespace qmd.formatter_tests
+
+priv fn sample_doc() -> qmd.document.Document {
+    qmd.document.Document {
+        collection: "notes",
+        path: "a.md",
+        title: "A",
+        hash: "abcdef123456",
+        modified_at: "2026-01-01T00:00:00Z",
+        body_len: 11,
+        body: .Some("hello world"),
+        gist: .Some("g"),
+        context: .Some("ctx"),
+    }
+}
+
+priv fn one_result(score: f64) -> Vec<qmd.document.SearchResult> {
+    let v: Vec<qmd.document.SearchResult> = []
+    v.push(sample_result(score))
+    v
+}
+
+priv fn no_results() -> Vec<qmd.document.SearchResult> {
+    []
+}
+
+priv fn sample_result(score: f64) -> qmd.document.SearchResult {
+    qmd.document.SearchResult {
+        doc: sample_doc(),
+        score,
+        source: qmd.document.SearchSource.Fts,
+        chunk_pos: .None,
+    }
+}
+
+test "formatter: Format.parse accepts aliases case-insensitively" {
+    assert qmd.formatter.Format.parse("json") == .Some(qmd.formatter.Format.Json)
+    assert qmd.formatter.Format.parse("JSON") == .Some(qmd.formatter.Format.Json)
+    assert qmd.formatter.Format.parse("csv") == .Some(qmd.formatter.Format.Csv)
+    assert qmd.formatter.Format.parse("xml") == .Some(qmd.formatter.Format.Xml)
+    assert qmd.formatter.Format.parse("md") == .Some(qmd.formatter.Format.Md)
+    assert qmd.formatter.Format.parse("markdown") == .Some(qmd.formatter.Format.Md)
+    assert qmd.formatter.Format.parse("files") == .Some(qmd.formatter.Format.Files)
+    assert qmd.formatter.Format.parse("list") == .Some(qmd.formatter.Format.Files)
+    assert qmd.formatter.Format.parse("cli") == .Some(qmd.formatter.Format.Cli)
+    assert qmd.formatter.Format.parse("text") == .Some(qmd.formatter.Format.Cli)
+    assert qmd.formatter.Format.parse("yaml") == .None
+}
+
+test "formatter: JSON results match serde_json pretty shape" {
+    let results = one_result(0.5)
+    let out = qmd.formatter.format_results(results, .Json, qmd.formatter.FormatOptions { query: "hello" })
+    let expected = "[\n  {\n    \"docid\": \"#abcdef\",\n    \"file\": \"notes/a.md\",\n    \"title\": \"A\",\n    \"score\": 0.5,\n    \"context\": \"ctx\",\n    \"gist\": \"g\",\n    \"snippet\": \"hello world\"\n  }\n]"
+    assert out == expected
+}
+
+test "formatter: JSON empty results" {
+    let out = qmd.formatter.format_results(no_results(), .Json, qmd.formatter.FormatOptions {})
+    assert out == "[]"
+}
+
+test "formatter: JSON escapes strings and exponent signs" {
+    let doc = qmd.document.Document {
+        collection: "c",
+        path: "p.md",
+        title: "A \"quoted\"\nline",
+        hash: "123456",
+        modified_at: "",
+        body_len: 1,
+        body: .Some("s"),
+    }
+    let r = qmd.document.SearchResult { doc, score: 1.0, source: .Fts, chunk_pos: .None }
+    let results: Vec<qmd.document.SearchResult> = []
+    results.push(r)
+    let out = qmd.formatter.format_results(results, .Json, qmd.formatter.FormatOptions {})
+    assert out.contains("\"title\": \"A \\\"quoted\\\"\\nline\"")
+    assert out.contains("\"score\": 1.0")
+    assert qmd.formatter.json_f64(1e16) == "1e+16"
+    assert qmd.formatter.json_f64(1e-6) == "1e-6"
+    assert qmd.formatter.json_escape("a\tb") == "a\\tb"
+    assert qmd.formatter.json_escape("a\u{1}b") == "a\\u0001b"
+}
+
+test "formatter: CSV results" {
+    let results = one_result(0.5)
+    let out = qmd.formatter.format_results(results, .Csv, qmd.formatter.FormatOptions { query: "hello" })
+    assert out == "docid,file,title,score,context,gist,snippet\n#abcdef,notes/a.md,A,0.5000,ctx,g,hello world\n"
+}
+
+test "formatter: XML results" {
+    let results = one_result(0.5)
+    let out = qmd.formatter.format_results(results, .Xml, qmd.formatter.FormatOptions { query: "hello" })
+    let expected = "<results>\n  <result>\n    <docid>#abcdef</docid>\n    <file>notes/a.md</file>\n    <title>A</title>\n    <score>0.5000</score>\n    <context>ctx</context>\n    <gist>g</gist>\n    <snippet>hello world</snippet>\n  </result>\n</results>"
+    assert out == expected
+}
+
+test "formatter: Markdown table results" {
+    let results = one_result(0.5)
+    let out = qmd.formatter.format_results(results, .Md, qmd.formatter.FormatOptions { query: "hello" })
+    assert out == "| # | Score | File | Title |\n|---|-------|------|-------|\n| 1 | 50% | `notes/a.md` | A |\n"
+    let empty = qmd.formatter.format_results(no_results(), .Md, qmd.formatter.FormatOptions {})
+    assert empty == "*No results found.*\n"
+}
+
+test "formatter: Files results" {
+    let results = one_result(0.5)
+    let out = qmd.formatter.format_results(results, .Files, qmd.formatter.FormatOptions { query: "hello" })
+    assert out == "notes/a.md"
+}
+
+test "formatter: CLI results include gist and snippet" {
+    let results = one_result(0.5)
+    let out = qmd.formatter.format_results(results, .Cli, qmd.formatter.FormatOptions { query: "hello" })
+    assert out == " 1. #abcdef 50% notes/a.md — A\n    gist: g\n    hello world\n"
+    let empty = qmd.formatter.format_results(no_results(), .Cli, qmd.formatter.FormatOptions {})
+    assert empty == "No results found.\n"
+}
+
+test "formatter: CLI skips empty and --- gists" {
+    let doc = qmd.document.Document {
+        collection: "c",
+        path: "p.md",
+        title: "T",
+        hash: "123456",
+        modified_at: "",
+        body_len: 1,
+        body: .Some("s"),
+        gist: .Some("---"),
+    }
+    let r = qmd.document.SearchResult { doc, score: 1.0, source: .Fts, chunk_pos: .None }
+    let results: Vec<qmd.document.SearchResult> = []
+    results.push(r)
+    let out = qmd.formatter.format_results(results, .Cli, qmd.formatter.FormatOptions {})
+    assert out == " 1. #123456 100% c/p.md — T\n    s\n"
+}
+
+test "formatter: explain results" {
+    let results = one_result(0.5)
+    let out = qmd.formatter.format_results(results, .Json, qmd.formatter.FormatOptions { explain: true })
+    assert out == " 1. #abcdef 0.5000 notes/a.md — A  [FTS]\n"
+    let empty = qmd.formatter.format_results(no_results(), .Json, qmd.formatter.FormatOptions { explain: true })
+    assert empty == "No results found.\n"
+}
+
+test "formatter: full option uses whole body" {
+    let results = one_result(0.5)
+    let out = qmd.formatter.format_results(results, .Cli, qmd.formatter.FormatOptions { full: true })
+    assert out == " 1. #abcdef 50% notes/a.md — A\n    gist: g\n    hello world\n"
+}
+
+test "formatter: format_document JSON, XML, MD, and line numbers" {
+    let doc = sample_doc()
+    let json = qmd.formatter.format_document(doc, .Json, qmd.formatter.FormatOptions {})
+    let expected_json = "{\n  \"docid\": \"abcdef\",\n  \"file\": \"notes/a.md\",\n  \"title\": \"A\",\n  \"context\": \"ctx\",\n  \"gist\": \"g\",\n  \"body\": \"hello world\"\n}"
+    assert json == expected_json
+    let xml = qmd.formatter.format_document(doc, .Xml, qmd.formatter.FormatOptions {})
+    let expected_xml = "<document>\n  <docid>abcdef</docid>\n  <file>notes/a.md</file>\n  <title>A</title>\n  <context>ctx</context>\n  <body>hello world</body>\n</document>"
+    assert xml == expected_xml
+    let md = qmd.formatter.format_document(doc, .Md, qmd.formatter.FormatOptions {})
+    let expected_md = "# A\n\n**File:** `notes/a.md`  \n**Docid:** `#abcdef`\n\n> ctx\n\nhello world"
+    assert md == expected_md
+    let numbered = qmd.formatter.format_document(doc, .Cli, qmd.formatter.FormatOptions { line_numbers: true })
+    assert numbered == "1: hello world"
+}
+
+test "formatter: escape_xml and escape_csv" {
+    assert qmd.formatter.escape_xml("a & b < c > d \"e\"") == "a &amp; b &lt; c &gt; d &quot;e&quot;"
+    assert qmd.formatter.escape_csv("plain") == "plain"
+    assert qmd.formatter.escape_csv("a,b") == "\"a,b\""
+    assert qmd.formatter.escape_csv("a\"b") == "\"a\"\"b\""
+    assert qmd.formatter.escape_csv("a\nb") == "\"a\nb\""
+}
+
+test "formatter: hyperlink and editor_uri pure helpers" {
+    assert qmd.formatter.hyperlink_with("file:///a", "a", qmd.formatter.HyperlinkEnv { no_color: false, is_terminal: false }) == "a"
+    assert qmd.formatter.hyperlink_with("file:///a", "a", qmd.formatter.HyperlinkEnv { no_color: true, is_terminal: true }) == "a"
+    assert qmd.formatter.hyperlink_with("file:///a", "a", qmd.formatter.HyperlinkEnv { no_color: false, is_terminal: true }) == "\x1b]8;;file:///a\x1b\\a\x1b]8;;\x1b\\"
+    assert qmd.formatter.editor_uri_with(.None, "/a/b.md", .None) == "file:///a/b.md"
+    assert qmd.formatter.editor_uri_with(.Some("vscode://file/{path}:{line}:{column}"), "/a/b.md", .Some(7u64)) == "vscode://file//a/b.md:7:1"
+    assert qmd.formatter.editor_uri_with(.Some("x:{path}:{line}"), "/a/b.md", .None) == "x:/a/b.md:1"
+}
+
+test "formatter: format_fixed matches Rust rounding cases" {
+    assert qmd.formatter.format_fixed(0.0, 4u64) == "0.0000"
+    assert qmd.formatter.format_fixed(0.5, 4u64) == "0.5000"
+    assert qmd.formatter.format_fixed(1.0, 4u64) == "1.0000"
+    assert qmd.formatter.format_fixed(0.123456, 4u64) == "0.1235"
+    assert qmd.formatter.format_fixed(0.12345, 4u64) == "0.1235"
+    assert qmd.formatter.format_fixed(0.12355, 4u64) == "0.1235"
+    assert qmd.formatter.format_fixed(2.5, 0u64) == "2"
+    assert qmd.formatter.format_fixed(3.5, 0u64) == "4"
+    assert qmd.formatter.format_fixed(99.995, 2u64) == "100.00"
+    assert qmd.formatter.format_fixed(0.3333333333, 4u64) == "0.3333"
+    assert qmd.formatter.format_fixed(0.1 + 0.2, 4u64) == "0.3000"
+    assert qmd.formatter.format_right2(1u64) == " 1"
+    assert qmd.formatter.format_right2(10u64) == "10"
+}
+
+test "formatter property: escape_csv quotes when needed" {
+    verify.property(seed: 91, trials: 100) { mut t =>
+        let n: u64 = t.uint_span(0u64, 12u64)
+        let s: str = ""
+        for _ in 0..n {
+            let pick: u64 = t.uint_span(0u64, 4u64)
+            if pick == 0u64 { s.push("a") }
+            else if pick == 1u64 { s.push(",") }
+            else if pick == 2u64 { s.push("\"") }
+            else if pick == 3u64 { s.push("\n") }
+            else { s.push("b") }
+        }
+        let out: str = qmd.formatter.escape_csv(s)
+        let needs: bool = s.contains(",") || s.contains("\"") || s.contains("\n")
+        if needs {
+            out.starts_with("\"") && out.ends_with("\"")
+        } else {
+            out == s
+        }
+    }
+}
+
+test "formatter property: escape_xml removes raw markup chars" {
+    verify.property(seed: 92, trials: 100) { mut t =>
+        let n: u64 = t.uint_span(0u64, 10u64)
+        let s: str = ""
+        for _ in 0..n {
+            let pick: u64 = t.uint_span(0u64, 5u64)
+            if pick == 0u64 { s.push("&") }
+            else if pick == 1u64 { s.push("<") }
+            else if pick == 2u64 { s.push(">") }
+            else if pick == 3u64 { s.push("\"") }
+            else { s.push("x") }
+        }
+        let out: str = qmd.formatter.escape_xml(s)
+        !out.contains("<") && !out.contains(">") && !out.contains("\"")
+    }
+}

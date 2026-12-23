@@ -1,0 +1,42 @@
+namespace qmd.generate
+
+// Query-expansion prompt building and LLM-output parsing, ported from
+// `qmd/src/generate.rs`. The GGUF generation engine itself lands in the
+// inference phase; it implements `TextGenerator` and calls `expand_query_with`.
+
+/// Trait for objects that can expand a raw search query into typed sub-queries.
+pub trait QueryExpander {
+    fn expand_query(exp: Self, query: str, include_lexical: bool) -> Vec<qmd.search.Query> fails { qmd.error.Error };
+}
+
+/// Trait for a text generator (the GGUF engine or a test fake).
+pub trait TextGenerator {
+    fn generate(gen: Self, prompt: str, max_tokens: u64) -> str fails { qmd.error.Error };
+}
+
+/// Build the query-expansion prompt exactly as the Rust `GenerationEngine` does.
+pub fn expand_prompt(query: str) -> str {
+    "/no_think Expand this search query into different forms for retrieval.\nOutput format (one per line):\nlex: keyword terms for BM25 search\nvec: semantic query for vector search\nhyde: hypothetical document that would answer the query\n\nQuery: ${query}\n"
+}
+
+/// Parse generated text into typed queries, optionally dropping lexical ones.
+pub fn parse_expanded_queries(text: str, query: str, include_lexical: bool) -> Vec<qmd.search.Query> {
+    let queries: Vec<qmd.search.Query> = qmd.search.Query.from_llm_output(text, query)
+    if include_lexical {
+        return queries
+    }
+    let kept: Vec<qmd.search.Query> = []
+    for q in move queries {
+        if q.kind != qmd.search.QueryType.Lex {
+            kept.push(q)
+        }
+    }
+    kept
+}
+
+/// Expand a query using any `TextGenerator` (the seam the GGUF engine fills).
+pub fn expand_query_with<T: TextGenerator>(gen: T, query: str, include_lexical: bool) -> Vec<qmd.search.Query> fails { qmd.error.Error } {
+    let prompt: str = expand_prompt(query)
+    let text: str = gen.generate(prompt, 300u64)?
+    parse_expanded_queries(text, query, include_lexical)
+}

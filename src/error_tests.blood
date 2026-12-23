@@ -1,0 +1,17 @@
+namespace qmd.error_tests
+
+test "error: display messages match the Rust variants" {
+    assert qmd.error.Error.message(qmd.error.Error.Database("boom")) == "database: boom"
+    assert qmd.error.Error.message(qmd.error.Error.Io("boom")) == "io: boom"
+    assert qmd.error.Error.message(qmd.error.Error.Yaml("boom")) == "yaml: boom"
+    assert qmd.error.Error.message(qmd.error.Error.Json("boom")) == "json: boom"
+    assert qmd.error.Error.message(qmd.error.Error.Http("boom")) == "http: boom"
+    assert qmd.error.Error.message(qmd.error.Error.Config("boom")) == "config: boom"
+    assert qmd.error.Error.message(qmd.error.Error.CollectionNotFound("notes")) == "collection not found: notes"
+    assert qmd.error.Error.message(qmd.error.Error.DocumentNotFound("a.md")) == "document not found: a.md"
+    assert qmd.error.Error.message(qmd.error.Error.Model("missing")) == "model: missing"
+}
+
+test "error: config_error helper" {
+    assert qmd.error.config_error("bad") == qmd.error.Error.Config("bad")
+}

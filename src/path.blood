@@ -1,0 +1,218 @@
+namespace qmd.path
+
+// Path utilities for virtual paths and indexing exclusions, ported from
+// `qmd/src/path.rs`. Paths are plain strings (POSIX separators); `~` expansion
+// takes the home directory explicitly so the helpers stay pure.
+
+/// Check if a path component should be excluded from indexing.
+///
+/// Excludes hidden directories (starting with `.`) and common build artifact
+/// directories defined in `qmd.config.EXCLUDE_DIRS`.
+pub fn should_exclude(path: str) -> bool {
+    let start: u64 = 0
+    let i: u64 = 0
+    while i <= path.len() {
+        let at_end: bool = i == path.len()
+        let is_sep: bool = !at_end && (path.byte(i) == 0x2fu8 || path.byte(i) == 0x5cu8)
+        if at_end || is_sep {
+            if i > start {
+                let comp: view str = path[start..i]
+                if comp != "." && comp != ".." {
+                    if comp.starts_with(".") || is_excluded_dir(comp) {
+                        return true
+                    }
+                }
+            }
+            start = i + 1u64
+        }
+        i += 1u64
+    }
+    false
+}
+
+priv fn is_excluded_dir(name: view str) -> bool {
+    for d in qmd.config.EXCLUDE_DIRS {
+        if name == d {
+            return true
+        }
+    }
+    false
+}
+
+/// Check if a string is a virtual `qmd://` path.
+pub fn is_virtual(path: str) -> bool {
+    let t: str = path.trim()
+    t.starts_with("qmd:") || t.starts_with("//")
+}
+
+/// Parse a virtual path into `(collection, file_path)`.
+///
+/// Accepts `qmd://collection/path` and `//collection/path`.
+pub fn parse_virtual(path: str) -> Option<(str, str)> {
+    let trimmed: str = path.trim()
+    let rest: view str = if trimmed.starts_with("qmd://") {
+        trimmed[6u64..]
+    } else if trimmed.starts_with("qmd:") {
+        trimmed[4u64..]
+    } else if trimmed.starts_with("//") {
+        trimmed[2u64..]
+    } else {
+        return .None
+    }
+    let start: u64 = 0
+    while start < rest.len() && rest.byte(start) == 0x2fu8 {
+        start += 1u64
+    }
+    let clean: view str = rest[start..]
+    let slash: Option<u64> = .None
+    let i: u64 = 0
+    while i < clean.len() {
+        if clean.byte(i) == 0x2fu8 {
+            slash = .Some(i)
+            break
+        }
+        i += 1u64
+    }
+    match slash {
+        .Some(pos) => {
+            let collection: view str = clean[0..pos]
+            let file_path: view str = clean[pos + 1u64..]
+            .Some((collection.to_owned(), file_path.to_owned()))
+        },
+        .None => .Some((clean.to_owned(), "")),
+    }
+}
+
+/// Build a virtual path: `qmd://{collection}/{path}`.
+pub fn build_virtual(collection: str, path: str) -> str {
+    "qmd://${collection}/${path}"
+}
+
+/// Convert an absolute filesystem path to a virtual `qmd://` path.
+///
+/// Looks up all collections (sorted by name, like the Rust `BTreeMap`) to find
+/// one whose base directory is an ancestor of `abs_path`, then builds
+/// `qmd://collection/relative`. Returns `None` if no collection matches.
+pub fn to_virtual_with(
+    abs_path: str,
+    collections: Map<str, qmd.collections.Collection>,
+    home: Option<str>,
+) -> Option<str> {
+    let names: Vec<str> = sorted_names(collections)
+    for name in names {
+        let coll: qmd.collections.Collection = match collections.lookup(name) {
+            .Some(c) => c,
+            .None => continue,
+        }
+        let base: str = qmd.collections.resolved_path(coll, home)
+        match strip_path_prefix(abs_path, base) {
+            .Some(rel) => {
+                let rel_str: str = rel.replace("\\", "/")
+                return .Some(build_virtual(name, rel_str))
+            },
+            .None => (),
+        }
+    }
+    .None
+}
+
+/// Convert an absolute filesystem path to a virtual path using `$HOME`.
+pub fn to_virtual(
+    abs_path: str,
+    collections: Map<str, qmd.collections.Collection>,
+) -> Option<str> needs { std.sys.Env } {
+    to_virtual_with(abs_path, collections, qmd.config.home_dir())
+}
+
+/// Resolve a virtual `qmd://collection/path` to an absolute filesystem path.
+pub fn resolve_virtual_with(
+    virtual_path: str,
+    collections: Map<str, qmd.collections.Collection>,
+    home: Option<str>,
+) -> Option<str> {
+    let parsed = parse_virtual(virtual_path)
+    let (collection, rel) = match parsed {
+        .Some(p) => p,
+        .None => return .None,
+    }
+    let coll: qmd.collections.Collection = match collections.lookup(collection) {
+        .Some(c) => c,
+        .None => return .None,
+    }
+    let base: str = qmd.collections.resolved_path(coll, home)
+    if rel.is_empty() {
+        .Some(base)
+    } else {
+        .Some(std.path.join(base, rel))
+    }
+}
+
+/// Resolve a virtual path using `$HOME`.
+pub fn resolve_virtual(
+    virtual_path: str,
+    collections: Map<str, qmd.collections.Collection>,
+) -> Option<str> needs { std.sys.Env } {
+    resolve_virtual_with(virtual_path, collections, qmd.config.home_dir())
+}
+
+/// Check if a string looks like a docid (`#` prefix + 6 hex chars).
+pub fn is_docid(s: str) -> bool {
+    let start: u64 = 0
+    while start < s.len() && s.byte(start) == 0x23u8 {
+        start += 1u64
+    }
+    let clean: view str = s[start..]
+    if clean.len() != 6u64 {
+        return false
+    }
+    for i in 0..6u64 {
+        let b: u8 = clean.byte(i)
+        let digit: bool = b >= 0x30u8 && b <= 0x39u8
+        let lower: bool = b >= 0x61u8 && b <= 0x66u8
+        let upper: bool = b >= 0x41u8 && b <= 0x46u8
+        if !(digit || lower || upper) {
+            return false
+        }
+    }
+    true
+}
+
+/// Sorted collection names (mirrors `BTreeMap` iteration order).
+pub fn sorted_names(collections: Map<str, qmd.collections.Collection>) -> Vec<str> {
+    let names: Vec<str> = []
+    for k in collections.keys_view() {
+        names.push(k.clone())
+    }
+    names.sort()
+    names
+}
+
+/// Component-aware prefix strip: returns the relative suffix when `path` is
+/// `base` or lives beneath it, like Rust's `Path::strip_prefix`.
+pub fn strip_path_prefix(path: str, base: str) -> Option<str> {
+    let b: str = trim_trailing_slash(base)
+    if path == b {
+        return .Some("")
+    }
+    if b == "/" {
+        if path.starts_with("/") {
+            let tail: view str = path[1u64..]
+            return .Some(tail.to_owned())
+        }
+        return .None
+    }
+    if path.starts_with(b) && path.len() > b.len() && path.byte(b.len()) == 0x2fu8 {
+        let tail: view str = path[b.len() + 1u64..]
+        return .Some(tail.to_owned())
+    }
+    .None
+}
+
+priv fn trim_trailing_slash(p: str) -> str {
+    let end: u64 = p.len()
+    while end > 1u64 && p.byte(end - 1u64) == 0x2fu8 {
+        end -= 1u64
+    }
+    let out: view str = p[0..end]
+    out.to_owned()
+}

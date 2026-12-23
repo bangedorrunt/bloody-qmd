@@ -1,0 +1,13 @@
+// Build artifacts
+/target
+/.direnv
+.env
+.DS_Store
+*.swp
+*.swo
+*~
+.idea/
+*.iml
+
+// Git internals — prevents sync conflicts from independent git ops
+/.git

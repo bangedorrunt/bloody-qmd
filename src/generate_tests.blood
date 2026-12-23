@@ -1,0 +1,43 @@
+namespace qmd.generate_tests
+
+struct FakeGenerator {
+    reply: str,
+}
+
+impl qmd.generate.TextGenerator for FakeGenerator {
+    fn generate(gen: FakeGenerator, _prompt: str, _max_tokens: u64) -> str fails { qmd.error.Error } {
+        gen.reply.clone()
+    }
+}
+
+test "generate: expand_prompt matches the Rust template" {
+    let p = qmd.generate.expand_prompt("rust ownership")
+    let expected = "/no_think Expand this search query into different forms for retrieval.\nOutput format (one per line):\nlex: keyword terms for BM25 search\nvec: semantic query for vector search\nhyde: hypothetical document that would answer the query\n\nQuery: rust ownership\n"
+    assert p == expected
+}
+
+test "generate: parse_expanded_queries keeps lexical when asked" {
+    let text = "lex: rust ownership\nvec: how does rust ownership work\nhyde: Rust ownership guide\n"
+    let all = qmd.generate.parse_expanded_queries(text, "rust ownership", true)
+    assert all.len() == 3u64
+    let no_lex = qmd.generate.parse_expanded_queries(text, "rust ownership", false)
+    assert no_lex.len() == 2u64
+    assert no_lex[0].kind == qmd.search.QueryType.Vec
+    assert no_lex[1].kind == qmd.search.QueryType.Hyde
+}
+
+test "generate: parse_expanded_queries falls back on empty output" {
+    let qs = qmd.generate.parse_expanded_queries("", "rust ownership", true)
+    assert qs.len() == 3u64
+    assert qs[0].kind == qmd.search.QueryType.Lex
+    let no_lex = qmd.generate.parse_expanded_queries("", "rust ownership", false)
+    assert no_lex.len() == 2u64
+}
+
+test "generate: expand_query_with drives a fake generator" {
+    let gen = FakeGenerator { reply: "lex: rust ownership\nvec: how does rust ownership work\n" }
+    let qs = qmd.generate.expand_query_with(gen, "rust ownership", true)?
+    assert qs.len() == 2u64
+    assert qs[0].kind == qmd.search.QueryType.Lex
+    assert qs[1].kind == qmd.search.QueryType.Vec
+}

@@ -1,0 +1,14 @@
+Package {
+    name: "qmd"
+    version: "1.3.0"
+    entry: "qmd.main"
+    src: "src"
+    deps: [
+        Dep { name: "yaml", source: .Blood }
+        Dep { name: "verify", source: .Blood }
+    ]
+    batches: [
+        Batch { name: "qmd", include: ["src/"], exclude: ["src/*_tests.blood", "src/**/*_tests.blood"] }
+        Batch { name: "tests", marks: [.Test, .Leaf], include: ["src/"] }
+    ]
+}

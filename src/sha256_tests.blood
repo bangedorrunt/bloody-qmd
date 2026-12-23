@@ -1,0 +1,38 @@
+namespace qmd.sha256_tests
+
+test "sha256: FIPS 180-4 vectors" {
+    assert qmd.sha256.sha256_str("") == "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    assert qmd.sha256.sha256_str("abc") == "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+    assert qmd.sha256.sha256_str("hello") == "2cf24dba5fb0a30e26e83b2ac5b9e29e1b161e5c1fa7425e73043362938b9824"
+    assert qmd.sha256.sha256_str("abcdbcdecdefdefgefghfghighijhijkijkljklmklmnlmnomnopnopq")
+        == "248d6a61d20638b8e5c026930c3e6039a33ce45964ff2167f6ecedd419db06c1"
+}
+
+test "sha256: multi-block and streaming match one-shot" {
+    let long: str = std.text.repeat("a", 1000u64)
+    let one = qmd.sha256.sha256_str(long)
+    assert one == "41edece42d63e8d9bf515a9ba6932e1c20cbc9f5a5d134645adb5db1b9737ea3"
+    let bytes: Vec<u8> = std.bytes.of_str(long)
+    let s = qmd.sha256.Sha256.new()
+    let i: u64 = 0
+    while i < bytes.len() {
+        let end: u64 = if i + 7u64 < bytes.len() { i + 7u64 } else { bytes.len() }
+        s.update(bytes.view_of()[i..end])
+        i = end
+    }
+    assert qmd.sha256.to_hex(s.finish()) == one
+}
+
+test "sha256: property - hex length and determinism" {
+    verify.property(seed: 17, trials: 100) { mut t =>
+        let n: u64 = t.uint_span(0u64, 300u64)
+        let s: str = ""
+        for _ in 0..n {
+            let c: u64 = t.uint_span(32u64, 126u64)
+            s.push(std.text.from_scalar(c.to_u32()))
+        }
+        let a: str = qmd.sha256.sha256_str(s)
+        let b: str = qmd.sha256.sha256_str(s)
+        a == b && a.len() == 64u64
+    }
+}
