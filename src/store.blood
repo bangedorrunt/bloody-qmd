@@ -432,22 +432,50 @@ priv fn create_fts_triggers(mut db: bsqlite.Database, cfg: qmd.collections.Confi
     exec_sql(mut db, "DROP TRIGGER IF EXISTS documents_ad")?
     exec_sql(mut db, "DROP TRIGGER IF EXISTS documents_au")?
     exec_sql(mut db, "DROP TABLE IF EXISTS documents_fts")?
-    let _ = sync_document_contexts(mut db, cfg)?
     exec_sql(mut db, r"
         CREATE VIRTUAL TABLE documents_fts USING fts5(
             filepath, title, body, context,
             tokenize='porter unicode61'
         );
-        INSERT INTO documents_fts(rowid, filepath, title, body, context)
-        SELECT
-            d.id,
-            d.collection || '/' || d.path,
-            d.title,
-            c.doc,
-            COALESCE(d.context, '')
-        FROM documents d
-        JOIN content c ON c.hash = d.hash
-        WHERE d.active = 1;
+    ")?
+    exec_sql(mut db, "COMMIT")?
+    committed = true
+    let _ = sync_document_contexts(mut db, cfg)?
+    let last_id: i64 = 0
+    loop {
+        let ids: bsqlite.RowSet = query_params(
+            mut db,
+            "SELECT id FROM documents WHERE active = 1 AND id > ?1 ORDER BY id ASC LIMIT 500",
+            [i64_param(last_id)],
+        )?
+        if ids.len() == 0u64 { break }
+        let first_id: i64 = owned_i64(cell_owned(ids, 0u64, 0u64) ?? bsqlite.OwnedVal.Null) ?? last_id
+        let last_in_chunk: i64 = owned_i64(cell_owned(ids, ids.len() - 1u64, 0u64) ?? bsqlite.OwnedVal.Null) ?? first_id
+        let _ = exec_params(
+            mut db,
+            r"INSERT INTO documents_fts(rowid, filepath, title, body, context)
+              SELECT
+                  d.id,
+                  d.collection || '/' || d.path,
+                  d.title,
+                  c.doc,
+                  COALESCE(d.context, '')
+              FROM documents d
+              JOIN content c ON c.hash = d.hash
+              WHERE d.active = 1 AND d.id >= ?1 AND d.id <= ?2",
+            [i64_param(first_id), i64_param(last_in_chunk)],
+        )?
+        if last_in_chunk <= last_id { break }
+        last_id = last_in_chunk
+    }
+    exec_sql(mut db, "BEGIN IMMEDIATE")?
+    let committed2: bool = false
+    defer {
+        if !committed2 {
+            let _ = try exec_sql(mut db, "ROLLBACK")
+        }
+    }
+    exec_sql(mut db, r"
         CREATE TRIGGER documents_ai AFTER INSERT ON documents
         WHEN new.active = 1
         BEGIN
@@ -481,39 +509,49 @@ priv fn create_fts_triggers(mut db: bsqlite.Database, cfg: qmd.collections.Confi
         PRAGMA user_version = 2;
     ")?
     exec_sql(mut db, "COMMIT")?
-    committed = true
+    committed2 = true
 }
 
 priv fn sync_document_contexts(mut db: bsqlite.Database, cfg: qmd.collections.Config) -> u64 needs { std.sys.Fs } fails { qmd.error.Error } {
-    let rows: bsqlite.RowSet = query_params(mut db, "SELECT id, collection, path, context FROM documents WHERE active = 1", [])?
-    let ids: Vec<i64> = []
-    let colls: Vec<str> = []
-    let paths: Vec<str> = []
-    let olds: Vec<Option<str>> = []
-    let r: u64 = 0
-    while r < rows.len() {
-        ids.push(owned_i64(cell_owned(rows, r, 0u64) ?? bsqlite.OwnedVal.Null) ?? 0i64)
-        colls.push(owned_text(cell_owned(rows, r, 1u64) ?? bsqlite.OwnedVal.Null) ?? "")
-        paths.push(owned_text(cell_owned(rows, r, 2u64) ?? bsqlite.OwnedVal.Null) ?? "")
-        olds.push(owned_text(cell_owned(rows, r, 3u64) ?? bsqlite.OwnedVal.Null))
-        r += 1u64
-    }
     let updated: u64 = 0
-    let i: u64 = 0
-    while i < ids.len() {
-        let next_ctx: Option<str> = qmd.collections.resolve_context(cfg, colls[i], paths[i])
-        let same: bool = match olds[i] {
-            .Some(o) => match next_ctx {
-                .Some(n) => o == n,
-                .None => false,
-            },
-            .None => next_ctx is .None,
+    let last_id: i64 = 0
+    loop {
+        let rows: bsqlite.RowSet = query_params(
+            mut db,
+            "SELECT id, collection, path, context FROM documents WHERE active = 1 AND id > ?1 ORDER BY id ASC LIMIT 500",
+            [i64_param(last_id)],
+        )?
+        if rows.len() == 0u64 { break }
+        let ids: Vec<i64> = []
+        let colls: Vec<str> = []
+        let paths: Vec<str> = []
+        let olds: Vec<Option<str>> = []
+        let r: u64 = 0
+        while r < rows.len() {
+            let id: i64 = owned_i64(cell_owned(rows, r, 0u64) ?? bsqlite.OwnedVal.Null) ?? last_id
+            last_id = id
+            ids.push(id)
+            colls.push(owned_text(cell_owned(rows, r, 1u64) ?? bsqlite.OwnedVal.Null) ?? "")
+            paths.push(owned_text(cell_owned(rows, r, 2u64) ?? bsqlite.OwnedVal.Null) ?? "")
+            olds.push(owned_text(cell_owned(rows, r, 3u64) ?? bsqlite.OwnedVal.Null))
+            r += 1u64
         }
-        if !same {
-            let _ = exec_params(mut db, "UPDATE documents SET context = ?1 WHERE id = ?2", [opt_text_param(next_ctx), i64_param(ids[i])])?
-            updated += 1u64
+        let i: u64 = 0
+        while i < ids.len() {
+            let next_ctx: Option<str> = qmd.collections.resolve_context(cfg, colls[i], paths[i])
+            let same: bool = match olds[i] {
+                .Some(o) => match next_ctx {
+                    .Some(n) => o == n,
+                    .None => false,
+                },
+                .None => next_ctx is .None,
+            }
+            if !same {
+                let _ = exec_params(mut db, "UPDATE documents SET context = ?1 WHERE id = ?2", [opt_text_param(next_ctx), i64_param(ids[i])])?
+                updated += 1u64
+            }
+            i += 1u64
         }
-        i += 1u64
     }
     updated
 }
@@ -1021,36 +1059,69 @@ pub fn Store.search_fts(
         .Some(_) => " AND d.collection = ?2",
         .None => "",
     }
-    let sql: str = "SELECT documents_fts.rowid, d.collection, d.path, d.title, d.hash, d.modified_at, LENGTH(c.doc), c.abstract, d.context, c.doc FROM documents_fts JOIN documents d ON d.id = documents_fts.rowid JOIN content c ON c.hash = d.hash WHERE documents_fts MATCH ?1${coll_filter} AND d.active = 1"
-    let rows: bsqlite.RowSet = match collection {
-        .Some(coll) => query_params(mut store.db, sql, [text_param(match_query), text_param(coll)])?,
-        .None => query_params(mut store.db, sql, [text_param(match_query)])?,
+    let rowid_param: str = match collection {
+        .Some(_) => "?3",
+        .None => "?2",
+    }
+    let sql: str = "SELECT documents_fts.rowid, d.collection, d.path, d.title, d.hash, d.modified_at, LENGTH(c.doc), c.abstract, d.context, c.doc FROM documents_fts JOIN documents d ON d.id = documents_fts.rowid JOIN content c ON c.hash = d.hash WHERE documents_fts MATCH ?1${coll_filter} AND d.active = 1 AND documents_fts.rowid > ${rowid_param} ORDER BY documents_fts.rowid ASC LIMIT 500"
+    let rows: Vec<bsqlite.RowSet> = []
+    let last_rowid: i64 = 0
+    loop {
+        let chunk: bsqlite.RowSet = match collection {
+            .Some(coll) => query_params(mut store.db, sql, [text_param(match_query), text_param(coll), i64_param(last_rowid)])?,
+            .None => query_params(mut store.db, sql, [text_param(match_query), i64_param(last_rowid)])?,
+        }
+        if chunk.len() == 0u64 { break }
+        let cr: u64 = 0
+        while cr < chunk.len() {
+            let rid: i64 = owned_i64(cell_owned(chunk, cr, 0u64) ?? bsqlite.OwnedVal.Null) ?? last_rowid
+            last_rowid = rid
+            cr += 1u64
+        }
+        rows.push(chunk)
     }
     let excluded: Vec<i64> = []
     let neg_clauses: Vec<str> = qmd.store_fts.render_negative_clauses(parsed)
     for clause in neg_clauses {
-        let neg_rows: bsqlite.RowSet = query_params(
-            mut store.db,
-            "SELECT rowid FROM documents_fts WHERE documents_fts MATCH ?1",
-            [text_param(clause)],
-        )?
-        let r: u64 = 0
-        while r < neg_rows.len() {
-            excluded.push(owned_i64(cell_owned(neg_rows, r, 0u64) ?? bsqlite.OwnedVal.Null) ?? 0i64)
-            r += 1u64
+        let last_neg: i64 = 0
+        loop {
+            let neg_rows: bsqlite.RowSet = query_params(
+                mut store.db,
+                "SELECT rowid FROM documents_fts WHERE documents_fts MATCH ?1 AND rowid > ?2 ORDER BY rowid ASC LIMIT 500",
+                [text_param(clause), i64_param(last_neg)],
+            )?
+            if neg_rows.len() == 0u64 { break }
+            let r: u64 = 0
+            while r < neg_rows.len() {
+                let rid: i64 = owned_i64(cell_owned(neg_rows, r, 0u64) ?? bsqlite.OwnedVal.Null) ?? last_neg
+                last_neg = rid
+                excluded.push(rid)
+                r += 1u64
+            }
         }
     }
-    let size_rows: bsqlite.RowSet = query_params(mut store.db, "SELECT id, sz FROM documents_fts_docsize", [])?
-    let n_rows: u64 = size_rows.len()
+    let n_rows: u64 = 0
     let total_tokens: u64 = 0
-    let sr: u64 = 0
-    while sr < size_rows.len() {
-        let blob: Vec<u8> = owned_blob(cell_owned(size_rows, sr, 1u64) ?? bsqlite.OwnedVal.Null) ?? []
-        let counts: Vec<u64> = qmd.store_fts.decode_varints(blob)
-        for c in counts {
-            total_tokens += c
+    let last_size_id: i64 = 0
+    loop {
+        let size_rows: bsqlite.RowSet = query_params(
+            mut store.db,
+            "SELECT id, sz FROM documents_fts_docsize WHERE id > ?1 ORDER BY id ASC LIMIT 500",
+            [i64_param(last_size_id)],
+        )?
+        if size_rows.len() == 0u64 { break }
+        let sr: u64 = 0
+        while sr < size_rows.len() {
+            let sid: i64 = owned_i64(cell_owned(size_rows, sr, 0u64) ?? bsqlite.OwnedVal.Null) ?? last_size_id
+            last_size_id = sid
+            let blob: Vec<u8> = owned_blob(cell_owned(size_rows, sr, 1u64) ?? bsqlite.OwnedVal.Null) ?? []
+            let counts: Vec<u64> = qmd.store_fts.decode_varints(blob)
+            for c in counts {
+                total_tokens += c
+            }
+            n_rows += 1u64
+            sr += 1u64
         }
-        sr += 1u64
     }
     let avgdl: f64 = if n_rows == 0u64 { 1.0 } else { total_tokens.to_f64() / n_rows.to_f64() }
     let n_hits: Vec<u64> = []
@@ -1069,54 +1140,56 @@ pub fn Store.search_fts(
         n_hits.push(if n < 0i64 { 0u64 } else { n.to_u64() })
     }
     let candidates: Vec<FtsCandidate> = []
-    let r: u64 = 0
-    while r < rows.len() {
-        let rowid: i64 = owned_i64(cell_owned(rows, r, 0u64) ?? bsqlite.OwnedVal.Null) ?? 0i64
-        let skip: bool = for ex in excluded {
-            if ex == rowid {
-                break true
+    for rows in rows {
+        let r: u64 = 0
+        while r < rows.len() {
+            let rowid: i64 = owned_i64(cell_owned(rows, r, 0u64) ?? bsqlite.OwnedVal.Null) ?? 0i64
+            let skip: bool = for ex in excluded {
+                if ex == rowid {
+                    break true
+                }
+            } else {
+                false
             }
-        } else {
-            false
-        }
-        if skip {
+            if skip {
+                r += 1u64
+                continue
+            }
+            let coll: str = owned_text(cell_owned(rows, r, 1u64) ?? bsqlite.OwnedVal.Null) ?? ""
+            let path: str = owned_text(cell_owned(rows, r, 2u64) ?? bsqlite.OwnedVal.Null) ?? ""
+            let title: str = owned_text(cell_owned(rows, r, 3u64) ?? bsqlite.OwnedVal.Null) ?? ""
+            let hash: str = owned_text(cell_owned(rows, r, 4u64) ?? bsqlite.OwnedVal.Null) ?? ""
+            let modified_at: str = owned_text(cell_owned(rows, r, 5u64) ?? bsqlite.OwnedVal.Null) ?? ""
+            let body_len: i64 = owned_i64(cell_owned(rows, r, 6u64) ?? bsqlite.OwnedVal.Null) ?? 0i64
+            let gist: Option<str> = owned_text(cell_owned(rows, r, 7u64) ?? bsqlite.OwnedVal.Null)
+            let context: Option<str> = owned_text(cell_owned(rows, r, 8u64) ?? bsqlite.OwnedVal.Null)
+            let body: str = owned_text(cell_owned(rows, r, 9u64) ?? bsqlite.OwnedVal.Null) ?? ""
+            let filepath: str = "${coll}/${path}"
+            let columns: Vec<Vec<Vec<u8>>> = [
+                qmd.store_fts.tokenize(filepath),
+                qmd.store_fts.tokenize(title),
+                qmd.store_fts.tokenize(body),
+                qmd.store_fts.tokenize(context ?? ""),
+            ]
+            let mag: f64 = qmd.store_fts.bm25_magnitude(parsed.positive, columns, [10.0, 2.0, 1.0, 1.5], n_rows, avgdl, n_hits)
+            let score: f64 = qmd.search.normalize_bm25(mag)
+            let doc: qmd.document.Document = qmd.document.Document {
+                collection: coll,
+                path,
+                title,
+                hash,
+                modified_at,
+                body_len: if body_len < 0i64 { 0u64 } else { body_len.to_u64() },
+                body: .None,
+                gist,
+                context,
+            }
+            candidates.push(FtsCandidate {
+                rowid,
+                result: qmd.document.SearchResult { doc, score, source: .Fts, chunk_pos: .None },
+            })
             r += 1u64
-            continue
         }
-        let coll: str = owned_text(cell_owned(rows, r, 1u64) ?? bsqlite.OwnedVal.Null) ?? ""
-        let path: str = owned_text(cell_owned(rows, r, 2u64) ?? bsqlite.OwnedVal.Null) ?? ""
-        let title: str = owned_text(cell_owned(rows, r, 3u64) ?? bsqlite.OwnedVal.Null) ?? ""
-        let hash: str = owned_text(cell_owned(rows, r, 4u64) ?? bsqlite.OwnedVal.Null) ?? ""
-        let modified_at: str = owned_text(cell_owned(rows, r, 5u64) ?? bsqlite.OwnedVal.Null) ?? ""
-        let body_len: i64 = owned_i64(cell_owned(rows, r, 6u64) ?? bsqlite.OwnedVal.Null) ?? 0i64
-        let gist: Option<str> = owned_text(cell_owned(rows, r, 7u64) ?? bsqlite.OwnedVal.Null)
-        let context: Option<str> = owned_text(cell_owned(rows, r, 8u64) ?? bsqlite.OwnedVal.Null)
-        let body: str = owned_text(cell_owned(rows, r, 9u64) ?? bsqlite.OwnedVal.Null) ?? ""
-        let filepath: str = "${coll}/${path}"
-        let columns: Vec<Vec<Vec<u8>>> = [
-            qmd.store_fts.tokenize(filepath),
-            qmd.store_fts.tokenize(title),
-            qmd.store_fts.tokenize(body),
-            qmd.store_fts.tokenize(context ?? ""),
-        ]
-        let mag: f64 = qmd.store_fts.bm25_magnitude(parsed.positive, columns, [10.0, 2.0, 1.0, 1.5], n_rows, avgdl, n_hits)
-        let score: f64 = qmd.search.normalize_bm25(mag)
-        let doc: qmd.document.Document = qmd.document.Document {
-            collection: coll,
-            path,
-            title,
-            hash,
-            modified_at,
-            body_len: if body_len < 0i64 { 0u64 } else { body_len.to_u64() },
-            body: .None,
-            gist,
-            context,
-        }
-        candidates.push(FtsCandidate {
-            rowid,
-            result: qmd.document.SearchResult { doc, score, source: .Fts, chunk_pos: .None },
-        })
-        r += 1u64
     }
     candidates.sort_by({ (a: FtsCandidate, b: FtsCandidate) -> Ordering => {
         if a.result.score > b.result.score { .Less } else if a.result.score < b.result.score { .Greater } else if a.rowid < b.rowid { .Less } else if a.rowid > b.rowid { .Greater } else { .Equal }

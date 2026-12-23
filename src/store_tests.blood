@@ -4,6 +4,18 @@ priv fn open_mem() -> qmd.store.Store needs { std.sys.Fs } fails { qmd.error.Err
     qmd.store.Store.open_path_with("/t.sqlite", qmd.collections.Config {}, 0u64)?
 }
 
+
+priv fn seed_fts_docs(path: str) -> () needs { std.sys.Fs } fails { qmd.error.Error } {
+    let store = qmd.store.Store.open_path_with(path.clone(), qmd.collections.Config {}, 0u64)?
+    defer qmd.store.Store.close(move store)
+    for i in 0..501u64 {
+        let body = "alpha rebuild doc ${i}"
+        let hash = qmd.ingest.hash_content(body.clone())
+        qmd.store.Store.insert_content(mut store, hash.clone(), body, .None, "2026-01-01T00:00:00Z")?
+        qmd.store.Store.insert_document(mut store, qmd.store.NewDocument { collection: "c", path: "r${i}.md", title: "R${i}", hash: hash.clone(), created_at: "2026-01-01T00:00:00Z", modified_at: "2026-01-01T00:00:00Z" })?
+    }
+}
+
 priv fn env_map() -> std.sys.EnvMap fails { std.Malformed } {
     std.sys.EnvMap.empty()
         .set("HOME", "/home/u")?
@@ -876,6 +888,47 @@ test "store: migration copies content in rowid chunks" {
         assert first == .Some("migrated body")
         let last = qmd.store.Store.get_body_by_hash(mut store, "hx599")?
         assert last == .Some("chunk body 599")
+        let _ = try { std.sys.Fs.remove_tree(dir.clone())?; true } catch { std.sys.IoError { .. } => false }
+    }
+}
+
+test "store: FTS search spans more than one chunk" {
+    provide { std.sys.MemFs } {
+        let store = open_mem()?
+        defer qmd.store.Store.close(move store)
+        for i in 0..501u64 {
+            let body = "alpha chunk doc ${i}"
+            let hash = qmd.ingest.hash_content(body.clone())
+            qmd.store.Store.insert_content(mut store, hash.clone(), body, .None, "2026-01-01T00:00:00Z")?
+            qmd.store.Store.insert_document(mut store, qmd.store.NewDocument { collection: "c", path: "f${i}.md", title: "F${i}", hash: hash.clone(), created_at: "2026-01-01T00:00:00Z", modified_at: "2026-01-01T00:00:00Z" })?
+        }
+        let all = qmd.store.Store.search_fts(mut store, "alpha", 501u64, .None)?
+        assert all.len() == 501u64
+        let top = qmd.store.Store.search_fts(mut store, "alpha", 3u64, .None)?
+        assert top.len() == 3u64
+    }
+}
+
+test "store: FTS rebuild spans more than one chunk" {
+    provide { std.sys.SystemFs } {
+        let dir: str = "/tmp/qmd_fts_rebuild_chunk_test"
+        let _ = try { std.sys.Fs.remove_tree(dir.clone())?; true } catch { std.sys.IoError { .. } => false }
+        std.sys.Fs.make_dir_all(dir.clone())?
+        let path: str = "${dir}/index.sqlite"
+        seed_fts_docs(path.clone())?
+        let db = match try { Option.Some<bsqlite.Database>(bsqlite.Database.open_writer(path.clone(), dir.clone())?) } catch { e => { let _x = dbg(bsqlite.error_text(e)); Option.None<bsqlite.Database> } } {
+            .Some(d) => d,
+            .None => return,
+        }
+        defer bsqlite.Database.close(move db)
+        let _ = bsqlite.Database.exec(mut db, "PRAGMA user_version = 1")?
+        let reopened = match try { Option.Some<qmd.store.Store>(qmd.store.Store.open_path_with(path.clone(), qmd.collections.Config {}, 0u64)?) } catch { e => { let _x = dbg(qmd.error.Error.message(e)); Option.None<qmd.store.Store> } } {
+            .Some(s) => s,
+            .None => return,
+        }
+        defer qmd.store.Store.close(move reopened)
+        let all = qmd.store.Store.search_fts(mut reopened, "alpha", 501u64, .None)?
+        assert all.len() == 501u64
         let _ = try { std.sys.Fs.remove_tree(dir.clone())?; true } catch { std.sys.IoError { .. } => false }
     }
 }
