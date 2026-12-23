@@ -17,25 +17,33 @@ KV cache, sampler chain, detokenizer, and GGUF-backed `GenerationEngine`
 service layer, the engine facade (`qmd.engine`), the full `qmd` CLI (clap-
 compatible flags, help fixtures, errors, output formats, and exit codes), and
 the MCP stdio/HTTP server (`qmd mcp`, `qmd serve`) are ported and tested.
-Phase 5 hardened parity: clap parser edge cases (duplicate flags, combined
-short flags, inline `=` values, `--` terminator, dynamic usage for supplied
-options), collection-scan `.gitignore`/`.ignore`/`.git/info/exclude`
-filtering, the ingest deactivation cliff guard warning, a strict serde_json-
-compatible MCP request parser, axum-compatible HTTP routing/status/content
-type/JSON trailing handling, missing-embedding model errors for HTTP
-`qmd_query`/`qmd_vsearch`, FTS query errors for empty MCP searches, and two
-new `pkg/verify` models (CLI parsing/help dispatch and MCP request
-handling). The offline gates (`blood check`, `blood test`, `blood lint`,
+The MCP server is built on the `mcp` package (blood-mcp, pinned commit
+`c1156f21a7ea6545b9ad6497167c2f9b8931a1b5`): hand-written `mcp.Tools` layers
+for stdio (4 tools) and HTTP (7 tools), `mcp.serve_stdio`, Streamable HTTP
+`mcp.serve_http_with` with an `mcp.HttpRoutes` `/health` route, and
+serialized store access across blood-mcp's worker pool. Phase 5 hardened
+parity: clap parser edge cases (duplicate flags, combined short flags, inline
+`=` values, `--` terminator, dynamic usage for supplied options),
+collection-scan `.gitignore`/`.ignore`/`.git/info/exclude` filtering, the
+ingest deactivation cliff guard warning, missing-embedding model errors for
+HTTP `qmd_query`/`qmd_vsearch`, FTS5 query errors for empty/punctuation/raw MCP searches, and
+two `pkg/verify` models (CLI parsing/help dispatch and MCP dispatch/health
+routing). The offline gates (`blood check`, `blood test`, `blood lint`,
 `blood build`) are green; the expanded differential CLI/MCP test against the
-Rust `qmd` binary and the gated real-model parity test pass.
+Rust `qmd` binary and the gated real-model parity test pass. Protocol-level
+differences between blood-mcp's MCP 2025-11-25/2026-07-28 server and Rust
+qmd's minimal 2024-11-05 server are documented below.
 
 ## Requirements
 
 - Blood 0.0.19 (`export PATH="$HOME/.blood/bin:$PATH"`).
 - No other runtime dependencies. `pkg/yaml`, `pkg/verify`, `pkg/bsqlite`,
-  `pkg/fuzzy`, `pkg/http`, and `pkg/gguf` are resolved from the Blood package
-  registry (cached under `.blood/pkgs/`). `http` carries the network/process
-  caps and grants declared in `package.blood`.
+  `pkg/fuzzy`, `pkg/http`, `pkg/gguf`, and the `mcp` package (blood-mcp,
+  pinned Git dependency
+  `github:jamesward/blood-mcp@c1156f21a7ea6545b9ad6497167c2f9b8931a1b5`) are
+  resolved from the Blood package registry/Git (cached under `.blood/pkgs/`).
+  `http` and `mcp` carry the network/process caps and grants declared in
+  `package.blood`.
 - The engine-core tests run offline from committed fixtures under `fixtures/`.
   The cached GGUF models under `~/.cache/qmd/models/` are only needed to
   regenerate fixtures or run the gated real-model parity and benchmark tests
@@ -47,7 +55,7 @@ Rust `qmd` binary and the gated real-model parity test pass.
 export PATH="$HOME/.blood/bin:$PATH"
 
 blood check          # type/ownership/effect check
-blood test           # 451 tests (unit, property, fixture, model conformance, mutation, CLI/MCP)
+blood test           # 453 tests (unit, property, fixture, model conformance, mutation, CLI/MCP)
 blood lint src cli/src   # 0 warnings (advice only)
 blood build          # builds ./qmd
 ./qmd --version      # qmd 1.3.0
@@ -85,8 +93,8 @@ do not invent new behavior.
 | Path | Contents |
 | --- | --- |
 | `workspace.blood` | Workspace members: root library package and `cli`. |
-| `package.blood` | Root package `qmd` (library): deps `yaml`, `verify`, `bsqlite`, `fuzzy`; batches `qmd` and `tests`. |
-| `cli/package.blood` | Binary package `qmd_cli`, entry `qmd.main`, depends on root `qmd` via `.Path { path: ".." }`. |
+| `package.blood` | Root package `qmd` (library): deps `yaml`, `verify`, `bsqlite`, `fuzzy`, `http`, `gguf`, and `mcp` (blood-mcp Git dep pinned in `package.lock`); batches `qmd` and `tests`. |
+| `cli/package.blood` | Binary package `qmd_cli`, entry `qmd.main`, depends on root `qmd` via `.Path { path: ".." }` and `mcp`. |
 | `cli/src/main.blood` | `qmd.main` entry: provides host/HTTP layers, parses args, runs phase 1, and wires engine layers per command branch. |
 | `src/engine.blood` | Engine facade: `EmbedChoice`/`GenerateChoice`/`RerankChoice`, `EnginePlan`, model-name env overrides, availability checks, pure `plan`, remote drivers, `EmbedSource`/`GenerateSource`/`RerankSource`, `build_*_source`, `NoopTransport`, and `FacadeEmbedding`/`FacadeRerank`/`FacadeGeneration` layers. |
 | `src/cli/help.blood` | Generated clap-compatible help/usage/version text for all 41 command paths (`help_text`, `usage_line`, `usage_required`, `version_text`). |
@@ -94,8 +102,7 @@ do not invent new behavior.
 | `src/cli/commands.blood` | Store-backed CLI commands and output helpers: add, collections, remove, rename, context, reindex, get, multi-get, ls, cleanup, snapshot, status, doctor, sql; prints the ingest deactivation-guard warning. |
 | `src/cli/search_cmds.blood` | Search/vsearch/query/embed CLI flows: format/limit selection, request building, result printing, engine-free FTS phases, semantic/vector/query commands, deep notes, embed precheck/run. |
 | `src/cli/models_cmds.blood` | `pull` and `models setup/list/clean/pull` commands over `ModelManager`. |
-| `src/cli/json_strict.blood` | Strict JSON parser with serde_json-compatible syntax errors and byte offsets plus a flat node table for schema checks, duplicate detection and normalized node serialization. |
-| `src/cli/mcp.blood` | MCP JSON-RPC parsing (`McpRequest` schema parity, HTTP `Value` semantics), pretty payloads, stdio handler/loop, HTTP handler tool surface, `McpHttpApp` layer (axum-compatible `/health` GET/HEAD, `POST /`, 404/405 empty bodies + Allow, 415 content-type check, 400 parse errors, trailing-content tolerance), `run_http`, and `mcp stop`. |
+| `src/cli/mcp.blood` | MCP server on the `mcp` package (blood-mcp): `StdioTools` (4 tools) and `HttpTools` (7 tools) `mcp.Tools` layers, `McpEmbed` layers (`LocalMcpEmbed`, `RemoteMcpEmbed`, `NoopMcpEmbed`), `McpGate`/`SerialMcpGate` store serialization, `tool_class`, `run_tool`, pretty/compact payloads, `HealthRoutes` (`/health` GET/HEAD/405), `server`, `print_http_startup`, `bind_local`, and `mcp stop`. |
 | `src/cli/main.blood` | Phase-1 command dispatch, engine build helpers, engine-work enum, search/vsearch/query/embed runners, and error/note reporting. |
 | `src/lib.blood` | Facade: `VERSION`, `version`, `default_chunker`, virtual paths, `chunk_markdown`, `prepare_chunks`, `gist`, `title`, `format_search_results`, `model_specs`. |
 | `src/sha256.blood` | Pure SHA-256 (FIPS 180-4 vectors, streaming). |
@@ -149,8 +156,8 @@ do not invent new behavior.
 | `src/cli/commands_tests.blood` | Store-backed CLI command tests over MemFs/Stdio.Capture: add, collections, ls, status, get, multi-get, context, rename/remove, cleanup, snapshot, sql, reindex, doctor, and errors. |
 | `src/cli/search_cmds_tests.blood` | Search/vsearch/query/embed command tests with fake engines: formats, min-score, FTS phases, fallbacks, deep notes, embed precheck/run, and warnings. |
 | `src/cli/models_cmds_tests.blood` | Model command tests with `http.Client.Stub`: list/clean, existing skip, unknown model, streaming download, mirror fallback, all-mirror failure, pull/setup. |
-| `src/cli/mcp_tests.blood` | MCP tests: strict parse_call/parse_http_call, stdio handler/loop, HTTP handler tool surface, `McpHttpApp` health/HEAD/JSON-RPC/415/400/404/405, missing-model errors, and FTS query errors. |
-| `src/cli/differential_tests.blood` | Gated (`QMD_DIFF=1`) differential tests: CLI commands/help/parser/store cases, MCP stdio JSON-RPC corpus, and MCP HTTP routing/content-type/header/body cases compared against Rust `qmd` (curl required for HTTP). |
+| `src/cli/mcp_tests.blood` | MCP tests: stdio/HTTP tool lists (names, descriptions, schemas), tool calls and payloads, missing-model and FTS errors, `/health` GET/HEAD/405/404, stdio `serve_stdio` flow, and HTTP Streamable flow (initialize, session id, tools/list, all 7 tools, SSE on 2025-11-25, JSON on 2026-07-28). |
+| `src/cli/differential_tests.blood` | Gated (`QMD_DIFF=1`) differential tests: CLI commands/help/parser/store cases, MCP stdio semantic parity (tool lists, tool calls, errors, plus documented protocol differences), and MCP HTTP semantic parity (health, initialize, tools/list, all 7 tools, errors, plus documented wire differences) compared against Rust `qmd` (curl required for HTTP). |
 | `src/cli/real_model_tests.blood` | Gated (`QMD_PARITY_REAL=1`) end-to-end CLI tests with cached GGUF models: Blood behavior plus Rust parity on add, embed, status, search, vsearch, query, and deep search. |
 | `fixtures/` | Dequant reference blocks, `tiny.gguf`, tokenizer-only GGUFs and `llama-tokenize` corpora, `fixtures/embed/` (tiny EmbeddingGemma GGUF + reference vectors, real-model parity corpus), `fixtures/rerank/` (tiny BERT GGUF + reference logits, HF/llama.cpp parity corpus), and `fixtures/generate/` (tiny Qwen3 GGUFs + reference logits/greedy tokens, Rust llama.cpp query-expansion parity corpus). |
 | `src/verify/chunk_model.blood` | `pkg/verify` model of `SmartChunker` line chunking: state invariants, conformance SUT, broken SUTs. |
@@ -158,7 +165,7 @@ do not invent new behavior.
 | `src/verify/search_model.blood` | `pkg/verify` model of the hybrid search pipeline: expansion, list fusion, normalization, rerank, limit, ordering invariants, conformance SUT over `qmd.search`/`qmd.rerank`, broken SUTs. |
 | `src/verify/generate_model.blood` | `pkg/verify` model of the generation loop / KV cache state machine: cache length, context limit, EOG stop, sampler state invariants, conformance SUT over `qmd.sampler`/`qmd.generate_graph`/`qmd.tokenizer`, broken SUTs. |
 | `src/verify/cli_model.blood` | `pkg/verify` model of CLI parse/dispatch classes over 12 clap edge-case fixtures, conformance SUT over `qmd.cli.args.parse`, 9 planted-bug mutants and broken SUTs. |
-| `src/verify/mcp_model.blood` | `pkg/verify` model of MCP request parsing and stdio dispatch classes over 20 JSON-RPC fixtures, conformance SUT over `qmd.cli.mcp.parse_call` + dispatch classification, 14 planted-bug mutants and broken SUTs. |
+| `src/verify/mcp_model.blood` | `pkg/verify` model of blood-mcp tool dispatch classification and `/health` routing over 20 fixtures (stdio/HTTP tools, aliases, unknown tools, health GET/HEAD/POST/unknown), conformance SUT over `qmd.cli.mcp.tool_class` + `qmd.cli.mcp.health_reply`, 14 planted-bug mutants and 5 broken SUTs. |
 | `docs/gguf-inference-plan.md` | GGUF feasibility study: `pkg/gguf` scope, model inventory, dequant/tokenizer/graph/sampler plan, measured throughput, risks. |
 
 Each `src/*.blood` module has a sibling `*_tests.blood` (and
@@ -238,16 +245,14 @@ missing positional accepted, `--` misread, version ignored, `=` kept in short
 values, index override rejected) are caught by `verify.breaks`, broken SUTs
 prove conformance drift is caught, and the honest proof survives.
 
-`src/verify/mcp_model.blood` models MCP stdio request parsing and dispatch
-classes over 20 JSON-RPC fixtures (valid tools, initialize, array form, unknown
-method/tool, missing/null/array/number params, malformed args, missing
-jsonrpc/method, wrong method type, duplicate fields, trailing garbage,
-malformed brace, scalar root, short/long arrays). `McpSut` conforms the model
-to the real `qmd.cli.mcp.parse_call` plus the stdio dispatch classification;
-14 planted-bug mutants (accepted missing jsonrpc/duplicate field/trailing
-garbage/wrong root forms, null or wrong params treated as present/absent,
-unknown method/tool misrouted) are caught, broken SUTs prove conformance
-drift is caught, and the honest proof survives.
+`src/verify/mcp_model.blood` models blood-mcp tool dispatch classification
+and `/health` routing over 20 fixtures (stdio 4 tools + `qmd_get` alias +
+unknown `qmd_vsearch`/`nope`; HTTP 7 tools + `qmd_get` alias + unknown
+`nope`; health GET/HEAD/POST/unknown). `McpSut` conforms the model to the
+real `qmd.cli.mcp.tool_class` and `qmd.cli.mcp.health_reply`; 14 planted-bug
+mutants (wrong stdio/HTTP tool classes, HTTP-only tools exposed on stdio,
+alias misrouted, health method misrouted) are caught, five broken SUTs prove
+conformance drift is caught, and the honest proof survives.
 
 `src/verify/chunk_model_tests.blood` contains 11 model tests,
 `src/verify/store_model_tests.blood` contains 15,
@@ -556,12 +561,20 @@ and tested in pure Blood:
   by `scripts/gen_cli_help.py` into `src/cli/help.blood` and checked by
   `src/cli/help_tests.blood`. Search/vsearch/query run an engine-free FTS
   phase first; GGUF models load only for semantic/deep/embed paths.
-- **MCP** (`src/cli/mcp.blood`): stdio JSON-RPC (`qmd mcp`, `qmd serve`) and
-  HTTP (`qmd mcp --http [--port N] [--daemon]`, `GET /health`, `POST /`).
-  Stdio exposes `qmd_search`, `qmd_get_file`, `qmd_collections`, `qmd_status`;
-  HTTP adds `qmd_vsearch`, `qmd_multi_get`, and `qmd_query`. Response key
-  order matches serde_json's sorted maps (HTTP) and struct field order
-  (stdio).
+- **MCP** (`src/cli/mcp.blood`): built on the `mcp` package (blood-mcp,
+  pinned commit `c1156f21a7ea6545b9ad6497167c2f9b8931a1b5`). Stdio
+  (`qmd mcp`, `qmd serve`) uses `mcp.serve_stdio` with a `StdioTools` layer
+  exposing `qmd_search`, `qmd_get_file`, `qmd_collections`, `qmd_status`;
+  HTTP (`qmd mcp --http [--port N] [--daemon]`) uses `mcp.serve_http_with`
+  with an `HttpTools` layer exposing `qmd_search`, `qmd_vsearch`,
+  `qmd_get_file`, `qmd_collections`, `qmd_multi_get`, `qmd_status`,
+  `qmd_query`, plus an `mcp.HttpRoutes` `/health` route (GET/HEAD 200,
+  other methods 405 `Allow: GET,HEAD`). `McpEmbed` layers provide local
+  GGUF, remote, or noop query embeddings; `McpGate`/`SerialMcpGate`
+  serialize store access across blood-mcp's worker pool because bsqlite
+  holds an exclusive file lease per connection. Tool payload text matches
+  Rust qmd; `qmd_get_file` file/title, HTTP `qmd_collections` collections,
+  and HTTP `qmd_status` fields are delivered in `structuredContent`.
 - **Models** (`src/cli/models_cmds.blood`, `src/models/manager.blood`):
   `pull`/`models setup` stream downloads over `http.Client` to a `.tmp`
   sibling and rename into place, trying `hf-mirror.com` then
@@ -603,35 +616,28 @@ runs, then fixed the real behavior gaps it found:
   `ingest_collection_note` reproduces Rust's cliff-guard warning text when a
   scan yields zero files or would deactivate more than 25% of active docs,
   printed by `add` and `reindex` unless `--prune` forces it.
-- **Strict MCP JSON parsing** (`src/cli/json_strict.blood`, `src/cli/mcp.blood`):
-  serde_json-compatible syntax errors with line/column, `McpRequest` struct
-  validation (required `jsonrpc`/`method` strings, duplicate fields, array
-  form length/type/trailing rules), HTTP generic-JSON semantics (any JSON
-  value; params presence includes `null`; trailing content ignored like
-  axum's extractor), and exact parse-error propagation for stdio
-  (`Parse error: ...`) and HTTP (`Failed to parse the request body as JSON:
-  ...`).
-- **MCP HTTP parity** (`src/cli/mcp.blood`, `cli/src/main.blood`): manual
-  axum-like routing for `/health` (GET/HEAD) and `/` (POST); empty 404/405
-  responses with `Allow: GET,HEAD` / `Allow: POST`; JSON content-type
-  enforcement (415, accepting `application/json` and `application/*+json`);
-  empty/invalid body 400; missing-embedding model errors for
-  `qmd_query`/`qmd_vsearch` (`model: model not found: <path>`); and FTS5
-  syntax errors for empty/whitespace/punctuation MCP search queries.
+- **MCP on blood-mcp** (`src/cli/mcp.blood`, `cli/src/main.blood`): replaced
+  the hand-written JSON-RPC parser/handlers (`src/cli/json_strict.blood`
+  removed) with blood-mcp's `mcp.Server`/`mcp.Tools`/`mcp.HttpRoutes`.
+  Tool names, descriptions, input schemas, payload text, and tool-level
+  errors match Rust qmd; missing-embedding model errors for HTTP
+  `qmd_query`/`qmd_vsearch` and FTS5 syntax errors for empty/punctuation
+  searches are preserved. Protocol-level differences vs Rust qmd's minimal
+  2024-11-05 server are listed under "Remaining documented divergences".
 - **Verification hardening**: two new `pkg/verify` models with conformance
   SUTs, broken SUTs, planted-bug mutation checks, and honest `Survives`
   checks — `cli_model` (12 fixtures, 9 mutants, 15 tests) and `mcp_model`
-  (20 fixtures, 14 mutants, 21 tests) — on top of the existing chunk, store,
-  search, and generate models. `blood-lint.json`'s `unwired_export` allowance
+  (20 fixtures, 14 mutants, 5 broken SUTs, 21 tests, pure dispatch/health
+  model) — on top of the existing chunk, store, search, and generate models. `blood-lint.json`'s `unwired_export` allowance
   was audited: removing it surfaces 169 warnings across ported pure helpers,
   public library/CLI parity APIs, and benchmark/legacy v1 surfaces that tests
   exercise directly, so the allowance stays with that rationale.
-- **Differential coverage** (`src/cli/differential_tests.blood`): expanded to
-  three `QMD_DIFF=1` tests — 105 CLI help/version/parser/store/flow cases, a
-  MCP stdio JSON-RPC corpus (valid tools, errors, malformed lines, array
-  form, duplicates, trailing garbage), and MCP HTTP requests (health, HEAD,
-  404/405 + Allow, 415/400, trailing JSON, tool calls, missing-embedding
-  errors) through a generated shell/curl probe.
+- **Differential coverage** (`src/cli/differential_tests.blood`): three
+  `QMD_DIFF=1` tests — 105 CLI help/version/parser/store/flow cases, MCP
+  stdio semantic parity (tool lists, all 4 tools, errors, plus documented
+  protocol differences), and MCP HTTP semantic parity (health, initialize,
+  tools/list, all 7 tools, errors, plus documented wire differences) through
+  a generated shell/curl probe.
 - **Real-model audit** (`src/cli/real_model_tests.blood`): added a gated
   Rust-parity test over add/embed/status/search/vsearch/query/`--deep`; the
   measured audit found exact stdout/stderr parity on add, embed, status,
@@ -650,10 +656,38 @@ runs, then fixed the real behavior gaps it found:
 - Snapshot size/layout differs (`80.0 KB` vs `72.0 KB`).
 - Last-digit float score formatting can differ
   (`1.6923048284072134e-6` vs `...37e-6`).
-- MCP HTTP 404/405 empty responses carry `Content-Type: text/plain;
-  charset=utf-8` from `pkg/http`'s response writer where axum sends no
-  content-type header; status, empty body, and `Allow` match. HEAD `/health`
-  has the same status/content-type with a zero content-length.
+- **MCP protocol envelope** (blood-mcp vs Rust qmd's minimal server):
+  - blood-mcp implements MCP 2025-11-25 (and 2026-07-28) while Rust qmd
+    answers 2024-11-05; `initialize` requires a `protocolVersion` param,
+    capabilities include `logging` and `tools.listChanged:false`, and
+    `serverInfo` matches (`qmd` 1.3.0).
+  - Stdio notifications (no `id`) get no response; `notifications/initialized`
+    with an `id` is an unknown method (`-32601 method not found`). Rust
+    replies to every line, including notifications.
+  - JSON-RPC error codes/messages differ for malformed requests: missing
+    params (`-32600 Missing params` vs `-32602 missing string param "name"`),
+    non-object params/arguments, array-form requests, duplicate fields,
+    trailing content, and parse-error text (`Parse error: ...` vs
+    `parse error: ...`). Unknown methods use `Unknown method: X` vs
+    `method not found: X`. Tool-level errors (unknown tool, missing document,
+    FTS syntax, missing embedding model) match in code and message.
+  - HTTP is Streamable HTTP: `Accept: application/json, text/event-stream`
+    and `Content-Type: application/json` are required; `initialize` returns
+    `Mcp-Session-Id` and later requests must send it; `tools/call` returns
+    SSE on 2025-11-25 and JSON (`resultType: complete`) on 2026-07-28.
+    Rust qmd is stateless plain JSON-RPC over POST.
+  - HTTP non-JSON-RPC responses differ: `GET /` is 406 (`Accept must list
+    text/event-stream`) vs 405 `Allow: POST`; 404 body is `not found` vs
+    empty; 405 `Allow` is `GET, POST, DELETE` vs `POST`; 415/400 return
+    JSON-RPC error bodies vs plain text; trailing JSON is rejected (400) vs
+    ignored (200). `/health` GET/HEAD/405 and the startup banner match.
+  - Tool result envelopes: blood-mcp returns `content` plus
+    `structuredContent`; Rust HTTP returns top-level `file`/`title` for
+    `qmd_get_file`, top-level `collections` for `qmd_collections`, and
+    top-level status fields for `qmd_status` (and Rust stdio returns
+    top-level `file`/`title`). Payload text and field values match.
+  - blood-mcp's stdio worker pool may answer requests out of order; clients
+    correlate by `id`.
 - Embedding/vector scores differ slightly (~1e-4) from Rust's llama.cpp path;
   query/deep rerank scores use the pure BERT cls-head path and can diverge
   numerically while file ordering matches the audit corpus.
@@ -844,11 +878,12 @@ runs, then fixed the real behavior gaps it found:
 - **Phase 5 parity audit (done)**: differential coverage now spans CLI
   help/parser/store flows, MCP stdio, and MCP HTTP, and the gated real-model
   test compares Blood against Rust on add/embed/status/search/vsearch/query/
-  deep. Remaining non-blocking divergences are listed in the Phase 5 section
-  (SQL error detail, snapshot size, float last digit, empty HTTP 404/405
-  content-type header, small embedding/rerank score differences, glob order,
-  pull error text, global git excludes). The root `qmd` package is a library;
-  `verify` is a regular dependency so `src/verify/` stays loadable.
+  deep. The MCP server runs on blood-mcp with hand-written `mcp.Tools`
+  layers; protocol-level differences are listed in the Phase 5 section
+  (alongside SQL error detail, snapshot size, float last digit, small
+  embedding/rerank score differences, glob order, pull error text, and
+  global git excludes). The root `qmd` package is a library; `verify` is a
+  regular dependency so `src/verify/` stays loadable.
 
 ## License
 

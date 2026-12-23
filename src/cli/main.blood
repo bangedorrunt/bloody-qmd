@@ -38,6 +38,15 @@ pub enum EngineWork {
         daemon: bool
         db_path: str
         index: str
+        cfg: qmd.collections.Config
+        home: Option<str>
+        busy_ms: u64
+    }
+    McpStdio {
+        db_path: str
+        index: str
+        cfg: qmd.collections.Config
+        home: Option<str>
         busy_ms: u64
     }
 }
@@ -282,6 +291,32 @@ pub fn run_phase1(
         .Some(v) => v.clone(),
         .None => "index",
     }
+    if path == "mcp" && !qmd.cli.args.has(p, "http") {
+        let stdio_store: qmd.store.Store = match try { qmd.store.Store.with_index(index.clone())? } {
+            .Ok(s) => s,
+            .Err(e) => fail qmd.error.Error.Context("failed to open index '${index}': ${qmd.error.Error.message(e)}"),
+        }
+        let db_path: str = qmd.store.Store.db_path(stdio_store)
+        let cfg_mgr: qmd.collections.ConfigManager = qmd.store.Store.config(stdio_store)
+        let cfg: qmd.collections.Config = qmd.store.Store.config_snapshot(stdio_store)
+        let home: Option<str> = qmd.config.home_dir()
+        let busy_ms: u64 = qmd.store.busy_timeout_from_env()
+        qmd.store.Store.close(move stdio_store)
+        return .McpStdio { db_path, index: cfg_mgr.index_name.clone(), cfg, home, busy_ms }
+    }
+    if path == "serve" {
+        let stdio_store: qmd.store.Store = match try { qmd.store.Store.with_index(index.clone())? } {
+            .Ok(s) => s,
+            .Err(e) => fail qmd.error.Error.Context("failed to open index '${index}': ${qmd.error.Error.message(e)}"),
+        }
+        let db_path: str = qmd.store.Store.db_path(stdio_store)
+        let cfg_mgr: qmd.collections.ConfigManager = qmd.store.Store.config(stdio_store)
+        let cfg: qmd.collections.Config = qmd.store.Store.config_snapshot(stdio_store)
+        let home: Option<str> = qmd.config.home_dir()
+        let busy_ms: u64 = qmd.store.busy_timeout_from_env()
+        qmd.store.Store.close(move stdio_store)
+        return .McpStdio { db_path, index: cfg_mgr.index_name.clone(), cfg, home, busy_ms }
+    }
     let store: qmd.store.Store = match try { qmd.store.Store.with_index(index)? } {
         .Ok(s) => s,
         .Err(e) => fail qmd.error.Error.Context("failed to open index '${index}': ${qmd.error.Error.message(e)}"),
@@ -487,19 +522,13 @@ pub fn run_phase1(
         return .None
     }
     if path == "mcp" {
-        if qmd.cli.args.has(p, "http") {
-            let port: u16 = parse_u16_opt(qmd.cli.args.value(p, "port")) ?? 8181u16
-            let daemon: bool = qmd.cli.args.has(p, "daemon")
-            let db_path: str = qmd.store.Store.db_path(store)
-            let busy_ms: u64 = qmd.store.busy_timeout_from_env()
-            return .McpHttp { port, daemon, db_path, index: index.clone(), busy_ms }
-        }
-        qmd.cli.mcp.run_stdio(mut store)?
-        return .None
-    }
-    if path == "serve" {
-        qmd.cli.mcp.run_stdio(mut store)?
-        return .None
+        let port: u16 = parse_u16_opt(qmd.cli.args.value(p, "port")) ?? 8181u16
+        let daemon: bool = qmd.cli.args.has(p, "daemon")
+        let db_path: str = qmd.store.Store.db_path(store)
+        let cfg: qmd.collections.Config = qmd.store.Store.config_snapshot(store)
+        let home: Option<str> = qmd.config.home_dir()
+        let busy_ms: u64 = qmd.store.busy_timeout_from_env()
+        return .McpHttp { port, daemon, db_path, index: index.clone(), cfg, home, busy_ms }
     }
     fail qmd.error.Error.Context("unknown command: ${path}")
 }

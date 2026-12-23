@@ -251,6 +251,336 @@ test "cli differential: commands match Rust qmd (QMD_DIFF=1)" {
     }
 }
 
+// ─── JSON semantic comparison helpers ───────────────────────────────────────
+
+priv fn json_field(v: std.json.Value, key: str) -> std.json.Value {
+    match v.get_view(key) {
+        .Some(x) => x.to_owned(),
+        .None => std.json.Value.Null,
+    }
+}
+
+priv fn json_str_field(v: std.json.Value, key: str) -> str {
+    json_field(v, key).as_str() ?? ""
+}
+
+priv fn json_u64_field(v: std.json.Value, key: str) -> u64 {
+    json_field(v, key).as_u64() ?? 0u64
+}
+
+priv fn json_bool_field(v: std.json.Value, key: str) -> bool {
+    json_field(v, key).as_bool() ?? false
+}
+
+priv fn json_f64_field(v: std.json.Value, key: str) -> f64 {
+    json_field(v, key).as_f64() ?? 0.0f64
+}
+
+priv fn json_key_index(keys: buf<str>, key: str) -> Option<u64> {
+    for i in 0..keys.len() {
+        if keys[i] == key {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+priv fn json_eq(a: std.json.Value, b: std.json.Value) -> bool {
+    match (a, b) {
+        (std.json.Value.Null, std.json.Value.Null) => true,
+        (std.json.Value.Bool { value: x }, std.json.Value.Bool { value: y }) => x == y,
+        (std.json.Value.Number { value: x }, std.json.Value.Number { value: y }) => x.text == y.text,
+        (std.json.Value.Str { value: x }, std.json.Value.Str { value: y }) => x == y,
+        (std.json.Value.List { items: xs }, std.json.Value.List { items: ys }) => {
+            if xs.len() != ys.len() {
+                return false
+            }
+            for i in 0..xs.len() {
+                if !json_eq(xs[i].clone(), ys[i].clone()) {
+                    return false
+                }
+            }
+            true
+        },
+        (std.json.Value.Object { keys: ak, values: av }, std.json.Value.Object { keys: bk, values: bv }) => {
+            if ak.len() != bk.len() {
+                return false
+            }
+            for i in 0..ak.len() {
+                let key: str = ak[i].clone()
+                match json_key_index(bk, key) {
+                    .Some(j) => {
+                        if !json_eq(av[i].clone(), bv[j].clone()) {
+                            return false
+                        }
+                    },
+                    .None => return false,
+                }
+            }
+            true
+        },
+        _ => false,
+    }
+}
+
+priv fn response_for_id(lines: Vec<str>, id: u64) -> Option<std.json.Value> {
+    for line in lines {
+        let v: std.json.Value = std.json.Value.parse(line.clone()) ?? std.json.Value.Null
+        let rid: std.json.Value = json_field(v.clone(), "id")
+        match rid.as_u64() {
+            .Some(n) => {
+                if n == id {
+                    return .Some(v)
+                }
+            },
+            .None => (),
+        }
+    }
+    .None
+}
+
+priv fn has_error(lines: Vec<str>, code: i64, needle: str) -> bool {
+    for line in lines {
+        let v: std.json.Value = std.json.Value.parse(line.clone()) ?? std.json.Value.Null
+        let err: std.json.Value = json_field(v, "error")
+        let c: i64 = json_field(err.clone(), "code").as_i64() ?? 0i64
+        let msg: str = json_str_field(err, "message")
+        if c == code && msg.contains(needle) {
+            return true
+        }
+    }
+    false
+}
+
+priv fn content_text(result: std.json.Value) -> str {
+    let content: std.json.Value = json_field(result, "content")
+    let first: std.json.Value = match content.at_view(0) {
+        .Some(x) => x.to_owned(),
+        .None => std.json.Value.Null,
+    }
+    json_str_field(first, "text")
+}
+
+priv fn check_ok(res: Result<(), str>) {
+    match res {
+        .Ok(_) => (),
+        .Err(msg) => {
+            dbg(msg.clone())
+            assert false
+        },
+    }
+}
+
+priv fn compare_tool_lists(r_result: std.json.Value, b_result: std.json.Value) -> Result<(), str> {
+    let rt: std.json.Value = json_field(r_result, "tools")
+    let bt: std.json.Value = json_field(b_result, "tools")
+    if rt.len() != bt.len() {
+        return .Err("tool count ${rt.len()} vs ${bt.len()}")
+    }
+    for i in 0..rt.len() {
+        let rtool: std.json.Value = match rt.at_view(i) {
+            .Some(x) => x.to_owned(),
+            .None => std.json.Value.Null,
+        }
+        let name: str = json_str_field(rtool.clone(), "name")
+        let found: Option<std.json.Value> = .None
+        for j in 0..bt.len() {
+            let btool: std.json.Value = match bt.at_view(j) {
+                .Some(x) => x.to_owned(),
+                .None => std.json.Value.Null,
+            }
+            if json_str_field(btool.clone(), "name") == name {
+                found = .Some(btool)
+                break
+            }
+        }
+        match found {
+            .None => return .Err("missing tool ${name}"),
+            .Some(btool) => {
+                if json_str_field(rtool.clone(), "description") != json_str_field(btool.clone(), "description") {
+                    return .Err("description mismatch for ${name}")
+                }
+                if !json_eq(json_field(rtool.clone(), "inputSchema"), json_field(btool.clone(), "inputSchema")) {
+                    return .Err("inputSchema mismatch for ${name}")
+                }
+            },
+        }
+    }
+    .Ok(())
+}
+
+priv fn compare_search_items(r_text: str, b_text: str, include_context: bool) -> Result<(), str> {
+    let rv: std.json.Value = std.json.Value.parse(r_text) ?? std.json.Value.Null
+    let bv: std.json.Value = std.json.Value.parse(b_text) ?? std.json.Value.Null
+    if rv.len() != bv.len() {
+        return .Err("search item count ${rv.len()} vs ${bv.len()}")
+    }
+    for i in 0..rv.len() {
+        let ri: std.json.Value = match rv.at_view(i) {
+            .Some(x) => x.to_owned(),
+            .None => std.json.Value.Null,
+        }
+        let bi: std.json.Value = match bv.at_view(i) {
+            .Some(x) => x.to_owned(),
+            .None => std.json.Value.Null,
+        }
+        if json_str_field(ri.clone(), "docid") != json_str_field(bi.clone(), "docid") {
+            return .Err("search docid mismatch at ${i}")
+        }
+        if json_str_field(ri.clone(), "file") != json_str_field(bi.clone(), "file") {
+            return .Err("search file mismatch at ${i}")
+        }
+        if json_str_field(ri.clone(), "title") != json_str_field(bi.clone(), "title") {
+            return .Err("search title mismatch at ${i}")
+        }
+        if include_context {
+            if !json_eq(json_field(ri.clone(), "context"), json_field(bi.clone(), "context")) {
+                return .Err("search context mismatch at ${i}")
+            }
+        }
+        let rs: f64 = json_f64_field(ri, "score")
+        let bs: f64 = json_f64_field(bi, "score")
+        let diff: f64 = std.f64.abs(rs - bs)
+        let scale: f64 = std.f64.abs(rs) + std.f64.abs(bs) + 1.0f64
+        if diff > 1e-6f64 * scale {
+            return .Err("search score mismatch at ${i}: ${rs} vs ${bs}")
+        }
+    }
+    .Ok(())
+}
+
+priv fn compare_multi_get_items(r_text: str, b_text: str) -> Result<(), str> {
+    let rv: std.json.Value = std.json.Value.parse(r_text) ?? std.json.Value.Null
+    let bv: std.json.Value = std.json.Value.parse(b_text) ?? std.json.Value.Null
+    if rv.len() != bv.len() {
+        return .Err("multi_get item count ${rv.len()} vs ${bv.len()}")
+    }
+    for i in 0..rv.len() {
+        let ri: std.json.Value = match rv.at_view(i) {
+            .Some(x) => x.to_owned(),
+            .None => std.json.Value.Null,
+        }
+        let file: str = json_str_field(ri.clone(), "file")
+        let found: Option<std.json.Value> = .None
+        for j in 0..bv.len() {
+            let bj: std.json.Value = match bv.at_view(j) {
+                .Some(x) => x.to_owned(),
+                .None => std.json.Value.Null,
+            }
+            if json_str_field(bj.clone(), "file") == file {
+                found = .Some(bj)
+                break
+            }
+        }
+        match found {
+            .None => return .Err("multi_get missing file ${file}"),
+            .Some(bi) => {
+                if json_str_field(ri.clone(), "title") != json_str_field(bi.clone(), "title") {
+                    return .Err("multi_get title mismatch for ${file}")
+                }
+                if json_str_field(ri.clone(), "body") != json_str_field(bi.clone(), "body") {
+                    return .Err("multi_get body mismatch for ${file}")
+                }
+            },
+        }
+    }
+    .Ok(())
+}
+
+priv fn compare_collections_items(r_items: std.json.Value, b_items: std.json.Value, with_last_modified: bool) -> Result<(), str> {
+    if r_items.len() != b_items.len() {
+        return .Err("collections count ${r_items.len()} vs ${b_items.len()}")
+    }
+    for i in 0..r_items.len() {
+        let ri: std.json.Value = match r_items.at_view(i) {
+            .Some(x) => x.to_owned(),
+            .None => std.json.Value.Null,
+        }
+        let bi: std.json.Value = match b_items.at_view(i) {
+            .Some(x) => x.to_owned(),
+            .None => std.json.Value.Null,
+        }
+        if json_str_field(ri.clone(), "name") != json_str_field(bi.clone(), "name") {
+            return .Err("collection name mismatch at ${i}")
+        }
+        if json_str_field(ri.clone(), "path") != json_str_field(bi.clone(), "path") {
+            return .Err("collection path mismatch at ${i}")
+        }
+        if json_u64_field(ri.clone(), "docs") != json_u64_field(bi.clone(), "docs") {
+            return .Err("collection docs mismatch at ${i}")
+        }
+        if with_last_modified {
+            if json_str_field(ri.clone(), "last_modified") != json_str_field(bi.clone(), "last_modified") {
+                return .Err("collection last_modified mismatch at ${i}")
+            }
+        }
+    }
+    .Ok(())
+}
+
+priv fn compare_status_fields(r_status: std.json.Value, b_status: std.json.Value) -> Result<(), str> {
+    if json_u64_field(r_status.clone(), "total_docs") != json_u64_field(b_status.clone(), "total_docs") {
+        return .Err("status total_docs mismatch")
+    }
+    if json_u64_field(r_status.clone(), "needs_embedding") != json_u64_field(b_status.clone(), "needs_embedding") {
+        return .Err("status needs_embedding mismatch")
+    }
+    if json_bool_field(r_status.clone(), "has_vectors") != json_bool_field(b_status.clone(), "has_vectors") {
+        return .Err("status has_vectors mismatch")
+    }
+    if json_bool_field(r_status, "is_healthy") != json_bool_field(b_status, "is_healthy") {
+        return .Err("status is_healthy mismatch")
+    }
+    .Ok(())
+}
+
+priv fn has_server_line(lines: Vec<str>, needle: str) -> bool {
+    for line in lines {
+        if line.starts_with("SERVER|") && line.contains(needle) {
+            return true
+        }
+    }
+    false
+}
+
+priv fn http_field(lines: Vec<str>, name: str, idx: u64) -> str {
+    for line in lines {
+        let parts: Vec<str> = line.split("|")
+        if parts.len() > idx && parts[0] == name {
+            return parts[idx].clone()
+        }
+    }
+    ""
+}
+
+priv fn http_status(lines: Vec<str>, name: str) -> u16 {
+    std.num.parse_u16(http_field(lines, name, 1u64)) ?? 0u16
+}
+
+priv fn http_ct(lines: Vec<str>, name: str) -> str {
+    http_field(lines, name, 2u64)
+}
+
+priv fn http_allow(lines: Vec<str>, name: str) -> str {
+    http_field(lines, name, 3u64)
+}
+
+priv fn http_body(lines: Vec<str>, name: str) -> str {
+    http_field(lines, name, 4u64)
+}
+
+priv fn http_json(lines: Vec<str>, name: str) -> std.json.Value {
+    std.json.Value.parse(http_body(lines, name)) ?? std.json.Value.Null
+}
+
+priv fn http_result(lines: Vec<str>, name: str) -> std.json.Value {
+    json_field(http_json(lines, name), "result")
+}
+
+priv fn http_error(lines: Vec<str>, name: str) -> std.json.Value {
+    json_field(http_json(lines, name), "error")
+}
+
 test "cli differential: MCP stdio matches Rust qmd (QMD_DIFF=1)" {
     provide { std.sys.Host } {
         let gate: Option<str> = std.sys.Env.var("QMD_DIFF")
@@ -297,28 +627,30 @@ test "cli differential: MCP stdio matches Rust qmd (QMD_DIFF=1)" {
             let add_args: Vec<str> = ["collection", "add", notes, "--name", "c", "--mask", "**/*.md"]
             let _ = run_bin(ref_bin, add_args.clone(), ref_env.clone())?
             let _ = run_bin(blood_bin, add_args.clone(), blood_env.clone())?
-            let input: str = r##"{"jsonrpc":"2.0","id":1,"method":"initialize"}
+            let input: str = r##"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-11-25","capabilities":{},"clientInfo":{"name":"test","version":"1"}}}
 {"jsonrpc":"2.0","id":2,"method":"tools/list"}
-{"jsonrpc":"2.0","id":3,"method":"notifications/initialized"}
-{"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"qmd_search","arguments":{"query":"zzzz"}}}
-{"jsonrpc":"2.0","id":5,"method":"tools/call","params":{"name":"qmd_search","arguments":{"query":""}}}
-{"jsonrpc":"2.0","id":6,"method":"tools/call","params":{"name":"qmd_get_file","arguments":{"docid":"#e17b32"}}}
-{"jsonrpc":"2.0","id":7,"method":"tools/call","params":{"name":"qmd_collections","arguments":{}}}
-{"jsonrpc":"2.0","id":8,"method":"tools/call","params":{"name":"qmd_status","arguments":{}}}
-{"jsonrpc":"2.0","id":9,"method":"tools/call","params":{"name":"qmd_vsearch","arguments":{"query":"x"}}}
-{"jsonrpc":"2.0","id":10,"method":"tools/call"}
-{"jsonrpc":"2.0","id":11,"method":"tools/call","params":null}
-{"jsonrpc":"2.0","id":12,"method":"tools/call","params":[]}
-{"jsonrpc":"2.0","id":13,"method":"tools/call","params":{"name":"qmd_search","arguments":"x"}}
-{"jsonrpc":"2.0","id":14,"method":"nope"}
-{"jsonrpc":"2.0","method":"tools/list"}
-{"jsonrpc":"2.0","id":"abc","method":"tools/list"}
-{"jsonrpc":"2.0","id":15,"method":"tools/list"
-{"id":16,"method":"tools/list"}
-{"jsonrpc":"2.0","method":17}
-{"jsonrpc":"2.0","id":18,"method":"tools/list"} trailing
-["2.0",19,"tools/list"]
-{"jsonrpc":"2.0","id":20,"method":"tools/list","method":"tools/list"}
+{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"qmd_search","arguments":{"query":"zzzz"}}}
+{"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"qmd_search","arguments":{"query":""}}}
+{"jsonrpc":"2.0","id":5,"method":"tools/call","params":{"name":"qmd_get_file","arguments":{"docid":"#e17b32"}}}
+{"jsonrpc":"2.0","id":6,"method":"tools/call","params":{"name":"qmd_collections","arguments":{}}}
+{"jsonrpc":"2.0","id":7,"method":"tools/call","params":{"name":"qmd_status","arguments":{}}}
+{"jsonrpc":"2.0","id":8,"method":"tools/call","params":{"name":"qmd_vsearch","arguments":{"query":"x"}}}
+{"jsonrpc":"2.0","id":9,"method":"tools/call","params":{"name":"qmd_get_file","arguments":{"docid":"nope"}}}
+{"jsonrpc":"2.0","id":10,"method":"tools/call","params":{"name":"qmd_search","arguments":{"query":"alpha"}}}
+{"jsonrpc":"2.0","id":11,"method":"tools/call","params":{"name":"qmd_get_file","arguments":{"docid":"c/a.md"}}}
+{"jsonrpc":"2.0","id":12,"method":"tools/call","params":{"name":"qmd_search","arguments":{"query":"alpha","collection":"c","limit":5}}}
+{"jsonrpc":"2.0","id":13,"method":"tools/call","params":{"name":"qmd_search","arguments":{"query":"alpha","collection":"missing"}}}
+{"jsonrpc":"2.0","id":14,"method":"tools/call","params":{"name":"qmd_get_file","arguments":{"docid":""}}}
+{"jsonrpc":"2.0","id":15,"method":"tools/call","params":{"name":"qmd_search"}}
+{"jsonrpc":"2.0","id":16,"method":"tools/call","params":{"name":"nope","arguments":{}}}
+{"jsonrpc":"2.0","id":17,"method":"tools/call","params":{"name":"qmd_search","arguments":{"query":"!!!"}}}
+{"jsonrpc":"2.0","id":18,"method":"tools/call","params":{"name":"qmd_search","arguments":{"query":"-foo"}}}
+{"jsonrpc":"2.0","id":19,"method":"tools/call","params":{"name":"qmd_search","arguments":{"query":"("}}}
+{"jsonrpc":"2.0","id":20,"method":"tools/call","params":{"name":"qmd_search","arguments":{"query":"*"}}}
+{"jsonrpc":"2.0","id":21,"method":"tools/call","params":{"name":"qmd_search","arguments":{"query":"\"\""}}}
+{"jsonrpc":"2.0","id":22,"method":"tools/call","params":{"name":"qmd_search","arguments":{"query":"\""}}}
+{"jsonrpc":"2.0","id":23,"method":"tools/call","params":{"name":"qmd_search","arguments":{"query":"-foo.bar"}}}
+{"jsonrpc":"2.0","id":24,"method":"tools/call","params":{"name":"qmd_search","arguments":{"query":"--"}}}
 "##
             let input_path: str = "${base}/mcp-in.jsonl"
             std.sys.write_text(input_path.clone(), input)?
@@ -326,16 +658,259 @@ test "cli differential: MCP stdio matches Rust qmd (QMD_DIFF=1)" {
             let b: std.sys.Output = run_stdin_script(blood_bin, [], blood_env, input_path)?
             let rc: i32 = exit_code(r)
             let bc: i32 = exit_code(b)
-            let r_out: str = normalize(r.stdout, ref_xdg)
-            let b_out: str = normalize(b.stdout, blood_xdg)
-            assert b_out.lines().len() == 22u64
-            assert b_out.contains("\"id\":19")
-            assert b_out.contains("Parse error:")
-            if rc != bc || r_out != b_out {
-                let msg: str = "MCP stdio mismatch: exit ${rc} vs ${bc}\n--- rust stdout ---\n${r_out}\n--- blood stdout ---\n${b_out}\n--- rust stderr ---\n${r.stderr}\n--- blood stderr ---\n${b.stderr}\n"
-                dbg(msg)
-                assert false
-            }
+            assert rc == 0i32
+            assert bc == 0i32
+            let r_lines: Vec<str> = r.stdout.lines()
+            let b_lines: Vec<str> = b.stdout.lines()
+            assert r_lines.len() == 24u64
+            assert b_lines.len() == 24u64
+
+            // initialize: serverInfo and capabilities match; protocol version differs.
+            let r1r: std.json.Value = json_field(response_for_id(r_lines.clone(), 1u64) ?? std.json.Value.Null, "result")
+            let b1r: std.json.Value = json_field(response_for_id(b_lines.clone(), 1u64) ?? std.json.Value.Null, "result")
+            assert json_str_field(json_field(r1r.clone(), "serverInfo"), "name") == "qmd"
+            assert json_str_field(json_field(b1r.clone(), "serverInfo"), "name") == "qmd"
+            assert json_str_field(json_field(r1r.clone(), "serverInfo"), "version") == "1.3.0"
+            assert json_str_field(json_field(b1r.clone(), "serverInfo"), "version") == "1.3.0"
+            assert json_str_field(r1r.clone(), "protocolVersion") == "2024-11-05"
+            assert json_str_field(b1r.clone(), "protocolVersion") == "2025-11-25"
+            assert json_field(r1r, "capabilities").is_object()
+            assert json_field(b1r, "capabilities").is_object()
+
+            // tools/list: same names, descriptions and input schemas.
+            check_ok(compare_tool_lists(
+                json_field(response_for_id(r_lines.clone(), 2u64) ?? std.json.Value.Null, "result"),
+                json_field(response_for_id(b_lines.clone(), 2u64) ?? std.json.Value.Null, "result"),
+            ))
+
+            // search no hits
+            let r3r: std.json.Value = json_field(response_for_id(r_lines.clone(), 3u64) ?? std.json.Value.Null, "result")
+            let b3r: std.json.Value = json_field(response_for_id(b_lines.clone(), 3u64) ?? std.json.Value.Null, "result")
+            assert content_text(r3r) == "[]"
+            assert content_text(b3r) == "[]"
+
+            // search empty query -> FTS error
+            let r4e: std.json.Value = json_field(response_for_id(r_lines.clone(), 4u64) ?? std.json.Value.Null, "error")
+            let b4e: std.json.Value = json_field(response_for_id(b_lines.clone(), 4u64) ?? std.json.Value.Null, "error")
+            assert json_field(r4e.clone(), "code").as_i64() == .Some(-32603i64)
+            assert json_field(b4e.clone(), "code").as_i64() == .Some(-32603i64)
+            assert json_str_field(r4e, "message") == json_str_field(b4e, "message")
+
+            // get_file by docid: content and file/title match (Rust top-level vs Blood structuredContent)
+            let r5r: std.json.Value = json_field(response_for_id(r_lines.clone(), 5u64) ?? std.json.Value.Null, "result")
+            let b5r: std.json.Value = json_field(response_for_id(b_lines.clone(), 5u64) ?? std.json.Value.Null, "result")
+            assert content_text(r5r.clone()) == content_text(b5r.clone())
+            assert json_str_field(r5r.clone(), "file") == json_str_field(json_field(b5r.clone(), "structuredContent"), "file")
+            assert json_str_field(r5r.clone(), "title") == json_str_field(json_field(b5r.clone(), "structuredContent"), "title")
+
+            // collections: pretty JSON with last_modified
+            let r6r: std.json.Value = json_field(response_for_id(r_lines.clone(), 6u64) ?? std.json.Value.Null, "result")
+            let b6r: std.json.Value = json_field(response_for_id(b_lines.clone(), 6u64) ?? std.json.Value.Null, "result")
+            let r6v: std.json.Value = std.json.Value.parse(content_text(r6r)) ?? std.json.Value.Null
+            let b6v: std.json.Value = std.json.Value.parse(content_text(b6r)) ?? std.json.Value.Null
+            check_ok(compare_collections_items(r6v, b6v, true))
+
+            // status: pretty JSON
+            let r7r: std.json.Value = json_field(response_for_id(r_lines.clone(), 7u64) ?? std.json.Value.Null, "result")
+            let b7r: std.json.Value = json_field(response_for_id(b_lines.clone(), 7u64) ?? std.json.Value.Null, "result")
+            let r7v: std.json.Value = std.json.Value.parse(content_text(r7r)) ?? std.json.Value.Null
+            let b7v: std.json.Value = std.json.Value.parse(content_text(b7r)) ?? std.json.Value.Null
+            check_ok(compare_status_fields(r7v, b7v))
+
+            // stdio does not expose HTTP-only tools
+            let r8e: std.json.Value = json_field(response_for_id(r_lines.clone(), 8u64) ?? std.json.Value.Null, "error")
+            let b8e: std.json.Value = json_field(response_for_id(b_lines.clone(), 8u64) ?? std.json.Value.Null, "error")
+            assert json_field(r8e.clone(), "code").as_i64() == .Some(-32601i64)
+            assert json_field(b8e.clone(), "code").as_i64() == .Some(-32601i64)
+            assert json_str_field(r8e, "message") == "Unknown tool: qmd_vsearch"
+            assert json_str_field(b8e, "message") == "Unknown tool: qmd_vsearch"
+
+            // missing document
+            let r9e: std.json.Value = json_field(response_for_id(r_lines.clone(), 9u64) ?? std.json.Value.Null, "error")
+            let b9e: std.json.Value = json_field(response_for_id(b_lines.clone(), 9u64) ?? std.json.Value.Null, "error")
+            assert json_field(r9e.clone(), "code").as_i64() == .Some(-32602i64)
+            assert json_field(b9e.clone(), "code").as_i64() == .Some(-32602i64)
+            assert json_str_field(r9e, "message") == "Document not found: nope"
+            assert json_str_field(b9e, "message") == "Document not found: nope"
+
+            // search hit: same items, context included, score within float tolerance
+            let r10r: std.json.Value = json_field(response_for_id(r_lines.clone(), 10u64) ?? std.json.Value.Null, "result")
+            let b10r: std.json.Value = json_field(response_for_id(b_lines.clone(), 10u64) ?? std.json.Value.Null, "result")
+            check_ok(compare_search_items(content_text(r10r), content_text(b10r), true))
+
+            // get_file by path
+            let r11r: std.json.Value = json_field(response_for_id(r_lines.clone(), 11u64) ?? std.json.Value.Null, "result")
+            let b11r: std.json.Value = json_field(response_for_id(b_lines.clone(), 11u64) ?? std.json.Value.Null, "result")
+            assert content_text(r11r.clone()) == content_text(b11r.clone())
+            assert json_str_field(r11r.clone(), "file") == json_str_field(json_field(b11r.clone(), "structuredContent"), "file")
+            assert json_str_field(r11r.clone(), "title") == json_str_field(json_field(b11r.clone(), "structuredContent"), "title")
+
+            // search with collection filter and limit
+            let r12r: std.json.Value = json_field(response_for_id(r_lines.clone(), 12u64) ?? std.json.Value.Null, "result")
+            let b12r: std.json.Value = json_field(response_for_id(b_lines.clone(), 12u64) ?? std.json.Value.Null, "result")
+            check_ok(compare_search_items(content_text(r12r), content_text(b12r), true))
+
+            // unknown collection -> empty
+            let r13r: std.json.Value = json_field(response_for_id(r_lines.clone(), 13u64) ?? std.json.Value.Null, "result")
+            let b13r: std.json.Value = json_field(response_for_id(b_lines.clone(), 13u64) ?? std.json.Value.Null, "result")
+            assert content_text(r13r) == "[]"
+            assert content_text(b13r) == "[]"
+
+            // empty docid: both resolve to an active document (SQLite LIKE '' || '%' matches all; row order is unspecified)
+            let r14r: std.json.Value = json_field(response_for_id(r_lines.clone(), 14u64) ?? std.json.Value.Null, "result")
+            let b14r: std.json.Value = json_field(response_for_id(b_lines.clone(), 14u64) ?? std.json.Value.Null, "result")
+            assert !content_text(r14r.clone()).is_empty()
+            assert !content_text(b14r.clone()).is_empty()
+            assert !json_str_field(r14r, "file").is_empty()
+            assert !json_str_field(json_field(b14r, "structuredContent"), "file").is_empty()
+
+            // missing arguments -> empty query -> FTS error
+            let r15e: std.json.Value = json_field(response_for_id(r_lines.clone(), 15u64) ?? std.json.Value.Null, "error")
+            let b15e: std.json.Value = json_field(response_for_id(b_lines.clone(), 15u64) ?? std.json.Value.Null, "error")
+            assert json_field(r15e.clone(), "code").as_i64() == .Some(-32603i64)
+            assert json_field(b15e.clone(), "code").as_i64() == .Some(-32603i64)
+            assert json_str_field(r15e, "message") == json_str_field(b15e, "message")
+
+            // unknown tool
+            let r16e: std.json.Value = json_field(response_for_id(r_lines.clone(), 16u64) ?? std.json.Value.Null, "error")
+            let b16e: std.json.Value = json_field(response_for_id(b_lines.clone(), 16u64) ?? std.json.Value.Null, "error")
+            assert json_field(r16e.clone(), "code").as_i64() == .Some(-32601i64)
+            assert json_field(b16e.clone(), "code").as_i64() == .Some(-32601i64)
+            assert json_str_field(r16e, "message") == "Unknown tool: nope"
+            assert json_str_field(b16e, "message") == "Unknown tool: nope"
+
+            // punctuation query -> FTS error
+            let r17e: std.json.Value = json_field(response_for_id(r_lines.clone(), 17u64) ?? std.json.Value.Null, "error")
+            let b17e: std.json.Value = json_field(response_for_id(b_lines.clone(), 17u64) ?? std.json.Value.Null, "error")
+            assert json_field(r17e.clone(), "code").as_i64() == .Some(-32603i64)
+            assert json_field(b17e.clone(), "code").as_i64() == .Some(-32603i64)
+            assert json_str_field(r17e, "message").contains("syntax error near")
+            assert json_str_field(b17e, "message").contains("syntax error near")
+
+            // raw FTS5 queries: exact SQLite error parity
+            let r18e: std.json.Value = json_field(response_for_id(r_lines.clone(), 18u64) ?? std.json.Value.Null, "error")
+            let b18e: std.json.Value = json_field(response_for_id(b_lines.clone(), 18u64) ?? std.json.Value.Null, "error")
+            assert json_str_field(r18e, "message") == "database: no such column: foo"
+            assert json_str_field(b18e, "message") == "database: no such column: foo"
+            let r19e: std.json.Value = json_field(response_for_id(r_lines.clone(), 19u64) ?? std.json.Value.Null, "error")
+            let b19e: std.json.Value = json_field(response_for_id(b_lines.clone(), 19u64) ?? std.json.Value.Null, "error")
+            assert json_str_field(r19e, "message") == "database: fts5: syntax error near \"\""
+            assert json_str_field(b19e, "message") == "database: fts5: syntax error near \"\""
+            let r20e: std.json.Value = json_field(response_for_id(r_lines.clone(), 20u64) ?? std.json.Value.Null, "error")
+            let b20e: std.json.Value = json_field(response_for_id(b_lines.clone(), 20u64) ?? std.json.Value.Null, "error")
+            assert json_str_field(r20e, "message") == "database: unknown special query: "
+            assert json_str_field(b20e, "message") == "database: unknown special query: "
+            let r21r: std.json.Value = json_field(response_for_id(r_lines.clone(), 21u64) ?? std.json.Value.Null, "result")
+            let b21r: std.json.Value = json_field(response_for_id(b_lines.clone(), 21u64) ?? std.json.Value.Null, "result")
+            assert content_text(r21r) == "[]"
+            assert content_text(b21r) == "[]"
+            let r22e: std.json.Value = json_field(response_for_id(r_lines.clone(), 22u64) ?? std.json.Value.Null, "error")
+            let b22e: std.json.Value = json_field(response_for_id(b_lines.clone(), 22u64) ?? std.json.Value.Null, "error")
+            assert json_str_field(r22e, "message") == "database: unterminated string"
+            assert json_str_field(b22e, "message") == "database: unterminated string"
+            let r23e: std.json.Value = json_field(response_for_id(r_lines.clone(), 23u64) ?? std.json.Value.Null, "error")
+            let b23e: std.json.Value = json_field(response_for_id(b_lines.clone(), 23u64) ?? std.json.Value.Null, "error")
+            assert json_str_field(r23e, "message") == "database: fts5: syntax error near \".\""
+            assert json_str_field(b23e, "message") == "database: fts5: syntax error near \".\""
+            let r24e: std.json.Value = json_field(response_for_id(r_lines.clone(), 24u64) ?? std.json.Value.Null, "error")
+            let b24e: std.json.Value = json_field(response_for_id(b_lines.clone(), 24u64) ?? std.json.Value.Null, "error")
+            assert json_str_field(r24e, "message") == "database: fts5: syntax error near \"-\""
+            assert json_str_field(b24e, "message") == "database: fts5: syntax error near \"-\""
+
+            // Documented protocol-level differences between Rust qmd's minimal
+            // 2024-11-05 server and blood-mcp's 2025-11-25 server.
+            let diff_input: str = r##"{"jsonrpc":"2.0","id":1,"method":"initialize"}
+{"jsonrpc":"2.0","id":2,"method":"notifications/initialized"}
+{"jsonrpc":"2.0","id":3,"method":"nope"}
+{"jsonrpc":"2.0","id":4,"method":"tools/call"}
+{"jsonrpc":"2.0","id":5,"method":"tools/call","params":null}
+{"jsonrpc":"2.0","id":6,"method":"tools/call","params":[]}
+{"jsonrpc":"2.0","id":7,"method":"tools/call","params":{"name":"qmd_search","arguments":"x"}}
+{"jsonrpc":"2.0","id":8,"method":"tools/list"
+{"id":9,"method":"tools/list"}
+{"jsonrpc":"2.0","method":10}
+{"jsonrpc":"2.0","id":11,"method":"tools/list"} trailing
+["2.0",12,"tools/list"]
+{"jsonrpc":"2.0","id":13,"method":"tools/list","method":"tools/list"}
+{"jsonrpc":"2.0","method":"tools/list"}
+"##
+            let diff_path: str = "${base}/mcp-diff.jsonl"
+            std.sys.write_text(diff_path.clone(), diff_input)?
+            let rd: std.sys.Output = run_stdin_script(ref_bin, [], ref_env, diff_path.clone())?
+            let bd: std.sys.Output = run_stdin_script(blood_bin, [], blood_env, diff_path)?
+            let rdl: Vec<str> = rd.stdout.lines()
+            let bdl: Vec<str> = bd.stdout.lines()
+            assert rdl.len() == 14u64
+            assert bdl.len() == 13u64
+
+            // initialize without params: Rust accepts, blood-mcp requires protocolVersion.
+            assert json_field(response_for_id(rdl.clone(), 1u64) ?? std.json.Value.Null, "result").is_object()
+            let bd1e: std.json.Value = json_field(response_for_id(bdl.clone(), 1u64) ?? std.json.Value.Null, "error")
+            assert json_field(bd1e.clone(), "code").as_i64() == .Some(-32602i64)
+            assert json_str_field(bd1e, "message").contains("protocolVersion")
+
+            // notifications/initialized with an id: Rust returns {}, blood-mcp treats it as an unknown method.
+            assert json_field(response_for_id(rdl.clone(), 2u64) ?? std.json.Value.Null, "result").is_object()
+            let bd2e: std.json.Value = json_field(response_for_id(bdl.clone(), 2u64) ?? std.json.Value.Null, "error")
+            assert json_field(bd2e.clone(), "code").as_i64() == .Some(-32601i64)
+            assert json_str_field(bd2e, "message") == "method not found: notifications/initialized"
+
+            // unknown method: same code, different message text.
+            let rd3e: std.json.Value = json_field(response_for_id(rdl.clone(), 3u64) ?? std.json.Value.Null, "error")
+            let bd3e: std.json.Value = json_field(response_for_id(bdl.clone(), 3u64) ?? std.json.Value.Null, "error")
+            assert json_field(rd3e.clone(), "code").as_i64() == .Some(-32601i64)
+            assert json_field(bd3e.clone(), "code").as_i64() == .Some(-32601i64)
+            assert json_str_field(rd3e, "message") == "Unknown method: nope"
+            assert json_str_field(bd3e, "message") == "method not found: nope"
+
+            // tools/call missing params: Rust -32600 Missing params, blood-mcp -32602 missing name.
+            let rd4e: std.json.Value = json_field(response_for_id(rdl.clone(), 4u64) ?? std.json.Value.Null, "error")
+            let bd4e: std.json.Value = json_field(response_for_id(bdl.clone(), 4u64) ?? std.json.Value.Null, "error")
+            assert json_field(rd4e.clone(), "code").as_i64() == .Some(-32600i64)
+            assert json_str_field(rd4e, "message") == "Missing params"
+            assert json_field(bd4e.clone(), "code").as_i64() == .Some(-32602i64)
+            assert json_str_field(bd4e, "message").contains("name")
+
+            // params null: same difference.
+            let rd5e: std.json.Value = json_field(response_for_id(rdl.clone(), 5u64) ?? std.json.Value.Null, "error")
+            let bd5e: std.json.Value = json_field(response_for_id(bdl.clone(), 5u64) ?? std.json.Value.Null, "error")
+            assert json_field(rd5e.clone(), "code").as_i64() == .Some(-32600i64)
+            assert json_field(bd5e.clone(), "code").as_i64() == .Some(-32602i64)
+
+            // params []: Rust treats it as an empty tool name; blood-mcp rejects non-object params.
+            let rd6e: std.json.Value = json_field(response_for_id(rdl.clone(), 6u64) ?? std.json.Value.Null, "error")
+            assert json_field(rd6e.clone(), "code").as_i64() == .Some(-32601i64)
+            assert json_str_field(rd6e, "message") == "Unknown tool: "
+            assert has_error(bdl.clone(), -32600i64, "params must be an object")
+
+            // arguments as a string: Rust treats it as missing args; blood-mcp rejects non-object arguments.
+            let rd7e: std.json.Value = json_field(response_for_id(rdl.clone(), 7u64) ?? std.json.Value.Null, "error")
+            let bd7e: std.json.Value = json_field(response_for_id(bdl.clone(), 7u64) ?? std.json.Value.Null, "error")
+            assert json_field(rd7e.clone(), "code").as_i64() == .Some(-32603i64)
+            assert json_field(bd7e.clone(), "code").as_i64() == .Some(-32602i64)
+            assert json_str_field(bd7e, "message").contains("arguments")
+
+            // malformed lines: both use -32700, with different message text.
+            assert has_error(rdl.clone(), -32700i64, "Parse error:")
+            assert has_error(bdl.clone(), -32700i64, "parse error:")
+            assert has_error(rdl.clone(), -32700i64, "missing field `jsonrpc`")
+            assert has_error(bdl.clone(), -32600i64, "jsonrpc must be")
+            assert has_error(rdl.clone(), -32700i64, "invalid type: integer")
+            assert has_error(bdl.clone(), -32600i64, "method must be a string")
+            assert has_error(rdl.clone(), -32700i64, "trailing characters")
+            assert has_error(bdl.clone(), -32700i64, "expected the end of the input")
+
+            // array form: Rust deserializes the sequence as a request; blood-mcp requires an object.
+            assert json_field(response_for_id(rdl.clone(), 12u64) ?? std.json.Value.Null, "result").is_object()
+            assert has_error(bdl.clone(), -32600i64, "a message must be a JSON object")
+
+            // duplicate method: Rust rejects; blood-mcp accepts the last one.
+            assert has_error(rdl.clone(), -32700i64, "duplicate field `method`")
+            assert json_field(response_for_id(bdl.clone(), 13u64) ?? std.json.Value.Null, "result").is_object()
+
+            // notification without id: Rust replies with id null; blood-mcp sends no response.
+            assert rdl.len() == 14u64
+            assert bdl.len() == 13u64
         } else {
             assert gate != .Some("1")
         }
@@ -392,8 +967,7 @@ test "cli differential: MCP HTTP matches Rust qmd (QMD_DIFF=1)" {
 BIN="$1"
 PORT="$2"
 OUT="$3"
-mkdir -p "$OUT/refout" "$OUT/bloodout"
-OUT="$OUT/${4}"
+MODE="$4"
 mkdir -p "$OUT"
 "$BIN" mcp --http --port "$PORT" >"$OUT/server.out" 2>"$OUT/server.err" &
 PID=$!
@@ -404,52 +978,83 @@ while [ $i -lt 100 ]; do
   sleep 0.05
   i=$((i+1))
 done
-req() {
-  name="$1"; method="$2"; path="$3"; ct="$4"; data="$5"
-  hdr="$OUT/$name.h"; body="$OUT/$name.b"
-  if [ "$method" = "HEAD" ]; then
-    curl -s -I "http://127.0.0.1:$PORT$path" > "$hdr"
-    : > "$body"
-    status=$(head -n1 "$hdr" | awk '{print $2}')
-  elif [ "$ct" = "-" ]; then
-    status=$(curl -s -X "$method" -H 'Content-Type:' --data-binary "$data" -D "$hdr" -o "$body" -w '%{http_code}' "http://127.0.0.1:$PORT$path")
-  elif [ -n "$ct" ]; then
-    status=$(curl -s -X "$method" -H "Content-Type: $ct" --data-binary "$data" -D "$hdr" -o "$body" -w '%{http_code}' "http://127.0.0.1:$PORT$path")
-  else
-    status=$(curl -s -X "$method" -D "$hdr" -o "$body" -w '%{http_code}' "http://127.0.0.1:$PORT$path")
-  fi
-  ct_out=$(tr -d '\r' < "$hdr" | awk -F': ' 'tolower($1)=="content-type"{print $2; exit}')
+
+emit() {
+  name="$1"; hdr="$2"; body="$3"; status="$4"
+  ct=$(tr -d '\r' < "$hdr" | awk -F': ' 'tolower($1)=="content-type"{print $2; exit}')
   allow=$(tr -d '\r' < "$hdr" | awk -F': ' 'tolower($1)=="allow"{print $2; exit}')
-  size=$(wc -c < "$body" | tr -d ' ')
-  if [ "$method" != "HEAD" ] && [ "$size" = "0" ] && [ "$ct_out" = "text/plain; charset=utf-8" ]; then ct_out=""; fi
-  payload=$(sed "s|$XDG_CACHE_HOME|<XDG>|g" "$body")
-  printf '%s|%s|%s|%s|%s\n' "$name" "$status" "$ct_out" "$allow" "$payload"
+  raw=$(cat "$body")
+  if printf '%s' "$ct" | grep -q 'text/event-stream'; then
+    raw=$(sed -n 's/^data: //p' "$body" | grep 'jsonrpc' | head -n1)
+  fi
+  printf '%s|%s|%s|%s|%s\n' "$name" "$status" "$ct" "$allow" "$raw"
 }
-req get_health GET /health '' ''
-req get_root GET / '' ''
-req post_health POST /health 'application/json' '{}'
-req head_health HEAD /health '' ''
-req no_ct POST / - '{"jsonrpc":"2.0","id":1,"method":"initialize"}'
-req text_ct POST / 'text/plain' '{}'
-req empty_body POST / 'application/json' ''
-req bad_json POST / 'application/json' 'not json'
-req trailing POST / 'application/json' '{"jsonrpc":"2.0","id":9,"method":"initialize"} x'
-req init POST / 'application/json' '{"jsonrpc":"2.0","id":1,"method":"initialize"}'
-req list POST / 'application/json' '{"jsonrpc":"2.0","id":2,"method":"tools/list"}'
-req notif POST / 'application/json' '{"jsonrpc":"2.0","id":3,"method":"notifications/initialized"}'
-req search_empty POST / 'application/json' '{"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"qmd_search","arguments":{"query":""}}}'
-req search_none POST / 'application/json' '{"jsonrpc":"2.0","id":5,"method":"tools/call","params":{"name":"qmd_search","arguments":{"query":"zzzz"}}}'
-req get_file POST / 'application/json' '{"jsonrpc":"2.0","id":6,"method":"tools/call","params":{"name":"qmd_get_file","arguments":{"docid":"#e17b32"}}}'
-req collections POST / 'application/json' '{"jsonrpc":"2.0","id":7,"method":"tools/call","params":{"name":"qmd_collections","arguments":{}}}'
-req status POST / 'application/json' '{"jsonrpc":"2.0","id":8,"method":"tools/call","params":{"name":"qmd_status","arguments":{}}}'
-req vsearch POST / 'application/json' '{"jsonrpc":"2.0","id":9,"method":"tools/call","params":{"name":"qmd_vsearch","arguments":{"query":"alpha"}}}'
-req query POST / 'application/json' '{"jsonrpc":"2.0","id":10,"method":"tools/call","params":{"name":"qmd_query","arguments":{"query":"alpha"}}}'
-req params_null POST / 'application/json' '{"jsonrpc":"2.0","id":11,"method":"tools/call","params":null}'
-req params_missing POST / 'application/json' '{"jsonrpc":"2.0","id":12,"method":"tools/call"}'
-req post_nope POST /nope 'application/json' '{}'
-req put_root PUT / 'application/json' '{}'
-req delete_health DELETE /health '' ''
-req get_nope GET /nope '' ''
+
+status=$(curl -s -D "$OUT/h" -o "$OUT/b" -w '%{http_code}' "http://127.0.0.1:$PORT/health")
+emit get_health "$OUT/h" "$OUT/b" "$status"
+curl -s -I "http://127.0.0.1:$PORT/health" > "$OUT/h"
+: > "$OUT/b"
+status=$(head -n1 "$OUT/h" | awk '{print $2}')
+emit head_health "$OUT/h" "$OUT/b" "$status"
+status=$(curl -s -X POST -H 'Content-Type: application/json' --data '{}' -D "$OUT/h" -o "$OUT/b" -w '%{http_code}' "http://127.0.0.1:$PORT/health")
+emit post_health "$OUT/h" "$OUT/b" "$status"
+status=$(curl -s -X DELETE -D "$OUT/h" -o "$OUT/b" -w '%{http_code}' "http://127.0.0.1:$PORT/health")
+emit delete_health "$OUT/h" "$OUT/b" "$status"
+status=$(curl -s -D "$OUT/h" -o "$OUT/b" -w '%{http_code}' "http://127.0.0.1:$PORT/")
+emit get_root "$OUT/h" "$OUT/b" "$status"
+status=$(curl -s -D "$OUT/h" -o "$OUT/b" -w '%{http_code}' "http://127.0.0.1:$PORT/nope")
+emit get_nope "$OUT/h" "$OUT/b" "$status"
+status=$(curl -s -X PUT -H 'Content-Type: application/json' --data '{}' -D "$OUT/h" -o "$OUT/b" -w '%{http_code}' "http://127.0.0.1:$PORT/")
+emit put_root "$OUT/h" "$OUT/b" "$status"
+status=$(curl -s -X POST -H 'Content-Type:' --data '{"jsonrpc":"2.0","id":1,"method":"initialize"}' -D "$OUT/h" -o "$OUT/b" -w '%{http_code}' "http://127.0.0.1:$PORT/")
+emit no_ct "$OUT/h" "$OUT/b" "$status"
+status=$(curl -s -X POST -H 'Content-Type: text/plain' --data '{}' -D "$OUT/h" -o "$OUT/b" -w '%{http_code}' "http://127.0.0.1:$PORT/")
+emit text_ct "$OUT/h" "$OUT/b" "$status"
+status=$(curl -s -X POST -H 'Content-Type: application/json' --data '' -D "$OUT/h" -o "$OUT/b" -w '%{http_code}' "http://127.0.0.1:$PORT/")
+emit empty_body "$OUT/h" "$OUT/b" "$status"
+status=$(curl -s -X POST -H 'Content-Type: application/json' --data 'not json' -D "$OUT/h" -o "$OUT/b" -w '%{http_code}' "http://127.0.0.1:$PORT/")
+emit bad_json "$OUT/h" "$OUT/b" "$status"
+status=$(curl -s -X POST -H 'Content-Type: application/json' --data '{"jsonrpc":"2.0","id":9,"method":"initialize"} x' -D "$OUT/h" -o "$OUT/b" -w '%{http_code}' "http://127.0.0.1:$PORT/")
+emit trailing "$OUT/h" "$OUT/b" "$status"
+
+INIT='{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-11-25","capabilities":{},"clientInfo":{"name":"test","version":"1"}}}'
+if [ "$MODE" = "blood" ]; then
+  status=$(curl -s -X POST -H 'Content-Type: application/json' -H 'Accept: application/json, text/event-stream' --data "$INIT" -D "$OUT/h" -o "$OUT/b" -w '%{http_code}' "http://127.0.0.1:$PORT/")
+  SID=$(tr -d '\r' < "$OUT/h" | awk -F': ' 'tolower($1)=="mcp-session-id"{print $2; exit}')
+  emit init "$OUT/h" "$OUT/b" "$status"
+else
+  status=$(curl -s -X POST -H 'Content-Type: application/json' --data "$INIT" -D "$OUT/h" -o "$OUT/b" -w '%{http_code}' "http://127.0.0.1:$PORT/")
+  emit init "$OUT/h" "$OUT/b" "$status"
+fi
+
+post() {
+  name="$1"; data="$2"
+  if [ "$MODE" = "blood" ]; then
+    status=$(curl -s -X POST -H 'Content-Type: application/json' -H 'Accept: application/json, text/event-stream' -H "Mcp-Session-Id: $SID" -H 'MCP-Protocol-Version: 2025-11-25' --data "$data" -D "$OUT/h" -o "$OUT/b" -w '%{http_code}' "http://127.0.0.1:$PORT/")
+  else
+    status=$(curl -s -X POST -H 'Content-Type: application/json' --data "$data" -D "$OUT/h" -o "$OUT/b" -w '%{http_code}' "http://127.0.0.1:$PORT/")
+  fi
+  emit "$name" "$OUT/h" "$OUT/b" "$status"
+}
+
+post list '{"jsonrpc":"2.0","id":2,"method":"tools/list"}'
+post notif '{"jsonrpc":"2.0","id":3,"method":"notifications/initialized"}'
+post search_empty '{"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"qmd_search","arguments":{"query":""}}}'
+post search_none '{"jsonrpc":"2.0","id":5,"method":"tools/call","params":{"name":"qmd_search","arguments":{"query":"zzzz"}}}'
+post search_hit '{"jsonrpc":"2.0","id":6,"method":"tools/call","params":{"name":"qmd_search","arguments":{"query":"alpha"}}}'
+post get_file '{"jsonrpc":"2.0","id":7,"method":"tools/call","params":{"name":"qmd_get_file","arguments":{"docid":"#e17b32"}}}'
+post collections '{"jsonrpc":"2.0","id":8,"method":"tools/call","params":{"name":"qmd_collections","arguments":{}}}'
+post status '{"jsonrpc":"2.0","id":9,"method":"tools/call","params":{"name":"qmd_status","arguments":{}}}'
+post vsearch '{"jsonrpc":"2.0","id":10,"method":"tools/call","params":{"name":"qmd_vsearch","arguments":{"query":"alpha"}}}'
+post query '{"jsonrpc":"2.0","id":11,"method":"tools/call","params":{"name":"qmd_query","arguments":{"query":"alpha"}}}'
+post multi_get '{"jsonrpc":"2.0","id":12,"method":"tools/call","params":{"name":"qmd_multi_get","arguments":{"pattern":"*.md","max_bytes":1024}}}'
+post params_null '{"jsonrpc":"2.0","id":13,"method":"tools/call","params":null}'
+post params_missing '{"jsonrpc":"2.0","id":14,"method":"tools/call"}'
+post unknown_tool '{"jsonrpc":"2.0","id":15,"method":"tools/call","params":{"name":"nope","arguments":{}}}'
+post unknown_method '{"jsonrpc":"2.0","id":16,"method":"nope"}'
+status=$(curl -s -X POST -H 'Content-Type: application/json' --data '{}' -D "$OUT/h" -o "$OUT/b" -w '%{http_code}' "http://127.0.0.1:$PORT/nope")
+emit post_nope "$OUT/h" "$OUT/b" "$status"
+
 kill "$PID" 2>/dev/null
 wait "$PID" 2>/dev/null
 while IFS= read -r line; do
@@ -459,20 +1064,187 @@ done < "$OUT/server.err"
             let script_path: str = "${base}/http_probe.sh"
             std.sys.write_text(script_path.clone(), script)?
             let port: str = "39123"
-            let r_res: std.sys.Output = run_shell_file(script_path.clone(), [ref_bin, port.clone(), base.clone(), "refout", "ref"], ref_env)?
-            let b_res: std.sys.Output = run_shell_file(script_path.clone(), [blood_bin, port.clone(), base.clone(), "bloodout", "blood"], blood_env)?
-            let r_out: str = r_res.stdout
-            let b_out: str = b_res.stdout
-            assert b_out.contains("get_health|200|application/json")
-            assert b_out.contains("no_ct|415|text/plain; charset=utf-8")
-            assert b_out.contains("trailing|200|application/json")
-            assert b_out.contains("get_nope|404|")
-            assert b_out.contains("SERVER|MCP HTTP server listening")
-            if r_out != b_out {
-                let msg: str = "MCP HTTP mismatch\n--- rust probe ---\n${r_out}\n--- blood probe ---\n${b_out}\n--- rust script stderr ---\n${r_res.stderr}\n--- blood script stderr ---\n${b_res.stderr}\n"
-                dbg(msg)
-                assert false
-            }
+            let r_res: std.sys.Output = run_shell_file(script_path.clone(), [ref_bin, port.clone(), base.clone(), "rust"], ref_env)?
+            let b_res: std.sys.Output = run_shell_file(script_path.clone(), [blood_bin, port.clone(), base.clone(), "blood"], blood_env)?
+            let r_lines: Vec<str> = r_res.stdout.lines()
+            let b_lines: Vec<str> = b_res.stdout.lines()
+
+            // Health route parity.
+            assert http_status(r_lines.clone(), "get_health") == 200u16
+            assert http_status(b_lines.clone(), "get_health") == 200u16
+            assert http_ct(r_lines.clone(), "get_health") == "application/json"
+            assert http_ct(b_lines.clone(), "get_health") == "application/json"
+            assert json_eq(http_json(r_lines.clone(), "get_health"), http_json(b_lines.clone(), "get_health"))
+            assert http_status(r_lines.clone(), "head_health") == 200u16
+            assert http_status(b_lines.clone(), "head_health") == 200u16
+            assert http_ct(r_lines.clone(), "head_health") == "application/json"
+            assert http_ct(b_lines.clone(), "head_health") == "application/json"
+            assert http_body(r_lines.clone(), "head_health") == ""
+            assert http_body(b_lines.clone(), "head_health") == ""
+            assert http_status(r_lines.clone(), "post_health") == 405u16
+            assert http_status(b_lines.clone(), "post_health") == 405u16
+            assert http_allow(r_lines.clone(), "post_health") == "GET,HEAD"
+            assert http_allow(b_lines.clone(), "post_health") == "GET,HEAD"
+            assert http_body(r_lines.clone(), "post_health") == ""
+            assert http_body(b_lines.clone(), "post_health") == ""
+            assert http_status(r_lines.clone(), "delete_health") == 405u16
+            assert http_status(b_lines.clone(), "delete_health") == 405u16
+            assert http_allow(r_lines.clone(), "delete_health") == "GET,HEAD"
+            assert http_allow(b_lines.clone(), "delete_health") == "GET,HEAD"
+
+            // Documented HTTP wire differences: axum minimal router vs Streamable HTTP.
+            assert http_status(r_lines.clone(), "get_root") == 405u16
+            assert http_allow(r_lines.clone(), "get_root") == "POST"
+            assert http_body(r_lines.clone(), "get_root") == ""
+            assert http_status(b_lines.clone(), "get_root") == 406u16
+            assert http_body(b_lines.clone(), "get_root") == "Accept must list text/event-stream"
+            assert http_status(r_lines.clone(), "get_nope") == 404u16
+            assert http_body(r_lines.clone(), "get_nope") == ""
+            assert http_status(b_lines.clone(), "get_nope") == 404u16
+            assert http_body(b_lines.clone(), "get_nope") == "not found"
+            assert http_status(r_lines.clone(), "put_root") == 405u16
+            assert http_allow(r_lines.clone(), "put_root") == "POST"
+            assert http_body(r_lines.clone(), "put_root") == ""
+            assert http_status(b_lines.clone(), "put_root") == 405u16
+            assert http_allow(b_lines.clone(), "put_root") == "GET, POST, DELETE"
+            assert http_body(b_lines.clone(), "put_root") == "method not allowed"
+            assert http_status(r_lines.clone(), "no_ct") == 415u16
+            assert http_ct(r_lines.clone(), "no_ct") == "text/plain; charset=utf-8"
+            assert http_body(r_lines.clone(), "no_ct").contains("Expected request with")
+            assert http_status(b_lines.clone(), "no_ct") == 415u16
+            assert http_ct(b_lines.clone(), "no_ct") == "application/json"
+            assert json_field(http_json(b_lines.clone(), "no_ct"), "error").is_object()
+            assert http_status(r_lines.clone(), "text_ct") == 415u16
+            assert http_status(b_lines.clone(), "text_ct") == 415u16
+            assert http_status(r_lines.clone(), "empty_body") == 400u16
+            assert http_ct(r_lines.clone(), "empty_body") == "text/plain; charset=utf-8"
+            assert http_body(r_lines.clone(), "empty_body").contains("Failed to parse")
+            assert http_status(b_lines.clone(), "empty_body") == 400u16
+            assert http_ct(b_lines.clone(), "empty_body") == "application/json"
+            assert json_field(http_json(b_lines.clone(), "empty_body"), "error").is_object()
+            assert http_status(r_lines.clone(), "bad_json") == 400u16
+            assert http_status(b_lines.clone(), "bad_json") == 400u16
+            assert http_status(r_lines.clone(), "trailing") == 200u16
+            assert http_status(b_lines.clone(), "trailing") == 400u16
+            assert http_status(r_lines.clone(), "post_nope") == 404u16
+            assert http_body(r_lines.clone(), "post_nope") == ""
+            assert http_status(b_lines.clone(), "post_nope") == 404u16
+            assert http_body(b_lines.clone(), "post_nope") == "not found"
+
+            // initialize: serverInfo matches; protocol version and session differ.
+            let r_init: std.json.Value = http_result(r_lines.clone(), "init")
+            let b_init: std.json.Value = http_result(b_lines.clone(), "init")
+            assert json_str_field(json_field(r_init.clone(), "serverInfo"), "name") == "qmd"
+            assert json_str_field(json_field(b_init.clone(), "serverInfo"), "name") == "qmd"
+            assert json_str_field(json_field(r_init.clone(), "serverInfo"), "version") == "1.3.0"
+            assert json_str_field(json_field(b_init.clone(), "serverInfo"), "version") == "1.3.0"
+            assert json_str_field(r_init.clone(), "protocolVersion") == "2024-11-05"
+            assert json_str_field(b_init.clone(), "protocolVersion") == "2025-11-25"
+            assert json_field(r_init, "capabilities").is_object()
+            assert json_field(b_init, "capabilities").is_object()
+
+            // tools/list: same 7 tools, descriptions and schemas.
+            check_ok(compare_tool_lists(http_result(r_lines.clone(), "list"), http_result(b_lines.clone(), "list")))
+
+            // notifications/initialized with id: Rust {}, blood-mcp unknown method.
+            assert http_result(r_lines.clone(), "notif").is_object()
+            let b_notif_err: std.json.Value = http_error(b_lines.clone(), "notif")
+            assert json_field(b_notif_err.clone(), "code").as_i64() == .Some(-32601i64)
+            assert json_str_field(b_notif_err, "message") == "method not found: notifications/initialized"
+
+            // search empty -> FTS error
+            let r_se: std.json.Value = http_error(r_lines.clone(), "search_empty")
+            let b_se: std.json.Value = http_error(b_lines.clone(), "search_empty")
+            assert json_field(r_se.clone(), "code").as_i64() == .Some(-32603i64)
+            assert json_field(b_se.clone(), "code").as_i64() == .Some(-32603i64)
+            assert json_str_field(r_se, "message") == json_str_field(b_se, "message")
+
+            // search no hits
+            assert content_text(http_result(r_lines.clone(), "search_none")) == "[]"
+            assert content_text(http_result(b_lines.clone(), "search_none")) == "[]"
+
+            // search hit: same items, no context on HTTP, score within float tolerance
+            check_ok(compare_search_items(
+                content_text(http_result(r_lines.clone(), "search_hit")),
+                content_text(http_result(b_lines.clone(), "search_hit")),
+                false,
+            ))
+
+            // get_file: content matches; Rust top-level file/title vs Blood structuredContent
+            let r_gf: std.json.Value = http_result(r_lines.clone(), "get_file")
+            let b_gf: std.json.Value = http_result(b_lines.clone(), "get_file")
+            assert content_text(r_gf.clone()) == content_text(b_gf.clone())
+            assert json_str_field(r_gf.clone(), "file") == json_str_field(json_field(b_gf.clone(), "structuredContent"), "file")
+            assert json_str_field(r_gf.clone(), "title") == json_str_field(json_field(b_gf.clone(), "structuredContent"), "title")
+
+            // collections: Rust result.collections vs Blood structuredContent.collections
+            let r_cols: std.json.Value = json_field(http_result(r_lines.clone(), "collections"), "collections")
+            let b_cols: std.json.Value = json_field(json_field(http_result(b_lines.clone(), "collections"), "structuredContent"), "collections")
+            check_ok(compare_collections_items(r_cols, b_cols, false))
+
+            // status: Rust result fields vs Blood structuredContent fields
+            let r_status: std.json.Value = http_result(r_lines.clone(), "status")
+            let b_status: std.json.Value = json_field(http_result(b_lines.clone(), "status"), "structuredContent")
+            check_ok(compare_status_fields(r_status, b_status))
+
+            // vsearch/query: missing embedding model errors
+            let r_vs: std.json.Value = http_error(r_lines.clone(), "vsearch")
+            let b_vs: std.json.Value = http_error(b_lines.clone(), "vsearch")
+            assert json_field(r_vs.clone(), "code").as_i64() == .Some(-32603i64)
+            assert json_field(b_vs.clone(), "code").as_i64() == .Some(-32603i64)
+            assert json_str_field(r_vs, "message").contains("model not found")
+            assert json_str_field(b_vs, "message").contains("model not found")
+            let r_q: std.json.Value = http_error(r_lines.clone(), "query")
+            let b_q: std.json.Value = http_error(b_lines.clone(), "query")
+            assert json_field(r_q.clone(), "code").as_i64() == .Some(-32603i64)
+            assert json_field(b_q.clone(), "code").as_i64() == .Some(-32603i64)
+            assert json_str_field(r_q, "message").contains("model not found")
+            assert json_str_field(b_q, "message").contains("model not found")
+
+            // multi_get: same documents
+            check_ok(compare_multi_get_items(
+                content_text(http_result(r_lines.clone(), "multi_get")),
+                content_text(http_result(b_lines.clone(), "multi_get")),
+            ))
+
+            // params null/missing: Rust treats null as an empty tool name and missing params as -32600;
+            // blood-mcp reports -32602 missing name for both.
+            let r_pn: std.json.Value = http_error(r_lines.clone(), "params_null")
+            let b_pn: std.json.Value = http_error(b_lines.clone(), "params_null")
+            assert json_field(r_pn.clone(), "code").as_i64() == .Some(-32601i64)
+            assert json_str_field(r_pn, "message") == "Unknown tool: "
+            assert json_field(b_pn.clone(), "code").as_i64() == .Some(-32602i64)
+            assert json_str_field(b_pn, "message").contains("name")
+            let r_pm: std.json.Value = http_error(r_lines.clone(), "params_missing")
+            let b_pm: std.json.Value = http_error(b_lines.clone(), "params_missing")
+            assert json_field(r_pm.clone(), "code").as_i64() == .Some(-32600i64)
+            assert json_str_field(r_pm, "message") == "Missing params"
+            assert json_field(b_pm.clone(), "code").as_i64() == .Some(-32602i64)
+            assert json_str_field(b_pm, "message").contains("name")
+
+            // unknown tool
+            let r_ut: std.json.Value = http_error(r_lines.clone(), "unknown_tool")
+            let b_ut: std.json.Value = http_error(b_lines.clone(), "unknown_tool")
+            assert json_field(r_ut.clone(), "code").as_i64() == .Some(-32601i64)
+            assert json_field(b_ut.clone(), "code").as_i64() == .Some(-32601i64)
+            assert json_str_field(r_ut, "message") == "Unknown tool: nope"
+            assert json_str_field(b_ut, "message") == "Unknown tool: nope"
+
+            // unknown method: same code, different message text
+            let r_um: std.json.Value = http_error(r_lines.clone(), "unknown_method")
+            let b_um: std.json.Value = http_error(b_lines.clone(), "unknown_method")
+            assert json_field(r_um.clone(), "code").as_i64() == .Some(-32601i64)
+            assert json_field(b_um.clone(), "code").as_i64() == .Some(-32601i64)
+            assert json_str_field(r_um, "message") == "Unknown method: nope"
+            assert json_str_field(b_um, "message") == "method not found: nope"
+
+            // startup banner matches after port normalization
+            assert has_server_line(r_lines.clone(), "MCP HTTP server listening on http://127.0.0.1:<PORT>")
+            assert has_server_line(b_lines.clone(), "MCP HTTP server listening on http://127.0.0.1:<PORT>")
+            assert has_server_line(r_lines.clone(), "POST /  — JSON-RPC 2.0 MCP endpoint")
+            assert has_server_line(b_lines.clone(), "POST /  — JSON-RPC 2.0 MCP endpoint")
+            assert has_server_line(r_lines.clone(), "GET  /health — health check")
+            assert has_server_line(b_lines.clone(), "GET  /health — health check")
         } else {
             assert gate != .Some("1")
         }
