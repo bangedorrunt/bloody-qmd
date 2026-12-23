@@ -8,6 +8,12 @@ Package {
         Dep { name: "verify", source: .Blood }
         Dep { name: "bsqlite", source: .Blood, caps: [.Clock, .Fs, .Stdio] }
         Dep { name: "fuzzy", source: .Blood }
+        Dep { name: "http", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+    ]
+    grants: [
+        Grant { via: ["http", "schedule"], caps: [.Clock] }
+        Grant { via: ["http", "tls"], caps: [.Fs] }
+        Grant { via: ["http", "tls.io"], caps: [.Fs, .Net] }
     ]
     batches: [
         Batch { name: "qmd", include: ["src/"], exclude: ["src/*_tests.blood", "src/**/*_tests.blood"] }

@@ -1,0 +1,781 @@
+namespace qmd.verify.search_model
+
+// Abstract state of the hybrid search pipeline: query expansion -> FTS +
+// vector lists -> RRF fusion -> min-max normalization -> top-N rerank blend ->
+// limit. Three keys (`a`, `b`, `c`), 0..3 hits per backend, 1..3 limit, and
+// 0..3 LLM queries. Invariants: expansion is non-empty, a strong FTS signal
+// skips LLM expansion, every non-empty list is fused, scores are normalized to
+// [0, 1], rerank runs when enabled and preserves result count, the limit is
+// respected, results are sorted descending with unique keys, and idle state is
+// clean.
+
+@derive(Eq, Ord, Hash, Copy)
+pub struct SearchModelState {
+    pub phase: u8
+    pub fts_hits: u8
+    pub vec_hits: u8
+    pub limit: u8
+    pub strong: bool
+    pub rerank_on: bool
+    pub llm_queries: u8
+    pub expanded: u8
+    pub lists: u8
+    pub fused: u8
+    pub normalized: bool
+    pub reranked: bool
+    pub rerank_len: u8
+    pub sorted: bool
+    pub unique: bool
+    pub result_len: u8
+    pub top_key: u8
+    pub ok: bool
+}
+
+@derive(Eq, Ord, Hash, Copy)
+pub enum SearchAct {
+    SetFts { hits: u8 }
+    SetVec { hits: u8 }
+    SetLimit { limit: u8 }
+    SetStrong { strong: bool }
+    SetRerank { on: bool }
+    SetLlm { queries: u8 }
+    Run
+}
+
+/// `bug` 0 honest; 1 strong signal ignored; 2 lex lists dropped; 3 normalize
+/// skipped; 4 rerank skipped; 5 limit skipped; 6 rerank drops remaining
+/// results; 7 normalize divides by max only; 8 empty LLM fallback yields no
+/// queries.
+@derive(Copy)
+pub struct SearchModel {
+    pub bug: u8,
+}
+
+priv fn initial_state() -> SearchModelState {
+    SearchModelState {
+        phase: 0u8,
+        fts_hits: 0u8,
+        vec_hits: 0u8,
+        limit: 0u8,
+        strong: false,
+        rerank_on: false,
+        llm_queries: 0u8,
+        expanded: 0u8,
+        lists: 0u8,
+        fused: 0u8,
+        normalized: false,
+        reranked: false,
+        rerank_len: 0u8,
+        sorted: true,
+        unique: true,
+        result_len: 0u8,
+        top_key: 3u8,
+        ok: true,
+    }
+}
+
+priv fn action_name(a: SearchAct) -> str {
+    match a {
+        SearchAct.SetFts { hits } => "set-fts ${hits}",
+        SearchAct.SetVec { hits } => "set-vec ${hits}",
+        SearchAct.SetLimit { limit } => "set-limit ${limit}",
+        SearchAct.SetStrong { strong } => "set-strong ${strong}",
+        SearchAct.SetRerank { on } => "set-rerank ${on}",
+        SearchAct.SetLlm { queries } => "set-llm ${queries}",
+        SearchAct.Run => "run",
+    }
+}
+
+impl verify.Named<SearchAct> for SearchModel {
+    fn action_name(_m: Self, a: SearchAct) -> str { action_name(a) }
+}
+
+priv fn key_name(i: u8) -> str {
+    if i == 0u8 {
+        "a"
+    } else if i == 1u8 {
+        "b"
+    } else {
+        "c"
+    }
+}
+
+priv fn key_index(k: str) -> u8 {
+    if k == "a" {
+        0u8
+    } else if k == "b" {
+        1u8
+    } else if k == "c" {
+        2u8
+    } else {
+        3u8
+    }
+}
+
+priv fn fts_list(n: u8) -> Vec<str> {
+    let out: Vec<str> = []
+    for i in 0..n {
+        out.push(key_name(i))
+    }
+    out
+}
+
+priv fn vec_list(n: u8) -> Vec<str> {
+    let out: Vec<str> = []
+    for i in 0..n {
+        out.push(key_name(2u8 - i))
+    }
+    out
+}
+
+priv fn llm_text(q: u8) -> str {
+    if q == 0u8 {
+        ""
+    } else if q == 1u8 {
+        "vec: alpha semantic\n"
+    } else if q == 2u8 {
+        "vec: alpha semantic\nhyde: beta hypothetical\n"
+    } else {
+        "lex: alpha keywords\nvec: alpha semantic\nhyde: beta hypothetical\n"
+    }
+}
+
+priv fn expanded_counts(strong_eff: bool, llm_queries: u8) -> (u8, u8) {
+    if strong_eff || llm_queries == 0u8 {
+        (1u8, 2u8)
+    } else if llm_queries == 1u8 {
+        (0u8, 1u8)
+    } else if llm_queries == 2u8 {
+        (0u8, 2u8)
+    } else {
+        (1u8, 2u8)
+    }
+}
+
+priv fn expected_list_count(s: SearchModelState) -> u8 {
+    let (lex_count, vec_count): (u8, u8) = expanded_counts(s.strong, s.llm_queries)
+    let fts_lists: u8 = if s.fts_hits > 0u8 { 1u8 + lex_count } else { 0u8 }
+    let vec_lists: u8 = if s.vec_hits > 0u8 { vec_count } else { 0u8 }
+    fts_lists + vec_lists
+}
+
+priv struct ModelHit {
+    key: str
+    score: f64
+}
+
+@derive(Copy)
+priv struct ModelAcc {
+    score: f64
+    best_rank: u64
+}
+
+priv fn model_rrf(lists: Vec<Vec<str>>, weights: Vec<f64>, k: u64) -> Vec<ModelHit> {
+    let scores: Map<str, ModelAcc> = Map.new<str, ModelAcc>()
+    for li in 0..lists.len() {
+        let w: f64 = if li < weights.len() { weights[li] } else { 1.0 }
+        let keys: Vec<str> = lists[li].clone()
+        for rank in 0..keys.len() {
+            let key: str = keys[rank].clone()
+            let s: f64 = w / (k + rank + 1u64).to_f64()
+            match scores.lookup(key) {
+                .Some(acc) => {
+                    let next = ModelAcc {
+                        score: acc.score + s,
+                        best_rank: if rank < acc.best_rank { rank } else { acc.best_rank },
+                    }
+                    scores.insert(key, next)
+                },
+                .None => scores.insert(key, ModelAcc { score: s, best_rank: rank }),
+            }
+        }
+    }
+    let hits: Vec<ModelHit> = []
+    for key in scores.keys_view() {
+        let acc: ModelAcc = scores.lookup(key) ?? ModelAcc { score: 0.0, best_rank: 0u64 }
+        let bonus: f64 = if acc.best_rank <= 2u64 {
+            0.08
+        } else if acc.best_rank <= 9u64 {
+            0.04
+        } else if acc.best_rank <= 19u64 {
+            0.01
+        } else {
+            0.0
+        }
+        hits.push(ModelHit { key: key.clone(), score: acc.score + bonus })
+    }
+    hits.sort_by({ (a: ModelHit, b: ModelHit) -> Ordering => {
+        if a.score > b.score { .Less } else if a.score < b.score { .Greater } else { .Equal }
+    } })
+    hits
+}
+
+priv fn model_normalize(hits: Vec<ModelHit>, bug: u8) -> (Vec<ModelHit>, bool) {
+    if hits.len() == 0u64 {
+        return ([], true)
+    }
+    let min: f64 = hits[0].score
+    let max: f64 = hits[0].score
+    for h in hits {
+        if h.score < min { min = h.score }
+        if h.score > max { max = h.score }
+    }
+    let range: f64 = max - min
+    let out: Vec<ModelHit> = []
+    if bug == 3u8 {
+        for h in hits {
+            out.push(ModelHit { key: h.key.clone(), score: h.score })
+        }
+    } else if bug == 7u8 {
+        for h in hits {
+            let s: f64 = if max > 0.0 { h.score / max } else { 0.0 }
+            out.push(ModelHit { key: h.key.clone(), score: s })
+        }
+    } else if range < 2.220446049250313e-16 {
+        for h in hits {
+            out.push(ModelHit { key: h.key.clone(), score: 1.0 })
+        }
+    } else {
+        for h in hits {
+            out.push(ModelHit { key: h.key.clone(), score: (h.score - min) / range })
+        }
+    }
+    let norm_min: f64 = out[0].score
+    let norm_max: f64 = out[0].score
+    let in_range: bool = true
+    for h in out {
+        if h.score < 0.0 || h.score > 1.0 {
+            in_range = false
+        }
+        if h.score < norm_min { norm_min = h.score }
+        if h.score > norm_max { norm_max = h.score }
+    }
+    let min_ok: bool = out.len() <= 1u64 || range < 2.220446049250313e-16 || norm_min == 0.0
+    let max_ok: bool = norm_max == 1.0
+    (out, in_range && min_ok && max_ok)
+}
+
+priv fn find_model_pos(hits: Vec<ModelHit>, key: str) -> Option<u64> {
+    for i in 0..hits.len() {
+        if hits[i].key == key {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+priv fn model_rerank(hits: Vec<ModelHit>, limit: u64, bug: u8) -> (Vec<ModelHit>, bool) {
+    if hits.len() == 0u64 {
+        return ([], false)
+    }
+    let top_n: u64 = if hits.len() < limit * 2u64 { hits.len() } else { limit * 2u64 }
+    let ranked: Vec<ModelHit> = []
+    let remaining: Vec<ModelHit> = hits.clone()
+    for i in 0..top_n {
+        let key: str = hits[i].key.clone()
+        let raw: f64 = 0.1 + 0.3 * i.to_f64()
+        let rerank_score: f64 = if raw > 0.9 { 0.9 } else { raw }
+        let pos: Option<u64> = find_model_pos(remaining, key)
+        if pos is .Some(p) {
+            let removed: Result<ModelHit, std.NotFound> = try { remaining.swap_remove(p)? }
+            match removed {
+                .Ok(h) => {
+                    let blend: f64 = if p <= 2u64 {
+                        0.75
+                    } else if p <= 9u64 {
+                        0.60
+                    } else {
+                        0.40
+                    }
+                    let score: f64 = std.f64.fma(1.0 - blend, h.score, blend * rerank_score)
+                    ranked.push(ModelHit { key: h.key, score })
+                },
+                .Err(_) => (),
+            }
+        }
+    }
+    ranked.sort_by({ (a: ModelHit, b: ModelHit) -> Ordering => {
+        if a.score > b.score { .Less } else if a.score < b.score { .Greater } else { .Equal }
+    } })
+    if bug != 6u8 {
+        for h in move remaining {
+            ranked.push(h)
+        }
+    }
+    (ranked, true)
+}
+
+priv fn is_sorted_desc(hits: Vec<ModelHit>) -> bool {
+    for i in 1..hits.len() {
+        if hits[i].score > hits[i - 1u64].score {
+            return false
+        }
+    }
+    true
+}
+
+priv fn is_unique(hits: Vec<ModelHit>) -> bool {
+    for i in 0..hits.len() {
+        for j in i + 1u64..hits.len() {
+            if hits[i].key == hits[j].key {
+                return false
+            }
+        }
+    }
+    true
+}
+
+priv fn model_step(m: SearchModel, s: SearchModelState, a: SearchAct) -> Option<SearchModelState> {
+    match a {
+        SearchAct.SetFts { hits } => {
+            if s.phase != 0u8 || hits > 3u8 { return .None }
+            .Some(SearchModelState { fts_hits: hits, ..s })
+        },
+        SearchAct.SetVec { hits } => {
+            if s.phase != 0u8 || hits > 3u8 { return .None }
+            .Some(SearchModelState { vec_hits: hits, ..s })
+        },
+        SearchAct.SetLimit { limit } => {
+            if s.phase != 0u8 || limit == 0u8 || limit > 3u8 { return .None }
+            .Some(SearchModelState { limit, ..s })
+        },
+        SearchAct.SetStrong { strong } => {
+            if s.phase != 0u8 { return .None }
+            .Some(SearchModelState { strong, ..s })
+        },
+        SearchAct.SetRerank { on } => {
+            if s.phase != 0u8 { return .None }
+            .Some(SearchModelState { rerank_on: on, ..s })
+        },
+        SearchAct.SetLlm { queries } => {
+            if s.phase != 0u8 || queries > 3u8 { return .None }
+            .Some(SearchModelState { llm_queries: queries, ..s })
+        },
+        SearchAct.Run => {
+            if s.phase != 0u8 || s.limit == 0u8 { return .None }
+            let strong_eff: bool = if m.bug == 1u8 { false } else { s.strong }
+            let expanded: u8 = if m.bug == 8u8 && !strong_eff && s.llm_queries == 0u8 {
+                0u8
+            } else if strong_eff || s.llm_queries == 0u8 {
+                3u8
+            } else {
+                s.llm_queries
+            }
+            let (lex_count, vec_count): (u8, u8) = expanded_counts(strong_eff, s.llm_queries)
+            let lex_eff: u8 = if m.bug == 2u8 { 0u8 } else { lex_count }
+            let lists: Vec<Vec<str>> = []
+            let weights: Vec<f64> = []
+            if s.fts_hits > 0u8 {
+                lists.push(fts_list(s.fts_hits))
+                weights.push(1.0)
+            }
+            for _ in 0..lex_eff {
+                if s.fts_hits > 0u8 {
+                    lists.push(fts_list(s.fts_hits))
+                    weights.push(0.8)
+                }
+            }
+            for _ in 0..vec_count {
+                if s.vec_hits > 0u8 {
+                    lists.push(vec_list(s.vec_hits))
+                    weights.push(1.0)
+                }
+            }
+            let list_count: u8 = lists.len().to_u8()
+            let fused_hits: Vec<ModelHit> = model_rrf(lists, weights, 60u64)
+            let fused_count: u8 = fused_hits.len().to_u8()
+            let (normalized_hits, normalized): (Vec<ModelHit>, bool) = model_normalize(fused_hits, m.bug)
+            let (final_hits, reranked): (Vec<ModelHit>, bool) = if s.rerank_on && m.bug != 4u8 && normalized_hits.len() > 0u64 {
+                model_rerank(normalized_hits, s.limit.to_u64(), m.bug)
+            } else {
+                (normalized_hits, false)
+            }
+            let rerank_len: u8 = if reranked { final_hits.len().to_u8() } else { 0u8 }
+            if m.bug != 5u8 {
+                final_hits.truncate(s.limit.to_u64())
+            }
+            let result_len: u8 = final_hits.len().to_u8()
+            let top_key: u8 = if result_len > 0u8 { key_index(final_hits[0].key) } else { 3u8 }
+            let sorted: bool = is_sorted_desc(final_hits)
+            let unique: bool = is_unique(final_hits)
+            .Some(SearchModelState {
+                phase: 1u8,
+                expanded,
+                lists: list_count,
+                fused: fused_count,
+                normalized,
+                reranked,
+                rerank_len,
+                sorted,
+                unique,
+                result_len,
+                top_key,
+                ok: true,
+                ..s
+            })
+        },
+    }
+}
+
+priv fn model_check(s: SearchModelState, mut broken: Vec<verify.FailureId>) {
+    if s.phase == 1u8 {
+        if s.expanded == 0u8 {
+            broken.push(verify.FailureId.invariant("expansion-nonempty", verify.FailureKind.Custom("empty-expansion")))
+        }
+        if s.strong && s.expanded != 3u8 {
+            broken.push(verify.FailureId.invariant("strong-skips-llm", verify.FailureKind.Custom("ignored-strong-signal")))
+        }
+        let expected_lists: u8 = expected_list_count(s)
+        if s.lists != expected_lists {
+            broken.push(verify.FailureId.invariant("all-lists-fused", verify.FailureKind.Custom("dropped-list")))
+        }
+        if s.lists > 0u8 && s.fused == 0u8 {
+            broken.push(verify.FailureId.invariant("fused-nonempty", verify.FailureKind.Custom("empty-fusion")))
+        }
+        if s.lists == 0u8 && s.fused != 0u8 {
+            broken.push(verify.FailureId.invariant("fused-empty", verify.FailureKind.Custom("phantom-fusion")))
+        }
+        if !s.normalized {
+            broken.push(verify.FailureId.invariant("scores-normalized", verify.FailureKind.Custom("unnormalized")))
+        }
+        if s.rerank_on && s.fused > 0u8 && !s.reranked {
+            broken.push(verify.FailureId.invariant("rerank-applied", verify.FailureKind.Custom("skipped-rerank")))
+        }
+        if s.reranked && s.rerank_len != s.fused {
+            broken.push(verify.FailureId.invariant("rerank-keeps-all", verify.FailureKind.Custom("dropped-rerank-results")))
+        }
+        if !s.rerank_on && s.reranked {
+            broken.push(verify.FailureId.invariant("rerank-off", verify.FailureKind.Custom("unexpected-rerank")))
+        }
+        let expected_len: u8 = if s.fused < s.limit { s.fused } else { s.limit }
+        if s.result_len != expected_len {
+            broken.push(verify.FailureId.invariant("result-len", verify.FailureKind.Custom("wrong-result-len")))
+        }
+        if s.result_len > s.limit {
+            broken.push(verify.FailureId.invariant("limit-respected", verify.FailureKind.Custom("over-limit")))
+        }
+        if !s.sorted {
+            broken.push(verify.FailureId.invariant("sorted-descending", verify.FailureKind.Custom("unsorted")))
+        }
+        if !s.unique {
+            broken.push(verify.FailureId.invariant("unique-keys", verify.FailureKind.Custom("duplicate-keys")))
+        }
+    }
+    if s.phase == 0u8 && (s.expanded != 0u8 || s.lists != 0u8 || s.fused != 0u8 || s.result_len != 0u8) {
+        broken.push(verify.FailureId.invariant("idle-clean", verify.FailureKind.Custom("configured-with-output")))
+    }
+}
+
+impl verify.Model<SearchModelState, SearchAct> for SearchModel {
+    fn init(_m: Self, mut out: Vec<SearchModelState>) {
+        out.push(initial_state())
+    }
+
+    fn actions(_m: Self, s: SearchModelState, mut out: Vec<SearchAct>) {
+        if s.phase == 0u8 {
+            for hits in 0..=3u8 {
+                out.push(SearchAct.SetFts { hits })
+            }
+            for hits in 0..=3u8 {
+                out.push(SearchAct.SetVec { hits })
+            }
+            for limit in 1..=3u8 {
+                out.push(SearchAct.SetLimit { limit })
+            }
+            out.push(SearchAct.SetStrong { strong: true })
+            out.push(SearchAct.SetStrong { strong: false })
+            out.push(SearchAct.SetRerank { on: true })
+            out.push(SearchAct.SetRerank { on: false })
+            for q in 0..=3u8 {
+                out.push(SearchAct.SetLlm { queries: q })
+            }
+            if s.limit > 0u8 {
+                out.push(SearchAct.Run)
+            }
+        }
+    }
+
+    fn step(m: Self, s: SearchModelState, a: SearchAct) -> Option<SearchModelState> {
+        model_step(m, s, a)
+    }
+
+    fn check(_m: Self, s: SearchModelState, mut broken: Vec<verify.FailureId>) {
+        model_check(s, mut broken)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// SUT wrapping the real pure search helpers
+// ---------------------------------------------------------------------------
+
+pub struct SearchSut {
+    pub phase: u8,
+    pub fts_hits: u8,
+    pub vec_hits: u8,
+    pub limit: u8,
+    pub strong: bool,
+    pub rerank_on: bool,
+    pub llm_queries: u8,
+    pub expanded: u8,
+    pub lists: u8,
+    pub fused: u8,
+    pub normalized: bool,
+    pub reranked: bool,
+    pub rerank_len: u8,
+    pub sorted: bool,
+    pub unique: bool,
+    pub result_len: u8,
+    pub top_key: u8,
+    pub hits: Vec<ModelHit>,
+}
+
+priv fn new_sut() -> SearchSut {
+    SearchSut {
+        phase: 0u8,
+        fts_hits: 0u8,
+        vec_hits: 0u8,
+        limit: 0u8,
+        strong: false,
+        rerank_on: false,
+        llm_queries: 0u8,
+        expanded: 0u8,
+        lists: 0u8,
+        fused: 0u8,
+        normalized: false,
+        reranked: false,
+        rerank_len: 0u8,
+        sorted: true,
+        unique: true,
+        result_len: 0u8,
+        top_key: 3u8,
+        hits: [],
+    }
+}
+
+priv fn reset_sut(mut sut: SearchSut) {
+    sut.phase = 0u8
+    sut.fts_hits = 0u8
+    sut.vec_hits = 0u8
+    sut.limit = 0u8
+    sut.strong = false
+    sut.rerank_on = false
+    sut.llm_queries = 0u8
+    sut.expanded = 0u8
+    sut.lists = 0u8
+    sut.fused = 0u8
+    sut.normalized = false
+    sut.reranked = false
+    sut.rerank_len = 0u8
+    sut.sorted = true
+    sut.unique = true
+    sut.result_len = 0u8
+    sut.top_key = 3u8
+    sut.hits = []
+}
+
+priv fn apply_sut(mut sut: SearchSut, a: SearchAct, bug: u8) fails { verify.Refused } {
+    match a {
+        SearchAct.SetFts { hits } => {
+            if sut.phase != 0u8 || hits > 3u8 { fail verify.Refused {} }
+            sut.fts_hits = hits
+        },
+        SearchAct.SetVec { hits } => {
+            if sut.phase != 0u8 || hits > 3u8 { fail verify.Refused {} }
+            sut.vec_hits = hits
+        },
+        SearchAct.SetLimit { limit } => {
+            if sut.phase != 0u8 || limit == 0u8 || limit > 3u8 { fail verify.Refused {} }
+            sut.limit = limit
+        },
+        SearchAct.SetStrong { strong } => {
+            if sut.phase != 0u8 { fail verify.Refused {} }
+            sut.strong = strong
+        },
+        SearchAct.SetRerank { on } => {
+            if sut.phase != 0u8 { fail verify.Refused {} }
+            sut.rerank_on = on
+        },
+        SearchAct.SetLlm { queries } => {
+            if sut.phase != 0u8 || queries > 3u8 { fail verify.Refused {} }
+            sut.llm_queries = queries
+        },
+        SearchAct.Run => {
+            if sut.phase != 0u8 || sut.limit == 0u8 { fail verify.Refused {} }
+            let strong_scores: Vec<f64> = if sut.strong {
+                [0.9, 0.5, 0.4]
+            } else {
+                [0.5, 0.4, 0.3]
+            }
+            let strong_eff: bool = qmd.search.has_strong_signal(strong_scores)
+            let strong_used: bool = if bug == 1u8 { false } else { strong_eff }
+            let queries: Vec<qmd.search.Query> = if strong_used {
+                qmd.search.Query.expand_simple("alpha beta")
+            } else {
+                qmd.generate.parse_expanded_queries(llm_text(sut.llm_queries), "alpha beta", true)
+            }
+            sut.expanded = queries.len().to_u8()
+            let lists: Vec<Vec<str>> = []
+            let weights: Vec<f64> = []
+            if sut.fts_hits > 0u8 {
+                lists.push(fts_list(sut.fts_hits))
+                weights.push(1.0)
+            }
+            for q in queries {
+                match q.kind {
+                    .Lex => {
+                        if sut.fts_hits > 0u8 {
+                            lists.push(fts_list(sut.fts_hits))
+                            weights.push(0.8)
+                        }
+                    },
+                    .Vec | .Hyde => {
+                        if sut.vec_hits > 0u8 {
+                            lists.push(vec_list(sut.vec_hits))
+                            weights.push(1.0)
+                        }
+                    },
+                }
+            }
+            sut.lists = lists.len().to_u8()
+            let fused_hits: Vec<qmd.search.RrfHit> = qmd.search.rrf(lists, .Some(weights), 60u64)
+            sut.fused = fused_hits.len().to_u8()
+            let fused_scores: Vec<f64> = []
+            for h in fused_hits {
+                fused_scores.push(h.score)
+            }
+            let norm_scores: Vec<f64> = if bug == 2u8 || bug == 3u8 {
+                fused_scores
+            } else {
+                qmd.search.normalize_scores(fused_scores)
+            }
+            let hits: Vec<ModelHit> = []
+            for i in 0..fused_hits.len() {
+                hits.push(ModelHit { key: fused_hits[i].key.clone(), score: norm_scores[i] })
+            }
+            let raw_min: f64 = if fused_scores.len() > 0u64 { fused_scores[0] } else { 0.0 }
+            let raw_max: f64 = if fused_scores.len() > 0u64 { fused_scores[0] } else { 0.0 }
+            for sc in fused_scores {
+                if sc < raw_min { raw_min = sc }
+                if sc > raw_max { raw_max = sc }
+            }
+            let raw_range: f64 = raw_max - raw_min
+            let norm_min: f64 = if hits.len() > 0u64 { hits[0].score } else { 0.0 }
+            let norm_max: f64 = if hits.len() > 0u64 { hits[0].score } else { 0.0 }
+            let in_range: bool = true
+            for h in hits {
+                if h.score < 0.0 || h.score > 1.0 {
+                    in_range = false
+                }
+                if h.score < norm_min { norm_min = h.score }
+                if h.score > norm_max { norm_max = h.score }
+            }
+            let min_ok: bool = hits.len() <= 1u64 || raw_range < 2.220446049250313e-16 || norm_min == 0.0
+            let max_ok: bool = hits.len() == 0u64 || norm_max == 1.0
+            sut.normalized = in_range && min_ok && max_ok
+            let final_hits: Vec<ModelHit> = if sut.rerank_on && bug != 4u8 && hits.len() > 0u64 {
+                let top_n: u64 = if hits.len() < sut.limit.to_u64() * 2u64 {
+                    hits.len()
+                } else {
+                    sut.limit.to_u64() * 2u64
+                }
+                let ranked: Vec<ModelHit> = []
+                let remaining: Vec<ModelHit> = hits.clone()
+                for i in 0..top_n {
+                    let key: str = hits[i].key.clone()
+                    let raw: f64 = 0.1 + 0.3 * i.to_f64()
+                    let rerank_score: f64 = if raw > 0.9 { 0.9 } else { raw }
+                    let pos: Option<u64> = find_model_pos(remaining, key)
+                    if pos is .Some(p) {
+                        let removed: Result<ModelHit, std.NotFound> = try { remaining.swap_remove(p)? }
+                        match removed {
+                            .Ok(h) => {
+                                let score: f64 = qmd.rerank.blend_rerank_score(h.score, rerank_score, p)
+                                ranked.push(ModelHit { key: h.key, score })
+                            },
+                            .Err(_) => (),
+                        }
+                    }
+                }
+                ranked.sort_by({ (a: ModelHit, b: ModelHit) -> Ordering => {
+                    if a.score > b.score { .Less } else if a.score < b.score { .Greater } else { .Equal }
+                } })
+                for h in move remaining {
+                    ranked.push(h)
+                }
+                sut.reranked = true
+                ranked
+            } else {
+                sut.reranked = false
+                hits
+            }
+            sut.rerank_len = if sut.reranked { final_hits.len().to_u8() } else { 0u8 }
+            if bug != 5u8 {
+                final_hits.truncate(sut.limit.to_u64())
+            }
+            sut.result_len = final_hits.len().to_u8()
+            sut.top_key = if final_hits.len() > 0u8 { key_index(final_hits[0].key) } else { 3u8 }
+            sut.sorted = is_sorted_desc(final_hits)
+            sut.unique = is_unique(final_hits)
+            sut.hits = final_hits
+            sut.phase = 1u8
+        },
+    }
+}
+
+priv fn observe_sut(sut: SearchSut) -> SearchModelState {
+    SearchModelState {
+        phase: sut.phase,
+        fts_hits: sut.fts_hits,
+        vec_hits: sut.vec_hits,
+        limit: sut.limit,
+        strong: sut.strong,
+        rerank_on: sut.rerank_on,
+        llm_queries: sut.llm_queries,
+        expanded: sut.expanded,
+        lists: sut.lists,
+        fused: sut.fused,
+        normalized: sut.normalized,
+        reranked: sut.reranked,
+        rerank_len: sut.rerank_len,
+        sorted: sut.sorted,
+        unique: sut.unique,
+        result_len: sut.result_len,
+        top_key: sut.top_key,
+        ok: true,
+    }
+}
+
+impl verify.Sut<SearchModelState, SearchAct> for SearchSut {
+    fn reset(mut sut: Self) {
+        reset_sut(mut sut)
+    }
+
+    fn apply(mut sut: Self, a: SearchAct) fails { verify.Refused } {
+        apply_sut(mut sut, a, 0u8)?
+    }
+
+    fn observe(sut: Self) -> SearchModelState {
+        observe_sut(sut)
+    }
+}
+
+/// Deliberately broken SUT over the real pure helpers: `bug` 1 ignores the
+/// strong signal, 2 skips normalization, 3 skips the limit, 4 skips rerank.
+pub struct BrokenSearchSut {
+    pub sut: SearchSut,
+    pub bug: u8,
+}
+
+impl verify.Sut<SearchModelState, SearchAct> for BrokenSearchSut {
+    fn reset(mut sut: Self) {
+        reset_sut(mut sut.sut)
+    }
+
+    fn apply(mut sut: Self, a: SearchAct) fails { verify.Refused } {
+        apply_sut(mut sut.sut, a, sut.bug)?
+    }
+
+    fn observe(sut: Self) -> SearchModelState {
+        observe_sut(sut.sut)
+    }
+}

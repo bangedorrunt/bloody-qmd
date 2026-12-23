@@ -1,0 +1,121 @@
+namespace qmd.verify.search_model
+
+test "search model: exhaustive exploration and conformance over real pure helpers" {
+    let model = SearchModel { bug: 0 }
+    let sp = verify.spec<SearchModel, SearchModelState, SearchAct>(model)
+    let found = sp.try_explore(.{ name: "search_model", deadlock: false })
+    if found.verdict is verify.Proof.Proved { stats: verify.ProofStats.Graph { states, edges, .. } } {
+        assert states > 0u64 && edges > 0u64
+    } else {
+        assert false
+    }
+    let sut = new_sut()
+    let proof = sp.try_conform(found.space, mut sut, .{ name: "search_model" })
+    if proof is verify.Proof.Proved { .. } {
+        assert true
+    } else {
+        assert false
+    }
+}
+
+test "search model: planted strong-signal-ignored bug is caught" {
+    let mutant = verify.spec<SearchModel, SearchModelState, SearchAct>(SearchModel { bug: 1 })
+    let proof = mutant.try_explore(.{ name: "search_model_mutant_strong" }).verdict
+    let verdict = verify.breaks("ignore-strong-signal", proof, op: .Some("strong-skips-llm"), kind: .Some(verify.FailureKind.Custom("ignored-strong-signal")))
+    verdict.assert_caught()
+}
+
+test "search model: planted lex-list-dropped bug is caught" {
+    let mutant = verify.spec<SearchModel, SearchModelState, SearchAct>(SearchModel { bug: 2 })
+    let proof = mutant.try_explore(.{ name: "search_model_mutant_lex" }).verdict
+    let verdict = verify.breaks("drop-lex-list", proof, op: .Some("all-lists-fused"), kind: .Some(verify.FailureKind.Custom("dropped-list")))
+    verdict.assert_caught()
+}
+
+test "search model: planted normalize-skipped bug is caught" {
+    let mutant = verify.spec<SearchModel, SearchModelState, SearchAct>(SearchModel { bug: 3 })
+    let proof = mutant.try_explore(.{ name: "search_model_mutant_normalize" }).verdict
+    let verdict = verify.breaks("skip-normalize", proof, op: .Some("scores-normalized"), kind: .Some(verify.FailureKind.Custom("unnormalized")))
+    verdict.assert_caught()
+}
+
+test "search model: planted rerank-skipped bug is caught" {
+    let mutant = verify.spec<SearchModel, SearchModelState, SearchAct>(SearchModel { bug: 4 })
+    let proof = mutant.try_explore(.{ name: "search_model_mutant_rerank" }).verdict
+    let verdict = verify.breaks("skip-rerank", proof, op: .Some("rerank-applied"), kind: .Some(verify.FailureKind.Custom("skipped-rerank")))
+    verdict.assert_caught()
+}
+
+test "search model: planted limit-skipped bug is caught" {
+    let mutant = verify.spec<SearchModel, SearchModelState, SearchAct>(SearchModel { bug: 5 })
+    let proof = mutant.try_explore(.{ name: "search_model_mutant_limit" }).verdict
+    let verdict = verify.breaks("skip-limit", proof, op: .Some("result-len"), kind: .Some(verify.FailureKind.Custom("wrong-result-len")))
+    verdict.assert_caught()
+}
+
+test "search model: planted rerank-drops-remaining bug is caught" {
+    let mutant = verify.spec<SearchModel, SearchModelState, SearchAct>(SearchModel { bug: 6 })
+    let proof = mutant.try_explore(.{ name: "search_model_mutant_drop" }).verdict
+    let verdict = verify.breaks("rerank-drops-remaining", proof, op: .Some("rerank-keeps-all"), kind: .Some(verify.FailureKind.Custom("dropped-rerank-results")))
+    verdict.assert_caught()
+}
+
+test "search model: planted normalize-by-max-only bug is caught" {
+    let mutant = verify.spec<SearchModel, SearchModelState, SearchAct>(SearchModel { bug: 7 })
+    let proof = mutant.try_explore(.{ name: "search_model_mutant_max" }).verdict
+    let verdict = verify.breaks("normalize-by-max", proof, op: .Some("scores-normalized"), kind: .Some(verify.FailureKind.Custom("unnormalized")))
+    verdict.assert_caught()
+}
+
+test "search model: planted empty-fallback bug is caught" {
+    let mutant = verify.spec<SearchModel, SearchModelState, SearchAct>(SearchModel { bug: 8 })
+    let proof = mutant.try_explore(.{ name: "search_model_mutant_empty" }).verdict
+    let verdict = verify.breaks("empty-fallback", proof, op: .Some("expansion-nonempty"), kind: .Some(verify.FailureKind.Custom("empty-expansion")))
+    verdict.assert_caught()
+}
+
+test "search model: honest proof survives the mutation gate" {
+    let honest = verify.spec<SearchModel, SearchModelState, SearchAct>(SearchModel { bug: 0 })
+    let proof = honest.try_explore(.{ name: "search_model_honest" }).verdict
+    let verdict = verify.breaks("honest", proof, .{})
+    match verdict {
+        .Survived { .. } => assert true,
+        _ => assert false,
+    }
+}
+
+test "search model: conformance catches a broken SUT that ignores the strong signal" {
+    let sp = verify.spec<SearchModel, SearchModelState, SearchAct>(SearchModel { bug: 0 })
+    let found = sp.try_explore(.{ name: "search_model_sut_strong" })
+    let broken = BrokenSearchSut { sut: new_sut(), bug: 1 }
+    let proof = sp.try_conform(found.space, mut broken, .{ name: "search_model_sut_strong" })
+    let verdict = verify.breaks("sut-strong", proof, op: .Some("run"), kind: .Some(verify.FailureKind.ConformDrift))
+    verdict.assert_caught()
+}
+
+test "search model: conformance catches a broken SUT that skips normalization" {
+    let sp = verify.spec<SearchModel, SearchModelState, SearchAct>(SearchModel { bug: 0 })
+    let found = sp.try_explore(.{ name: "search_model_sut_normalize" })
+    let broken = BrokenSearchSut { sut: new_sut(), bug: 2 }
+    let proof = sp.try_conform(found.space, mut broken, .{ name: "search_model_sut_normalize" })
+    let verdict = verify.breaks("sut-normalize", proof, op: .Some("run"), kind: .Some(verify.FailureKind.ConformDrift))
+    verdict.assert_caught()
+}
+
+test "search model: conformance catches a broken SUT that skips the limit" {
+    let sp = verify.spec<SearchModel, SearchModelState, SearchAct>(SearchModel { bug: 0 })
+    let found = sp.try_explore(.{ name: "search_model_sut_limit" })
+    let broken = BrokenSearchSut { sut: new_sut(), bug: 3 }
+    let proof = sp.try_conform(found.space, mut broken, .{ name: "search_model_sut_limit" })
+    let verdict = verify.breaks("sut-limit", proof, op: .Some("run"), kind: .Some(verify.FailureKind.ConformDrift))
+    verdict.assert_caught()
+}
+
+test "search model: conformance catches a broken SUT that skips rerank" {
+    let sp = verify.spec<SearchModel, SearchModelState, SearchAct>(SearchModel { bug: 0 })
+    let found = sp.try_explore(.{ name: "search_model_sut_rerank" })
+    let broken = BrokenSearchSut { sut: new_sut(), bug: 4 }
+    let proof = sp.try_conform(found.space, mut broken, .{ name: "search_model_sut_rerank" })
+    let verdict = verify.breaks("sut-rerank", proof, op: .Some("run"), kind: .Some(verify.FailureKind.ConformDrift))
+    verdict.assert_caught()
+}

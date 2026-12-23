@@ -40,3 +40,30 @@ pub fn expand_query_with<T: TextGenerator>(gen: T, query: str, include_lexical: 
     let text: str = gen.generate(prompt, 300u64)?
     parse_expanded_queries(text, query, include_lexical)
 }
+
+/// Generation engine interface: raw text generation and query expansion.
+pub service GenerationEngine {
+    fn generate(prompt: str, max_tokens: u64) -> str fails { qmd.error.Error };
+    fn expand_query(query: str, include_lexical: bool) -> Vec<qmd.search.Query> fails { qmd.error.Error };
+}
+
+/// Remote generation engine over the OpenAI-compatible `/chat/completions`
+/// endpoint. `max_tokens` is ignored by the remote driver (matching Rust).
+pub layer RemoteGeneration(driver: qmd.models.engine.RemoteDriver): GenerationEngine needs { qmd.models.engine.Transport } {
+    fn generate(prompt: str, _max_tokens: u64) -> str fails { qmd.error.Error } {
+        qmd.models.engine.RemoteDriver.complete(driver, prompt)?
+    }
+
+    fn expand_query(query: str, include_lexical: bool) -> Vec<qmd.search.Query> fails { qmd.error.Error } {
+        qmd.models.engine.RemoteDriver.expand_query(driver, query, include_lexical)?
+    }
+}
+
+/// No-op generation engine: empty text and simple (non-LLM) expansion.
+pub layer NoopGeneration: GenerationEngine {
+    fn generate(_prompt: str, _max_tokens: u64) -> str fails { qmd.error.Error } { "" }
+
+    fn expand_query(query: str, include_lexical: bool) -> Vec<qmd.search.Query> fails { qmd.error.Error } {
+        parse_expanded_queries("", query, include_lexical)
+    }
+}

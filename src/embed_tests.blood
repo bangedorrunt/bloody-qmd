@@ -1,0 +1,75 @@
+namespace qmd.embed_tests
+
+priv layer EmbedFakeTransport(reply: str, expect_url: str, expect_contains: str): qmd.models.engine.Transport {
+    fn post_json(url: str, _bearer: Option<str>, body: str) -> str fails { qmd.error.Error } {
+        if url != expect_url {
+            fail qmd.error.Error.Http("unexpected url: ${url}")
+        }
+        if !body.contains(expect_contains) {
+            fail qmd.error.Error.Http("unexpected body: ${body}")
+        }
+        reply.clone()
+    }
+}
+
+priv layer FakeEmbedding(reply: Vec<f32>): qmd.embed.EmbeddingEngine {
+    fn embed_document(_text: str, _title: Option<str>) -> Vec<f32> fails { qmd.error.Error } { reply.clone() }
+    fn embed_query(_query: str) -> Vec<f32> fails { qmd.error.Error } { reply.clone() }
+}
+
+test "embed: cosine similarity matches the Rust f32 formula" {
+    assert qmd.embed.cosine_similarity([1.0f32, 0.0f32], [1.0f32, 0.0f32]) > 0.999999f32
+    assert qmd.embed.cosine_similarity([1.0f32, 0.0f32], [0.0f32, 1.0f32]) == 0.0f32
+    assert qmd.embed.cosine_similarity([1.0f32], [1.0f32, 0.0f32]) == 0.0f32
+    assert qmd.embed.cosine_similarity([], []) == 0.0f32
+    assert qmd.embed.cosine_similarity([0.0f32, 0.0f32], [1.0f32, 0.0f32]) == 0.0f32
+    assert qmd.embed.cosine_similarity([1.0f32, 2.0f32], [2.0f32, 4.0f32]) > 0.999999f32
+}
+
+test "embed: document and query formatting match the Rust prefixes" {
+    assert qmd.embed.fmt_document("body", .Some("Title")) == "title: Title | text: body"
+    assert qmd.embed.fmt_document("body", .None) == "title: none | text: body"
+    assert qmd.embed.fmt_query("hello") == "task: search result | query: hello"
+}
+
+test "embed: RemoteEmbedding drives the embeddings endpoint" {
+    let drv = qmd.models.engine.RemoteDriver.ollama("http://x/v1", "m")
+    provide {
+        qmd.embed_tests.EmbedFakeTransport(
+            "{\"data\":[{\"embedding\":[0.5,0.5]}]}",
+            "http://x/v1/embeddings",
+            "\"input\":\"title: T | text: body\"",
+        ),
+    } {
+        provide { qmd.embed.RemoteEmbedding(drv) } {
+            let v = qmd.embed.EmbeddingEngine.embed_document("body", .Some("T"))?
+            assert v.len() == 2u64
+            assert v[0] == 0.5f32
+        }
+    }
+    provide {
+        qmd.embed_tests.EmbedFakeTransport(
+            "{\"data\":[{\"embedding\":[1.0]}]}",
+            "http://x/v1/embeddings",
+            "\"input\":\"task: search result | query: q\"",
+        ),
+    } {
+        provide { qmd.embed.RemoteEmbedding(drv) } {
+            let v = qmd.embed.EmbeddingEngine.embed_query("q")?
+            assert v.len() == 1u64
+            assert v[0] == 1.0f32
+        }
+    }
+}
+
+test "embed: fake and noop engines satisfy the interface" {
+    provide { qmd.embed_tests.FakeEmbedding([2.0f32, 3.0f32]) } {
+        let v = qmd.embed.EmbeddingEngine.embed_query("q")?
+        assert v.len() == 2u64
+        assert v[1] == 3.0f32
+    }
+    provide { qmd.embed.NoopEmbedding } {
+        assert qmd.embed.EmbeddingEngine.embed_query("q")?.len() == 0u64
+        assert qmd.embed.EmbeddingEngine.embed_document("d", .None)?.len() == 0u64
+    }
+}

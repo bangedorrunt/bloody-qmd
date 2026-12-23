@@ -1,0 +1,199 @@
+namespace qmd.search_flows_tests
+
+priv fn open_mem() -> qmd.store.Store needs { std.sys.Fs } fails { qmd.error.Error } {
+    qmd.store.Store.open_path_with("/t.sqlite", qmd.collections.Config {}, 0u64)?
+}
+
+priv fn insert_doc(
+    mut store: qmd.store.Store,
+    collection: str,
+    path: str,
+    title: str,
+    body: str,
+    embedding: Option<Vec<f32>>,
+) -> () needs { std.sys.Fs } fails { qmd.error.Error } {
+    let hash: str = qmd.ingest.hash_content(body)
+    qmd.store.Store.insert_content(mut store, hash, body, .None, "2026-01-01T00:00:00Z")?
+    qmd.store.Store.insert_document(mut store, qmd.store.NewDocument {
+        collection: collection.clone(),
+        path: path.clone(),
+        title: title.clone(),
+        hash: hash.clone(),
+        created_at: "2026-01-01T00:00:00Z",
+        modified_at: "2026-01-01T00:00:00Z",
+    })?
+    match embedding {
+        .Some(emb) => {
+            let chunks: Vec<qmd.store.ChunkEmbedding> = [qmd.store.ChunkEmbedding.new(0u64, emb)]
+            qmd.store.Store.replace_embeddings_for_hash(mut store, hash, chunks, "test-model", "2026-01-01T00:00:00Z")?
+        },
+        .None => (),
+    }
+}
+
+priv layer FlowEmbedding(reply: Vec<f32>): qmd.embed.EmbeddingEngine {
+    fn embed_document(_text: str, _title: Option<str>) -> Vec<f32> fails { qmd.error.Error } { reply.clone() }
+    fn embed_query(_query: str) -> Vec<f32> fails { qmd.error.Error } { reply.clone() }
+}
+
+priv layer FlowRerank: qmd.rerank.RerankEngine {
+    fn rerank(_query: str, candidates: Vec<qmd.rerank.RerankCandidate>) -> Vec<qmd.rerank.Scored> fails { qmd.error.Error } {
+        let out: Vec<qmd.rerank.Scored> = []
+        for i in 0..candidates.len() {
+            out.push(qmd.rerank.Scored { key: candidates[i].key.clone(), score: 0.5f32, index: i })
+        }
+        out
+    }
+}
+
+priv layer FailingEmbedding: qmd.embed.EmbeddingEngine {
+    fn embed_document(_text: str, _title: Option<str>) -> Vec<f32> fails { qmd.error.Error } {
+        fail qmd.error.Error.Model("embed failed")
+    }
+    fn embed_query(_query: str) -> Vec<f32> fails { qmd.error.Error } {
+        fail qmd.error.Error.Model("embed failed")
+    }
+}
+
+test "search_flows: FTS search returns matches and respects min_score" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, qmd.embed.NoopEmbedding, qmd.generate.NoopGeneration, qmd.rerank.NoopRerank } {
+        let store = open_mem()?
+        defer qmd.store.Store.close(move store)
+        insert_doc(mut store, "c", "a.md", "Alpha", "alpha beta gamma", .None)?
+        insert_doc(mut store, "c", "b.md", "Beta", "beta delta", .None)?
+        let req = qmd.search_flows.SearchRequest { query: "alpha", collections: ["c"], limit: 10u64 }
+        let out = qmd.search_flows.search_flow(mut store, req)?
+        assert out.results.len() == 1u64
+        assert out.results[0].doc.path == "a.md"
+        assert out.notes.len() == 0u64
+        let filtered = qmd.search_flows.search_flow(mut store, qmd.search_flows.SearchRequest {
+            query: "alpha",
+            collections: ["c"],
+            limit: 10u64,
+            min_score: .Some(1.5),
+        })?
+        assert filtered.results.len() == 0u64
+    }
+}
+
+test "search_flows: empty query fails and invalid FTS query falls back to semantic" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, qmd.search_flows_tests.FlowEmbedding([1.0f32, 0.0f32]), qmd.generate.NoopGeneration, qmd.rerank.NoopRerank } {
+        let store = open_mem()?
+        defer qmd.store.Store.close(move store)
+        insert_doc(mut store, "c", "a.md", "Alpha", "alpha beta gamma", .Some([1.0f32, 0.0f32]))?
+        let empty = try qmd.search_flows.search_flow(mut store, qmd.search_flows.SearchRequest { query: "   " })
+        assert empty is .Err
+        let out = qmd.search_flows.search_flow(mut store, qmd.search_flows.SearchRequest {
+            query: "a",
+            collections: ["c"],
+            limit: 10u64,
+        })?
+        assert out.notes.len() == 1u64
+        assert out.notes[0] == "note: query not suitable for keyword search; using semantic search"
+        assert out.results.len() == 1u64
+        assert out.results[0].doc.path == "a.md"
+    }
+}
+
+test "search_flows: valid FTS query with no hits falls back to semantic" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, qmd.search_flows_tests.FlowEmbedding([1.0f32, 0.0f32]), qmd.generate.NoopGeneration, qmd.rerank.NoopRerank } {
+        let store = open_mem()?
+        defer qmd.store.Store.close(move store)
+        insert_doc(mut store, "c", "a.md", "Alpha", "alpha beta gamma", .Some([1.0f32, 0.0f32]))?
+        let out = qmd.search_flows.search_flow(mut store, qmd.search_flows.SearchRequest {
+            query: "zzzz",
+            collections: ["c"],
+            limit: 10u64,
+        })?
+        assert out.notes.len() == 1u64
+        assert out.notes[0] == "note: FTS returned no results for \"zzzz\"; falling back to semantic search"
+        assert out.results.len() == 1u64
+    }
+}
+
+test "search_flows: deep search and multi-collection dedupe/sort/truncate" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, qmd.search_flows_tests.FlowEmbedding([1.0f32, 0.0f32]), qmd.generate.NoopGeneration, qmd.search_flows_tests.FlowRerank } {
+        let store = open_mem()?
+        defer qmd.store.Store.close(move store)
+        insert_doc(mut store, "c1", "a.md", "Alpha", "alpha beta gamma", .Some([1.0f32, 0.0f32]))?
+        insert_doc(mut store, "c2", "b.md", "Beta", "alpha delta", .Some([0.8f32, 0.2f32]))?
+        let out = qmd.search_flows.search_flow(mut store, qmd.search_flows.SearchRequest {
+            query: "alpha",
+            collections: ["c1", "c2"],
+            limit: 1u64,
+            deep: true,
+        })?
+        assert out.results.len() == 1u64
+        let query_out = qmd.search_flows.query_flow(mut store, qmd.search_flows.SearchRequest {
+            query: "alpha",
+            collections: ["c1", "c2"],
+            limit: 10u64,
+        })?
+        assert query_out.results.len() == 2u64
+    }
+}
+
+test "search_flows: vsearch embeds the query and falls back for invalid vec queries" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, qmd.search_flows_tests.FlowEmbedding([1.0f32, 0.0f32]), qmd.generate.NoopGeneration, qmd.rerank.NoopRerank } {
+        let store = open_mem()?
+        defer qmd.store.Store.close(move store)
+        insert_doc(mut store, "c", "a.md", "Alpha", "alpha beta gamma", .Some([1.0f32, 0.0f32]))?
+        let out = qmd.search_flows.vsearch_flow(mut store, qmd.search_flows.SearchRequest {
+            query: "semantic query",
+            collections: ["c"],
+            limit: 10u64,
+        })?
+        assert out.results.len() == 1u64
+        assert out.results[0].doc.path == "a.md"
+        assert out.notes.len() == 0u64
+        let fallback = qmd.search_flows.vsearch_flow(mut store, qmd.search_flows.SearchRequest {
+            query: "a",
+            collections: ["c"],
+            limit: 10u64,
+            min_score: .Some(0.99),
+        })?
+        assert fallback.notes.len() == 2u64
+        assert fallback.notes[0] == "note: query not suitable for semantic search; falling back to keyword/hybrid search"
+        assert fallback.notes[1] == "note: query not suitable for keyword search; using semantic search"
+        assert fallback.results.len() == 1u64
+    }
+}
+
+test "search_flows: full loads bodies and embed_flow embeds unembedded docs" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Env.Empty, qmd.search_flows_tests.FlowEmbedding([0.5f32, 0.5f32]), qmd.generate.NoopGeneration, qmd.rerank.NoopRerank } {
+        let store = open_mem()?
+        defer qmd.store.Store.close(move store)
+        insert_doc(mut store, "c", "a.md", "Alpha", "alpha beta gamma", .None)?
+        let full = qmd.search_flows.search_flow(mut store, qmd.search_flows.SearchRequest {
+            query: "alpha",
+            collections: ["c"],
+            limit: 10u64,
+            full: true,
+        })?
+        assert full.results.len() == 1u64
+        assert full.results[0].doc.body == .Some("alpha beta gamma")
+        let report = qmd.search_flows.embed_flow(mut store, qmd.search_flows.EmbedOptions {})?
+        assert report.total == 1u64
+        assert report.embedded == 1u64
+        assert report.warnings.len() == 0u64
+        let again = qmd.search_flows.embed_flow(mut store, qmd.search_flows.EmbedOptions {})?
+        assert again.total == 0u64
+        assert again.messages[0] == "All documents already have embeddings."
+        let forced = qmd.search_flows.embed_flow(mut store, qmd.search_flows.EmbedOptions { force: true })?
+        assert forced.cleared == 1u64
+        assert forced.embedded == 1u64
+    }
+}
+
+test "search_flows: embed_flow reports embed failures as warnings" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Env.Empty, qmd.search_flows_tests.FailingEmbedding } {
+        let store = open_mem()?
+        defer qmd.store.Store.close(move store)
+        insert_doc(mut store, "c", "a.md", "Alpha", "alpha beta gamma", .None)?
+        let report = qmd.search_flows.embed_flow(mut store, qmd.search_flows.EmbedOptions {})?
+        assert report.total == 1u64
+        assert report.embedded == 0u64
+        assert report.warnings.len() == 1u64
+        assert report.warnings[0].contains("warning: embed failed for a.md")
+    }
+}

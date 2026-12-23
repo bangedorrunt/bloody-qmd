@@ -1,0 +1,126 @@
+namespace qmd.rerank_tests
+
+priv layer RerankFakeTransport(reply: str, expect_url: str, expect_contains: str): qmd.models.engine.Transport {
+    fn post_json(url: str, _bearer: Option<str>, body: str) -> str fails { qmd.error.Error } {
+        if url != expect_url {
+            fail qmd.error.Error.Http("unexpected url: ${url}")
+        }
+        if !body.contains(expect_contains) {
+            fail qmd.error.Error.Http("unexpected body: ${body}")
+        }
+        reply.clone()
+    }
+}
+
+priv layer FakeRerank: qmd.rerank.RerankEngine {
+    fn rerank(_query: str, candidates: Vec<qmd.rerank.RerankCandidate>) -> Vec<qmd.rerank.Scored> fails { qmd.error.Error } {
+        let out: Vec<qmd.rerank.Scored> = []
+        for i in 0..candidates.len() {
+            out.push(qmd.rerank.Scored { key: candidates[i].key.clone(), score: 0.5f32, index: i })
+        }
+        out
+    }
+}
+
+test "rerank: prompt template matches the Rust Qwen3 reranker template" {
+    let p = qmd.rerank.format_reranker_prompt("q", "doc")
+    let expected = "<|im_start|>system\nJudge whether the Document is relevant to the Query. Answer only \"yes\" or \"no\".<|im_end|>\n<|im_start|>user\n<Query>q</Query>\n<Document>doc</Document>\nIs the document relevant to the query?<|im_end|>\n<|im_start|>assistant\n"
+    assert p == expected
+}
+
+test "rerank: softmax_pair and candidate_document" {
+    assert qmd.rerank.softmax_pair(1.0f32, 1.0f32) == 0.5f32
+    assert qmd.rerank.softmax_pair(2.0f32, 0.0f32) > 0.8f32
+    assert qmd.rerank.softmax_pair(0.0f32, 2.0f32) < 0.2f32
+    let with_title = qmd.rerank.RerankCandidate { key: "k", text: "body", title: .Some("T") }
+    assert qmd.rerank.candidate_document(with_title) == "T\n\nbody"
+    let no_title = qmd.rerank.RerankCandidate { key: "k", text: "body", title: .None }
+    assert qmd.rerank.candidate_document(no_title) == "body"
+}
+
+test "rerank: blend weights and blended scores match the Rust positions" {
+    assert qmd.rerank.rerank_blend_weight(0u64) == 0.75
+    assert qmd.rerank.rerank_blend_weight(2u64) == 0.75
+    assert qmd.rerank.rerank_blend_weight(3u64) == 0.60
+    assert qmd.rerank.rerank_blend_weight(9u64) == 0.60
+    assert qmd.rerank.rerank_blend_weight(10u64) == 0.40
+    let b0 = qmd.rerank.blend_rerank_score(1.0, 0.0, 0u64)
+    assert b0 > 0.249 && b0 < 0.251
+    let b5 = qmd.rerank.blend_rerank_score(1.0, 0.0, 5u64)
+    assert b5 > 0.399 && b5 < 0.401
+    let b10 = qmd.rerank.blend_rerank_score(1.0, 0.0, 10u64)
+    assert b10 > 0.599 && b10 < 0.601
+}
+
+test "rerank: sort_scored orders by descending score" {
+    let sorted = qmd.rerank.sort_scored([
+        qmd.rerank.Scored { key: "a", score: 0.2f32, index: 0u64 },
+        qmd.rerank.Scored { key: "b", score: 0.9f32, index: 1u64 },
+        qmd.rerank.Scored { key: "c", score: 0.5f32, index: 2u64 },
+    ])
+    assert sorted[0].key == "b"
+    assert sorted[1].key == "c"
+    assert sorted[2].key == "a"
+}
+
+test "rerank: request encoding and response parsing" {
+    let cands: Vec<qmd.rerank.RerankCandidate> = [
+        qmd.rerank.RerankCandidate { key: "a", text: "alpha", title: .None },
+        qmd.rerank.RerankCandidate { key: "b", text: "beta", title: .Some("B") },
+    ]
+    let req = qmd.rerank.build_rerank_request("m", "q", cands)
+    assert req == "{\"model\":\"m\",\"query\":\"q\",\"documents\":[\"alpha\",\"B\\n\\nbeta\"]}"
+    let scored = qmd.rerank.parse_rerank_response(
+        "{\"results\":[{\"index\":0,\"relevance_score\":0.2},{\"index\":1,\"relevance_score\":0.8}]}",
+        cands,
+    )?
+    assert scored.len() == 2u64
+    assert scored[0].key == "b"
+    assert scored[0].score == 0.8f32
+    assert scored[1].key == "a"
+    let partial = qmd.rerank.parse_rerank_response(
+        "{\"results\":[{\"index\":1,\"relevance_score\":0.8}]}",
+        cands,
+    )?
+    assert partial[0].key == "b"
+    assert partial[1].key == "a"
+    assert partial[1].score == 0.0f32
+    let missing = try qmd.rerank.parse_rerank_response("{\"nope\":[]}", cands)
+    assert missing is .Err
+}
+
+test "rerank: RemoteRerank posts to /rerank and returns sorted scores" {
+    let drv = qmd.models.engine.RemoteDriver.ollama("http://x/v1", "m")
+    let cands: Vec<qmd.rerank.RerankCandidate> = [
+        qmd.rerank.RerankCandidate { key: "a", text: "alpha", title: .None },
+        qmd.rerank.RerankCandidate { key: "b", text: "beta", title: .None },
+    ]
+    provide {
+        qmd.rerank_tests.RerankFakeTransport(
+            "{\"results\":[{\"index\":0,\"relevance_score\":0.1},{\"index\":1,\"relevance_score\":0.9}]}",
+            "http://x/v1/rerank",
+            "\"documents\":[\"alpha\",\"beta\"]",
+        ),
+    } {
+        provide { qmd.rerank.RemoteRerank(drv) } {
+            let scored = qmd.rerank.RerankEngine.rerank("q", cands)?
+            assert scored.len() == 2u64
+            assert scored[0].key == "b"
+            assert scored[0].score == 0.9f32
+        }
+    }
+}
+
+test "rerank: fake and noop engines satisfy the interface" {
+    let cands: Vec<qmd.rerank.RerankCandidate> = [
+        qmd.rerank.RerankCandidate { key: "a", text: "alpha", title: .None },
+    ]
+    provide { qmd.rerank_tests.FakeRerank } {
+        let scored = qmd.rerank.RerankEngine.rerank("q", cands)?
+        assert scored.len() == 1u64
+        assert scored[0].score == 0.5f32
+    }
+    provide { qmd.rerank.NoopRerank } {
+        assert qmd.rerank.RerankEngine.rerank("q", cands)?.len() == 0u64
+    }
+}

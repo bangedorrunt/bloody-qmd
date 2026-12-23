@@ -1,0 +1,148 @@
+namespace qmd.rerank
+
+// Cross-encoder reranking interface and pure helpers ported from
+// `qmd/src/rerank.rs`. The GGUF engine implements `RerankEngine` in Phase 3;
+// the remote layer targets a llama.cpp-style `/rerank` endpoint.
+
+/// Scored rerank result.
+@derive(Eq)
+pub struct Scored {
+    pub key: str
+    pub score: f32
+    pub index: u64
+}
+
+/// One rerank candidate: key, text, and optional title.
+@derive(Eq)
+pub struct RerankCandidate {
+    pub key: str
+    pub text: str
+    pub title: Option<str> = .None
+}
+
+/// Format a query + document pair using the Qwen3-reranker chat template.
+pub fn format_reranker_prompt(query: str, document: str) -> str {
+    "<|im_start|>system\nJudge whether the Document is relevant to the Query. Answer only \"yes\" or \"no\".<|im_end|>\n<|im_start|>user\n<Query>${query}</Query>\n<Document>${document}</Document>\nIs the document relevant to the query?<|im_end|>\n<|im_start|>assistant\n"
+}
+
+/// Softmax over two logits, returning P(a).
+pub fn softmax_pair(a: f32, b: f32) -> f32 {
+    let max: f32 = if a > b { a } else { b }
+    let ea: f32 = std.f32.exp(a - max)
+    let eb: f32 = std.f32.exp(b - max)
+    ea / (ea + eb)
+}
+
+/// Candidate document text: `title\n\ntext` when a title is present.
+pub fn candidate_document(c: RerankCandidate) -> str {
+    match c.title {
+        .Some(t) => "${t}\n\n${c.text}",
+        .None => c.text.clone(),
+    }
+}
+
+/// Blend weight for a reranker score based on the original RRF position.
+pub fn rerank_blend_weight(pos: u64) -> f64 {
+    if pos <= 2u64 {
+        0.75
+    } else if pos <= 9u64 {
+        0.60
+    } else {
+        0.40
+    }
+}
+
+/// Position-aware blend of an RRF score and a reranker score.
+pub fn blend_rerank_score(rrf_score: f64, rerank_score: f64, pos: u64) -> f64 {
+    let blend: f64 = rerank_blend_weight(pos)
+    std.f64.fma(1.0 - blend, rrf_score, blend * rerank_score)
+}
+
+/// Sort scored results by descending score (stable).
+pub fn sort_scored(move scored: Vec<Scored>) -> Vec<Scored> {
+    scored.sort_by({ (a: Scored, b: Scored) -> Ordering => {
+        if a.score > b.score { .Less } else if a.score < b.score { .Greater } else { .Equal }
+    } })
+    scored
+}
+
+/// Reranking engine interface.
+pub service RerankEngine {
+    fn rerank(query: str, candidates: Vec<RerankCandidate>) -> Vec<Scored> fails { qmd.error.Error };
+}
+
+/// Request body for a llama.cpp-style `/rerank` endpoint.
+@derive(std.Json, Eq)
+pub struct RerankRequest {
+    pub model: str
+    pub query: str
+    pub documents: Vec<str>
+}
+
+/// Encode a `/rerank` request body.
+pub fn build_rerank_request(model: str, query: str, candidates: Vec<RerankCandidate>) -> str {
+    let docs: Vec<str> = []
+    for c in candidates {
+        docs.push(candidate_document(c))
+    }
+    std.json.encode(RerankRequest {
+        model: model.clone(),
+        query: query.clone(),
+        documents: docs,
+    })
+}
+
+/// Parse a `/rerank` response (`results[].{index, relevance_score}`) into
+/// scored candidates sorted by descending score. Missing candidates keep 0.0.
+pub fn parse_rerank_response(body: str, candidates: Vec<RerankCandidate>) -> Vec<Scored> fails { qmd.error.Error } {
+    let out: Vec<Scored> = []
+    for i in 0..candidates.len() {
+        out.push(Scored { key: candidates[i].key.clone(), score: 0.0f32, index: i })
+    }
+    let bytes: [u8] = body
+    let root: std.json.Cursor = std.json.Cursor.new(bytes)
+    let results: std.json.Cursor = try { root.field("results")? } catch {
+        std.json.Bad { .. } => fail qmd.error.Error.Model("no rerank results in response"),
+    }
+    let it: std.json.Cursor = results
+    loop {
+        let next: Option<std.json.Cursor> = try { it.next_elem()? } catch {
+            std.json.Bad { .. } => fail qmd.error.Error.Json("invalid rerank response"),
+        }
+        match next {
+            .Some(elem) => {
+                let idx: u64 = try { elem.u64_or("index", 0u64)? } catch {
+                    std.json.Bad { .. } => fail qmd.error.Error.Json("invalid rerank response"),
+                }
+                let score: f64 = try { elem.f64_or("relevance_score", 0.0)? } catch {
+                    std.json.Bad { .. } => fail qmd.error.Error.Json("invalid rerank response"),
+                }
+                if idx < out.len() {
+                    let s: Scored = out[idx].clone()
+                    s.score = score.to_f32()
+                    out[idx] = s
+                }
+            },
+            .None => break,
+        }
+    }
+    sort_scored(move out)
+}
+
+/// Remote rerank engine over a llama.cpp-style `/rerank` endpoint.
+pub layer RemoteRerank(driver: qmd.models.engine.RemoteDriver): RerankEngine needs { qmd.models.engine.Transport } {
+    fn rerank(query: str, candidates: Vec<RerankCandidate>) -> Vec<Scored> fails { qmd.error.Error } {
+        if candidates.len() == 0u64 {
+            return []
+        }
+        let body: str = build_rerank_request(driver.model, query, candidates)
+        let url: str = "${driver.base_url}/rerank"
+        let resp: str = qmd.models.engine.Transport.post_json(url, driver.api_key, body)?
+        parse_rerank_response(resp, candidates)?
+    }
+}
+
+/// No-op reranker for callers that disable reranking.
+pub layer NoopRerank: RerankEngine {
+    fn rerank(_query: str, _candidates: Vec<RerankCandidate>) -> Vec<Scored> fails { qmd.error.Error } { [] }
+}
