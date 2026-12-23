@@ -1408,51 +1408,91 @@ pub fn Store.search_vec(
     limit: u64,
     collection: Option<str>,
 ) -> Vec<qmd.document.SearchResult> needs { std.sys.Fs } fails { qmd.error.Error } {
+    let embeddings: Map<str, Vec<f32>> = Map.new<str, Vec<f32>>()
+    let last_vec_rowid: i64 = 0
+    let vec_chunk: i64 = 500
+    loop {
+        let vrows: bsqlite.RowSet = query_params(
+            mut store.db,
+            "SELECT rowid, hash_seq, embedding FROM vectors_vec WHERE rowid > ?1 ORDER BY rowid ASC LIMIT ?2",
+            [i64_param(last_vec_rowid), i64_param(vec_chunk)],
+        )?
+        if vrows.len() == 0u64 { break }
+        let vr: u64 = 0
+        while vr < vrows.len() {
+            let rowid: i64 = owned_i64(cell_owned(vrows, vr, 0u64) ?? bsqlite.OwnedVal.Null) ?? last_vec_rowid
+            last_vec_rowid = rowid
+            let hash_seq: str = owned_text(cell_owned(vrows, vr, 1u64) ?? bsqlite.OwnedVal.Null) ?? ""
+            let emb_bytes: Vec<u8> = owned_blob(cell_owned(vrows, vr, 2u64) ?? bsqlite.OwnedVal.Null) ?? []
+            embeddings.insert(hash_seq, qmd.store_state.decode_f32s(emb_bytes))
+            vr += 1u64
+        }
+    }
     let coll_filter: str = match collection {
         .Some(_) => " AND d.collection = ?1",
         .None => "",
     }
-    let sql: str = "SELECT d.collection, d.path, d.title, d.hash, d.modified_at, LENGTH(c.doc), c.abstract, cv.pos, v.embedding, d.context FROM documents d JOIN content c ON c.hash = d.hash JOIN content_vectors cv ON cv.hash = d.hash JOIN vectors_vec v ON v.hash_seq = d.hash || '_' || cv.seq WHERE d.active = 1${coll_filter} ORDER BY cv.seq ASC"
-    let rows: bsqlite.RowSet = match collection {
-        .Some(coll) => query_params(mut store.db, sql, [text_param(coll)])?,
-        .None => query_params(mut store.db, sql, [])?,
+    let rowid_param: str = match collection {
+        .Some(_) => "?2",
+        .None => "?1",
     }
+    let limit_param: str = match collection {
+        .Some(_) => "?3",
+        .None => "?2",
+    }
+    let sql: str = "SELECT cv.rowid, d.collection, d.path, d.title, d.hash, d.modified_at, LENGTH(c.doc), c.abstract, cv.pos, cv.seq, d.context FROM documents d JOIN content c ON c.hash = d.hash JOIN content_vectors cv ON cv.hash = d.hash WHERE d.active = 1${coll_filter} AND cv.rowid > ${rowid_param} ORDER BY cv.rowid ASC LIMIT ${limit_param}"
     let best: Map<str, qmd.document.SearchResult> = Map.new<str, qmd.document.SearchResult>()
-    let r: u64 = 0
-    while r < rows.len() {
-        let coll: str = owned_text(cell_owned(rows, r, 0u64) ?? bsqlite.OwnedVal.Null) ?? ""
-        let path: str = owned_text(cell_owned(rows, r, 1u64) ?? bsqlite.OwnedVal.Null) ?? ""
-        let title: str = owned_text(cell_owned(rows, r, 2u64) ?? bsqlite.OwnedVal.Null) ?? ""
-        let hash: str = owned_text(cell_owned(rows, r, 3u64) ?? bsqlite.OwnedVal.Null) ?? ""
-        let modified_at: str = owned_text(cell_owned(rows, r, 4u64) ?? bsqlite.OwnedVal.Null) ?? ""
-        let body_len: i64 = owned_i64(cell_owned(rows, r, 5u64) ?? bsqlite.OwnedVal.Null) ?? 0i64
-        let gist: Option<str> = owned_text(cell_owned(rows, r, 6u64) ?? bsqlite.OwnedVal.Null)
-        let chunk_pos: i64 = owned_i64(cell_owned(rows, r, 7u64) ?? bsqlite.OwnedVal.Null) ?? 0i64
-        let emb_bytes: Vec<u8> = owned_blob(cell_owned(rows, r, 8u64) ?? bsqlite.OwnedVal.Null) ?? []
-        let context: Option<str> = owned_text(cell_owned(rows, r, 9u64) ?? bsqlite.OwnedVal.Null)
-        let emb: Vec<f32> = qmd.store_state.decode_f32s(emb_bytes)
-        let sim: f64 = qmd.store_state.cosine_similarity(query_embedding, emb)
-        let key: str = "${coll}/${path}"
-        let pos: u64 = if chunk_pos < 0i64 { 0u64 } else { chunk_pos.to_u64() }
-        let replace: bool = match best.lookup(key) {
-            .Some(prev) => qmd.store_state.better_chunk(sim, pos, prev.score, prev.chunk_pos),
-            .None => true,
+    let last_rowid: i64 = 0
+    let chunk: i64 = 500
+    loop {
+        let rows: bsqlite.RowSet = match collection.clone() {
+            .Some(coll) => query_params(mut store.db, sql.clone(), [text_param(coll), i64_param(last_rowid), i64_param(chunk)])?,
+            .None => query_params(mut store.db, sql.clone(), [i64_param(last_rowid), i64_param(chunk)])?,
         }
-        if replace {
-            let doc: qmd.document.Document = qmd.document.Document {
-                collection: coll,
-                path,
-                title,
-                hash,
-                modified_at,
-                body_len: if body_len < 0i64 { 0u64 } else { body_len.to_u64() },
-                body: .None,
-                gist,
-                context,
+        if rows.len() == 0u64 { break }
+        let r: u64 = 0
+        while r < rows.len() {
+            let rowid: i64 = owned_i64(cell_owned(rows, r, 0u64) ?? bsqlite.OwnedVal.Null) ?? last_rowid
+            last_rowid = rowid
+            let coll: str = owned_text(cell_owned(rows, r, 1u64) ?? bsqlite.OwnedVal.Null) ?? ""
+            let path: str = owned_text(cell_owned(rows, r, 2u64) ?? bsqlite.OwnedVal.Null) ?? ""
+            let title: str = owned_text(cell_owned(rows, r, 3u64) ?? bsqlite.OwnedVal.Null) ?? ""
+            let hash: str = owned_text(cell_owned(rows, r, 4u64) ?? bsqlite.OwnedVal.Null) ?? ""
+            let modified_at: str = owned_text(cell_owned(rows, r, 5u64) ?? bsqlite.OwnedVal.Null) ?? ""
+            let body_len: i64 = owned_i64(cell_owned(rows, r, 6u64) ?? bsqlite.OwnedVal.Null) ?? 0i64
+            let gist: Option<str> = owned_text(cell_owned(rows, r, 7u64) ?? bsqlite.OwnedVal.Null)
+            let chunk_pos: i64 = owned_i64(cell_owned(rows, r, 8u64) ?? bsqlite.OwnedVal.Null) ?? 0i64
+            let seq: i64 = owned_i64(cell_owned(rows, r, 9u64) ?? bsqlite.OwnedVal.Null) ?? 0i64
+            let context: Option<str> = owned_text(cell_owned(rows, r, 10u64) ?? bsqlite.OwnedVal.Null)
+            let hash_seq: str = "${hash}_${seq}"
+            match embeddings.lookup(hash_seq) {
+                .Some(emb) => {
+                    let sim: f64 = qmd.store_state.cosine_similarity(query_embedding, emb.clone())
+                    let key: str = "${coll}/${path}"
+                    let pos: u64 = if chunk_pos < 0i64 { 0u64 } else { chunk_pos.to_u64() }
+                    let replace: bool = match best.lookup(key) {
+                        .Some(prev) => qmd.store_state.better_chunk(sim, pos, prev.score, prev.chunk_pos),
+                        .None => true,
+                    }
+                    if replace {
+                        let doc: qmd.document.Document = qmd.document.Document {
+                            collection: coll,
+                            path,
+                            title,
+                            hash,
+                            modified_at,
+                            body_len: if body_len < 0i64 { 0u64 } else { body_len.to_u64() },
+                            body: .None,
+                            gist,
+                            context,
+                        }
+                        best.insert(key, qmd.document.SearchResult { doc, score: sim, source: .Vec, chunk_pos: .Some(pos) })
+                    }
+                },
+                .None => (),
             }
-            best.insert(key, qmd.document.SearchResult { doc, score: sim, source: .Vec, chunk_pos: .Some(pos) })
+            r += 1u64
         }
-        r += 1u64
     }
     let results: Vec<qmd.document.SearchResult> = []
     for k in best.keys_view() {
