@@ -1,0 +1,67 @@
+namespace qmd.embed
+
+// Embedding engine interface and pure helpers ported from `qmd/src/embed.rs`.
+// The GGUF engine implements `EmbeddingEngine` in Phase 3; the remote layer
+// drives the OpenAI-compatible `/embeddings` endpoint through `Transport`.
+
+/// Cosine similarity between two vectors, matching the Rust `f32` accumulation.
+pub fn cosine_similarity(a: Vec<f32>, b: Vec<f32>) -> f32 {
+    if a.len() != b.len() || a.len() == 0u64 {
+        return 0.0f32
+    }
+    let dot: f32 = 0.0f32
+    let na2: f32 = 0.0f32
+    let nb2: f32 = 0.0f32
+    for i in 0..a.len() {
+        let x: f32 = a[i]
+        let y: f32 = b[i]
+        dot += x * y
+        na2 += x * x
+        nb2 += y * y
+    }
+    let na: f32 = std.f32.sqrt(na2)
+    let nb: f32 = std.f32.sqrt(nb2)
+    if na == 0.0f32 || nb == 0.0f32 {
+        return 0.0f32
+    }
+    dot / (na * nb)
+}
+
+/// Format document text for embedding (nomic-style prefix).
+pub fn fmt_document(text: str, title: Option<str>) -> str {
+    let t: str = match title {
+        .Some(v) => v.clone(),
+        .None => "none",
+    }
+    "title: ${t} | text: ${text}"
+}
+
+/// Format a query for embedding.
+pub fn fmt_query(query: str) -> str {
+    "task: search result | query: ${query}"
+}
+
+/// Embedding engine interface: documents and queries.
+pub service EmbeddingEngine {
+    fn embed_document(text: str, title: Option<str>) -> Vec<f32> fails { qmd.error.Error };
+    fn embed_query(query: str) -> Vec<f32> fails { qmd.error.Error };
+}
+
+/// Remote embedding engine over the OpenAI-compatible `/embeddings` endpoint.
+pub layer RemoteEmbedding(driver: qmd.models.engine.RemoteDriver): EmbeddingEngine needs { qmd.models.engine.Transport } {
+    fn embed_document(text: str, title: Option<str>) -> Vec<f32> fails { qmd.error.Error } {
+        let formatted: str = fmt_document(text, title)
+        qmd.models.engine.RemoteDriver.embed(driver, formatted)?
+    }
+
+    fn embed_query(query: str) -> Vec<f32> fails { qmd.error.Error } {
+        let formatted: str = fmt_query(query)
+        qmd.models.engine.RemoteDriver.embed(driver, formatted)?
+    }
+}
+
+/// No-op embedding engine for callers that disable semantic search.
+pub layer NoopEmbedding: EmbeddingEngine {
+    fn embed_document(_text: str, _title: Option<str>) -> Vec<f32> fails { qmd.error.Error } { [] }
+    fn embed_query(_query: str) -> Vec<f32> fails { qmd.error.Error } { [] }
+}

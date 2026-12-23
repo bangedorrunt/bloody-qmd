@@ -41,3 +41,74 @@ test "generate: expand_query_with drives a fake generator" {
     assert qs[0].kind == qmd.search.QueryType.Lex
     assert qs[1].kind == qmd.search.QueryType.Vec
 }
+
+priv layer GenFakeTransport(reply: str, expect_url: str, expect_contains: str): qmd.models.engine.Transport {
+    fn post_json(url: str, _bearer: Option<str>, body: str) -> str fails { qmd.error.Error } {
+        if url != expect_url {
+            fail qmd.error.Error.Http("unexpected url: ${url}")
+        }
+        if !body.contains(expect_contains) {
+            fail qmd.error.Error.Http("unexpected body: ${body}")
+        }
+        reply.clone()
+    }
+}
+
+priv layer FakeGeneration: qmd.generate.GenerationEngine {
+    fn generate(_prompt: str, _max_tokens: u64) -> str fails { qmd.error.Error } {
+        "lex: alpha keywords\nvec: alpha semantic\n"
+    }
+    fn expand_query(query: str, include_lexical: bool) -> Vec<qmd.search.Query> fails { qmd.error.Error } {
+        qmd.generate.parse_expanded_queries("lex: alpha keywords\nvec: alpha semantic\n", query, include_lexical)
+    }
+}
+
+test "generate: GenerationEngine service and fake layer" {
+    provide { qmd.generate_tests.FakeGeneration } {
+        let text = qmd.generate.GenerationEngine.generate("p", 10u64)?
+        assert text.contains("lex: alpha keywords")
+        let all = qmd.generate.GenerationEngine.expand_query("alpha beta", true)?
+        assert all.len() == 2u64
+        assert all[0].kind == qmd.search.QueryType.Lex
+        let no_lex = qmd.generate.GenerationEngine.expand_query("alpha beta", false)?
+        assert no_lex.len() == 1u64
+        assert no_lex[0].kind == qmd.search.QueryType.Vec
+    }
+}
+
+test "generate: RemoteGeneration uses the remote driver and engine prompt" {
+    let drv = qmd.models.engine.RemoteDriver.ollama("http://x/v1", "m")
+    provide {
+        qmd.generate_tests.GenFakeTransport(
+            "{\"choices\":[{\"message\":{\"content\":\"lex: alpha keywords\\nvec: alpha semantic\\nhyde: beta hypothetical\\n\"}}]}",
+            "http://x/v1/chat/completions",
+            "Expand this search query into different forms for retrieval.",
+        ),
+    } {
+        provide { qmd.generate.RemoteGeneration(drv) } {
+            let qs = qmd.generate.GenerationEngine.expand_query("alpha beta", true)?
+            assert qs.len() == 3u64
+        }
+    }
+    provide {
+        qmd.generate_tests.GenFakeTransport(
+            "{\"choices\":[{\"message\":{\"content\":\"generated\"}}]}",
+            "http://x/v1/chat/completions",
+            "\"content\":\"p\"",
+        ),
+    } {
+        provide { qmd.generate.RemoteGeneration(drv) } {
+            assert qmd.generate.GenerationEngine.generate("p", 300u64)? == "generated"
+        }
+    }
+}
+
+test "generate: NoopGeneration returns empty text and simple expansion" {
+    provide { qmd.generate.NoopGeneration } {
+        assert qmd.generate.GenerationEngine.generate("p", 10u64)? == ""
+        let all = qmd.generate.GenerationEngine.expand_query("alpha beta", true)?
+        assert all.len() == 3u64
+        let no_lex = qmd.generate.GenerationEngine.expand_query("alpha beta", false)?
+        assert no_lex.len() == 2u64
+    }
+}

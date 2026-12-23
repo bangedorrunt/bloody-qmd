@@ -36,6 +36,15 @@ pub struct IngestOptions {
     pub force: bool = false
 }
 
+/// Flags for hybrid search orchestration (`structured_search` /
+/// `search_with_queries`). Rust takes optional generator/reranker references;
+/// Blood services are always provided, so these flags disable the phases.
+@derive(Eq, Copy)
+pub struct SearchOptions {
+    pub expand: bool = true
+    pub rerank: bool = true
+}
+
 /// Collection info from the database.
 @derive(Eq)
 pub struct CollectionInfo {
@@ -1875,4 +1884,265 @@ pub fn Store.ingest_collection(
 
 pub fn Store.drift_needs_reindex(active: u64, disk: u64) -> bool {
     qmd.ingest.drift_needs_reindex(active, disk)
+}
+
+// ─── Hybrid search orchestration ────────────────────────────────────────────
+
+/// Attach folder context descriptions to search results (Rust `attach_context`).
+pub fn Store.attach_context(store: Store, results: Vec<qmd.document.SearchResult>) -> Vec<qmd.document.SearchResult> {
+    let out: Vec<qmd.document.SearchResult> = []
+    for r in results {
+        let r2: qmd.document.SearchResult = r.clone()
+        r2.doc.context = qmd.collections.resolve_context(store.cfg, r2.doc.collection, r2.doc.path)
+        out.push(r2)
+    }
+    out
+}
+
+priv fn collect_search_results(
+    results: Vec<qmd.document.SearchResult>,
+    weight: f64,
+    mut all_lists: Vec<Vec<str>>,
+    mut all_weights: Vec<f64>,
+    mut result_map: Map<str, qmd.document.SearchResult>,
+) {
+    let keys: Vec<str> = []
+    for r in results {
+        let key: str = r.doc.display_path()
+        keys.push(key.clone())
+        if !result_map.contains(key) {
+            result_map.insert(key, r.clone())
+        }
+    }
+    if keys.len() > 0u64 {
+        all_lists.push(keys)
+        all_weights.push(weight)
+    }
+}
+
+priv fn find_result_pos(results: Vec<qmd.document.SearchResult>, key: str) -> Option<u64> {
+    for i in 0..results.len() {
+        if results[i].doc.display_path() == key {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+/// Expand the user query into sub-queries using the generation engine or cache.
+pub fn Store.expand_queries(
+    mut store: Store,
+    query: str,
+    fts_scores: Vec<f64>,
+    expand: bool,
+) -> Vec<qmd.search.Query>
+needs { std.sys.Fs, std.sys.Clock, qmd.generate.GenerationEngine } {
+    if !expand || qmd.search.has_strong_signal(fts_scores) {
+        return qmd.search.Query.expand_simple(query)
+    }
+    let cache_key: str = Store.cache_key("expand", query)
+    let cached: Option<str> = match try { Store.cache_get(mut store, cache_key)? } {
+        .Ok(v) => v,
+        .Err(_) => .None,
+    }
+    if cached is .Some(raw) {
+        return qmd.search.Query.from_llm_output(raw, query)
+    }
+    let expanded_res: Result<Vec<qmd.search.Query>, qmd.error.Error> = try {
+        qmd.generate.GenerationEngine.expand_query(query, true)?
+    }
+    let expanded: Vec<qmd.search.Query> = match expanded_res {
+        .Ok(v) => v,
+        .Err(_) => return qmd.search.Query.expand_simple(query),
+    }
+    let raw: str = qmd.search.serialize_queries(expanded)
+    match try { Store.cache_set(mut store, cache_key, raw)? } {
+        .Ok(_) => (),
+        .Err(_) => (),
+    }
+    expanded
+}
+
+/// Apply reranking to the top results, blending reranker scores with RRF rank.
+pub fn Store.apply_reranking(
+    mut store: Store,
+    query: str,
+    results: Vec<qmd.document.SearchResult>,
+    limit: u64,
+) -> Vec<qmd.document.SearchResult>
+needs { std.sys.Fs, qmd.rerank.RerankEngine } {
+    let top_n: u64 = if results.len() < limit * 2u64 { results.len() } else { limit * 2u64 }
+    let candidates: Vec<qmd.rerank.RerankCandidate> = []
+    for i in 0..top_n {
+        let r: qmd.document.SearchResult = results[i].clone()
+        let body: Option<str> = match try { Store.get_body_by_hash(mut store, r.doc.hash)? } {
+            .Ok(v) => v,
+            .Err(_) => .None,
+        }
+        if body is .Some(text) {
+            let snippet: qmd.search.Snippet = qmd.search.extract_snippet(text, query, 4000u64, r.chunk_pos)
+            candidates.push(qmd.rerank.RerankCandidate {
+                key: r.doc.display_path(),
+                text: snippet.text,
+                title: .Some(r.doc.title.clone()),
+            })
+        }
+    }
+    if candidates.len() == 0u64 {
+        return results.clone()
+    }
+    let scored_res: Result<Vec<qmd.rerank.Scored>, qmd.error.Error> = try {
+        qmd.rerank.RerankEngine.rerank(query, candidates)?
+    }
+    let scored: Vec<qmd.rerank.Scored> = match scored_res {
+        .Ok(v) => v,
+        .Err(_) => return results.clone(),
+    }
+    let ranked_output: Vec<qmd.document.SearchResult> = []
+    let remaining: Vec<qmd.document.SearchResult> = results.clone()
+    for s in scored {
+        let pos: Option<u64> = find_result_pos(remaining, s.key)
+        if pos is .Some(p) {
+            let removed: Result<qmd.document.SearchResult, std.NotFound> = try { remaining.swap_remove(p)? }
+            match removed {
+                .Ok(r) => {
+                    let rrf_score: f64 = r.score
+                    let rerank_score: f64 = s.score.to_f64()
+                    let blend: f64 = qmd.rerank.rerank_blend_weight(p)
+                    let r2: qmd.document.SearchResult = r
+                    r2.score = std.f64.fma(1.0 - blend, rrf_score, blend * rerank_score)
+                    ranked_output.push(r2)
+                },
+                .Err(_) => (),
+            }
+        }
+    }
+    ranked_output.sort_by({ (a: qmd.document.SearchResult, b: qmd.document.SearchResult) -> Ordering => {
+        if a.score > b.score { .Less } else if a.score < b.score { .Greater } else { .Equal }
+    } })
+    for r in move remaining {
+        ranked_output.push(r)
+    }
+    ranked_output
+}
+
+/// Shared search pipeline: FTS + sub-queries -> RRF -> normalize -> rerank.
+pub fn Store.execute_search_pipeline(
+    mut store: Store,
+    query: str,
+    queries: Vec<qmd.search.Query>,
+    initial_fts: Vec<qmd.document.SearchResult>,
+    limit: u64,
+    collection: Option<str>,
+    opts: SearchOptions,
+) -> Vec<qmd.document.SearchResult>
+needs { std.sys.Fs, qmd.embed.EmbeddingEngine, qmd.rerank.RerankEngine } {
+    let fetch_limit: u64 = limit * 3u64
+    let all_lists: Vec<Vec<str>> = []
+    let all_weights: Vec<f64> = []
+    let result_map: Map<str, qmd.document.SearchResult> = Map.new<str, qmd.document.SearchResult>()
+    collect_search_results(initial_fts, 1.0, mut all_lists, mut all_weights, mut result_map)
+    let has_vecs: bool = match try { Store.has_vectors(mut store)? } {
+        .Ok(v) => v,
+        .Err(_) => false,
+    }
+    for q in queries {
+        match q.kind {
+            .Lex => {
+                match try { Store.search_fts(mut store, q.text, fetch_limit, collection)? } {
+                    .Ok(hits) => collect_search_results(hits, 0.8, mut all_lists, mut all_weights, mut result_map),
+                    .Err(_) => (),
+                }
+            },
+            .Vec | .Hyde => {
+                if has_vecs {
+                    let emb_res: Result<Vec<f32>, qmd.error.Error> = try {
+                        qmd.embed.EmbeddingEngine.embed_query(q.text)?
+                    }
+                    match emb_res {
+                        .Ok(emb) => {
+                            match try { Store.search_vec(mut store, emb, fetch_limit, collection)? } {
+                                .Ok(hits) => collect_search_results(hits, 1.0, mut all_lists, mut all_weights, mut result_map),
+                                .Err(_) => (),
+                            }
+                        },
+                        .Err(_) => (),
+                    }
+                }
+            },
+        }
+    }
+    let fused: Vec<qmd.search.RrfHit> = qmd.search.rrf(all_lists, .Some(all_weights), 60u64)
+    let results: Vec<qmd.document.SearchResult> = []
+    for hit in fused {
+        let key: str = hit.key.clone()
+        let score: f64 = hit.score
+        match result_map.remove(key) {
+            .Some(r) => {
+                r.score = score
+                results.push(r)
+            },
+            .None => (),
+        }
+    }
+    let rrf_scores: Vec<f64> = []
+    for r in results {
+        rrf_scores.push(r.score)
+    }
+    let normalized: Vec<f64> = qmd.search.normalize_scores(rrf_scores)
+    for i in 0..results.len() {
+        let r: qmd.document.SearchResult = results[i].clone()
+        r.score = normalized[i]
+        results[i] = r
+    }
+    let final_results: Vec<qmd.document.SearchResult> = results
+    if opts.rerank {
+        final_results = Store.apply_reranking(mut store, query, final_results, limit)
+    }
+    final_results.truncate(limit)
+    Store.attach_context(store, final_results)
+}
+
+/// Structured hybrid search with automatic query expansion.
+pub fn Store.structured_search(
+    mut store: Store,
+    query: str,
+    limit: u64,
+    collection: Option<str>,
+    opts: SearchOptions,
+) -> Vec<qmd.document.SearchResult>
+needs { std.sys.Fs, std.sys.Clock, qmd.embed.EmbeddingEngine, qmd.generate.GenerationEngine, qmd.rerank.RerankEngine } {
+    let fetch_limit: u64 = limit * 3u64
+    let initial_fts: Vec<qmd.document.SearchResult> = match try {
+        Store.search_fts(mut store, query, fetch_limit, collection)?
+    } {
+        .Ok(hits) => hits,
+        .Err(_) => [],
+    }
+    let fts_scores: Vec<f64> = []
+    for r in initial_fts {
+        fts_scores.push(r.score)
+    }
+    let queries: Vec<qmd.search.Query> = Store.expand_queries(mut store, query, fts_scores, opts.expand)
+    Store.execute_search_pipeline(mut store, query, queries, initial_fts, limit, collection, opts)
+}
+
+/// Search with pre-expanded queries, skipping LLM expansion.
+pub fn Store.search_with_queries(
+    mut store: Store,
+    query: str,
+    queries: Vec<qmd.search.Query>,
+    limit: u64,
+    collection: Option<str>,
+    opts: SearchOptions,
+) -> Vec<qmd.document.SearchResult>
+needs { std.sys.Fs, qmd.embed.EmbeddingEngine, qmd.rerank.RerankEngine } {
+    let fetch_limit: u64 = limit * 3u64
+    let initial_fts: Vec<qmd.document.SearchResult> = match try {
+        Store.search_fts(mut store, query, fetch_limit, collection)?
+    } {
+        .Ok(hits) => hits,
+        .Err(_) => [],
+    }
+    Store.execute_search_pipeline(mut store, query, queries, initial_fts, limit, collection, opts)
 }

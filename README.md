@@ -4,19 +4,23 @@ A pure-Blood port of [qmd](https://github.com/bangedorrunt/qmd) v1.3.0 — a
 local-first knowledge-base search engine. No Rust, no C, no FFI: the library,
 CLI, verification harness, and (planned) GGUF inference engine are all Blood.
 
-**Status: Phase 1 — pure core + SQLite store.** The pure core modules and the
-SQLite-backed store (schema, CRUD, hash-based ingest, FTS5/BM25, vector search,
-cleanup, vacuum, stats, snapshots, backups) are ported and tested; the CLI is a
-version/usage stub; hybrid search, GGUF inference, and the MCP server land in
-later phases. The offline gates (`blood check`, `blood test`, `blood lint`,
-`blood build`) are green.
+**Status: Phase 2 — LLM drivers, engine interfaces, and hybrid search
+orchestration.** The pure core, the SQLite-backed store, the remote LLM drivers
+(Ollama and OpenAI-compatible embed/chat, plus a llama.cpp-style `/rerank`
+client), the embedding/rerank/generation engine interfaces, and the hybrid
+search pipeline (query expansion, RRF fusion, score normalization, rerank
+blend, limit, context attachment, and the CLI search/embed flows) are ported
+and tested. The CLI is still a version/usage stub; GGUF inference, the full
+CLI command surface, and the MCP server land in later phases. The offline gates
+(`blood check`, `blood test`, `blood lint`, `blood build`) are green.
 
 ## Requirements
 
 - Blood 0.0.19 (`export PATH="$HOME/.blood/bin:$PATH"`).
-- No other runtime dependencies. `pkg/yaml`, `pkg/verify`, `pkg/bsqlite`, and
-  `pkg/fuzzy` are resolved from the Blood package registry (cached under
-  `.blood/pkgs/`).
+- No other runtime dependencies. `pkg/yaml`, `pkg/verify`, `pkg/bsqlite`,
+  `pkg/fuzzy`, and `pkg/http` are resolved from the Blood package registry
+  (cached under `.blood/pkgs/`). `http` carries the network/process caps and
+  grants declared in `package.blood`.
 - The cached GGUF models under `~/.cache/qmd/models/` are only needed by the
   future inference engine; Phase 0 does not load them.
 
@@ -26,7 +30,7 @@ later phases. The offline gates (`blood check`, `blood test`, `blood lint`,
 export PATH="$HOME/.blood/bin:$PATH"
 
 blood check          # type/ownership/effect check
-blood test           # 191 tests (unit, property, model conformance, mutation)
+blood test           # 239 tests (unit, property, model conformance, mutation)
 blood lint src cli/src   # 0 findings
 blood build          # builds ./qmd
 ./qmd --version      # qmd 1.3.0
@@ -69,15 +73,20 @@ do not invent new behavior.
 | `src/search.blood` | `QueryType`/`Query`, LLM output parsing, simple expansion, FTS5 sanitization/query building, BM25 normalization, strong-signal check, RRF, score normalization, snippets, lex/vec validation, line numbers. |
 | `src/store_state.blood` | Pure store reference: `StoreState` transitions (content/documents/vectors/cache/FTS row set), deactivation guard, glob matcher, cosine similarity, f32 encoding, cache freshness/eviction, `ingest_scan`, structural invariants. |
 | `src/store_fts.blood` | Pure FTS5 support: unicode61 (remove_diacritics=1) + porter tokenizer ported from bsqlite/SQLite, FTS5 query parser/renderer, phrase hit counting, BM25 magnitude with FTS5 weight semantics, docsize varint decoder. |
-| `src/store.blood` | `bsqlite`-backed `Store` (linear): schema + FTS triggers/migration, content/document CRUD, FTS5/BM25 search, vector storage + brute-force cosine search, LLM cache, cleanup, vacuum, stats, snapshots, backups, directory scan + hash-based ingest, fuzzy/glob file lookup, raw SQL. |
+| `src/store.blood` | `bsqlite`-backed `Store` (linear): schema + FTS triggers/migration, content/document CRUD, FTS5/BM25 search, vector storage + brute-force cosine search, LLM cache, cleanup, vacuum, stats, snapshots, backups, directory scan + hash-based ingest, fuzzy/glob file lookup, raw SQL, and the hybrid search pipeline (`expand_queries`, `apply_reranking`, `execute_search_pipeline`, `structured_search`, `search_with_queries`, `attach_context`). |
 | `src/formatter.blood` | `Format` (JSON/CSV/XML/MD/Files/CLI/explain), `FormatOptions`, `ResultRow`, result/document formatting, escaping, hyperlinks, editor URIs, fixed float formatting. |
-| `src/generate.blood` | `QueryExpander`/`TextGenerator` traits, expansion prompt, LLM output parsing, `expand_query_with`. |
+| `src/generate.blood` | `QueryExpander`/`TextGenerator` traits, expansion prompt, LLM output parsing, `expand_query_with`, `GenerationEngine` service, `RemoteGeneration` and `NoopGeneration` layers. |
+| `src/models/engine.blood` | `RemoteDriver` (Ollama/OpenAI-compatible URLs, embed/chat request builders, response parsers, `embed`/`complete`/`expand_query`), `Transport` service + `HttpTransport` layer over `http.Client`, `InferenceEngine` enum, `LlmDriver` service + `RemoteLlm` layer. |
+| `src/embed.blood` | `cosine_similarity`, `fmt_document`/`fmt_query`, `EmbeddingEngine` service, `RemoteEmbedding` and `NoopEmbedding` layers. |
+| `src/rerank.blood` | `Scored`/`RerankCandidate`, reranker prompt, `softmax_pair`, `candidate_document`, blend weights, `sort_scored`, `RerankEngine` service, `RemoteRerank` (`{base_url}/rerank`) and `NoopRerank` layers. |
+| `src/search_flows.blood` | CLI search/embed flows: `SearchRequest`, `SearchFlowResult`, `EmbedOptions`, `EmbedReport`, `search_flow`, `vsearch_flow`, `query_flow`, `embed_flow`. |
 | `src/model.blood` | `ModelSpec` (`EMBED`/`RERANK`/`GENERATE`), HF URI parse/URL, cache paths, `ModelCacheState` pin state machine. |
 | `src/models/manager.blood` | `MODEL_LIST`, mirror priority, `ModelManager` (paths, list, download URL, remove, clean). |
 | `src/hardware.blood` | macOS `sysctl` / Linux `/proc/meminfo` parsers and `total_memory`. |
 | `src/doctor.blood` | `Level`, `Check`, `PathForm`, path classification, collection checks, model-pin check. |
 | `src/verify/chunk_model.blood` | `pkg/verify` model of `SmartChunker` line chunking: state invariants, conformance SUT, broken SUTs. |
 | `src/verify/store_model.blood` | `pkg/verify` model of the store protocol: document/content/vector/cache/FTS invariants, conformance SUT over `qmd.store_state`, broken SUTs. |
+| `src/verify/search_model.blood` | `pkg/verify` model of the hybrid search pipeline: expansion, list fusion, normalization, rerank, limit, ordering invariants, conformance SUT over `qmd.search`/`qmd.rerank`, broken SUTs. |
 | `docs/gguf-inference-plan.md` | GGUF feasibility study: `pkg/gguf` scope, model inventory, dequant/tokenizer/graph/sampler plan, measured throughput, risks. |
 
 Each `src/*.blood` module has a sibling `*_tests.blood` (and
@@ -112,8 +121,26 @@ row set) and checks:
 - ten planted-bug mutation checks (`verify.breaks`) prove the model catches each
   bug, and an honest `Survives` check proves the mutation gate is not vacuous.
 
-`src/verify/chunk_model_tests.blood` contains 11 model tests and
-`src/verify/store_model_tests.blood` contains 15. Input-shaped logic (parsers,
+`src/verify/search_model.blood` models the hybrid search pipeline (query
+expansion -> FTS + vector lists -> RRF fusion -> min-max normalization -> top-N
+rerank blend -> limit) over three keys, 0..3 hits per backend, 1..3 limit, and
+0..3 LLM queries, and checks:
+
+- expansion is non-empty, a strong FTS signal skips LLM expansion, every
+  non-empty list is fused, scores are normalized to [0, 1], rerank runs when
+  enabled and keeps all fused results, the limit is respected, results are
+  sorted descending with unique keys, and idle state is clean;
+- `SearchSut` conforms the model to the real pure `qmd.search` and
+  `qmd.rerank` helpers;
+- `BrokenSearchSut` variants (ignore strong signal, skip normalization, skip
+  limit, skip rerank) prove conformance catches real defects;
+- eight planted-bug mutation checks (`verify.breaks`) prove the model catches
+  each bug, and an honest `Survives` check proves the mutation gate is not
+  vacuous.
+
+`src/verify/chunk_model_tests.blood` contains 11 model tests,
+`src/verify/store_model_tests.blood` contains 15, and
+`src/verify/search_model_tests.blood` contains 14. Input-shaped logic (parsers,
 heuristics, formatting, tokenizers) uses property tests and fixtures in the
 sibling test files. `src/store_tests.blood` includes a BM25 fixture whose scores
 are checked against SQLite FTS5's `bm25()` reference values.
@@ -210,22 +237,54 @@ llama.cpp with pure Blood on the three qmd models:
   `cache_get_at`, `cache_set_at`, `vacuum_at`, `stats_with_now`,
   `backup_database_at`) keep tests deterministic; the Clock wrappers call
   `now_rfc3339()`.
-- **Not yet ported.** `structured_search`, `search_with_queries`,
-  `expand_queries`, and reranking depend on the embedding/generation/rerank
-  engines and belong to the Search phase.
+- **Search orchestration.** `structured_search`, `search_with_queries`,
+  `expand_queries`, `apply_reranking`, and `execute_search_pipeline` are
+  ported. Rust takes optional generator/reranker references; Blood services are
+  always provided, so `SearchOptions { expand, rerank }` flags select the
+  phases and `NoopGeneration`/`NoopRerank` layers cover disabled paths.
+  `expand_queries` and `apply_reranking` catch engine errors and fall back to
+  simple expansion / unranked results, so they do not raise. `serialize_queries`
+  lives in `qmd.search` (private in Rust) for testability. `attach_context`
+  resolves context from `store.cfg` via `qmd.collections.resolve_context`.
+
+## Engine and search notes and differences from the Rust reference
+
+- **Engine interfaces are services.** Blood traits are strictly pure (no
+  `needs`), so capability-bearing interfaces are `service` + `layer`:
+  `EmbeddingEngine`, `RerankEngine`, `GenerationEngine`, `LlmDriver`, and
+  `Transport`. The pure `TextGenerator`/`QueryExpander` traits remain for
+  expansion. The Phase 3 GGUF engine implements the services as layers; tests
+  provide fakes and never hit the network.
+- **Remote drivers.** `RemoteDriver` builds Ollama (`/api/embed`, `/api/chat`)
+  and OpenAI-compatible (`/v1/embeddings`, `/v1/chat/completions`) requests and
+  parses their responses with `std.json.Cursor`. `RemoteGeneration.generate`
+  ignores `max_tokens`, matching the Rust remote driver. `RemoteRerank` posts
+  to `{base_url}/rerank` (llama.cpp-style); Rust has no remote rerank, so this
+  is an added HTTP seam for the BERT cls-head reranker.
+- **No-op layers.** `NoopEmbedding`, `NoopGeneration`, and `NoopRerank` return
+  empty embeddings, simple expansion, and no rerank scores so disabled phases
+  stay explicit.
+- **Search flows.** `qmd.search_flows` ports `cmd_search`, `cmd_vsearch`,
+  `cmd_query`, and `cmd_embed` as result/note/report-returning functions so the
+  Phase 4 CLI only parses flags and formats output. An empty query fails with
+  `qmd.error.Error.Config("query is empty")`. `embed_flow` honors the timeout
+  deadline and reports cleared/total/embedded/skipped counts and warnings.
+- **HTTP dependency.** `package.blood` adds `http` with `.Clock`, `.Fs`,
+  `.Net`, `.Process`, `.Random`, `.Scheduler` caps plus grants for
+  `http/schedule`, `http/tls`, and `http/tls.io`; `cli/package.blood` expands
+  the `qmd` dependency caps to match the CLI's future needs.
 
 ## Seams for next threads
 
-- **Search** (BM25/vector/hybrid/query expansion/rerank): consume
-  `qmd.store.Store` (`search_fts`, `search_vec`, `has_vectors`, `stats`,
-  `unembedded_docs`, `replace_embeddings_for_hash`), `qmd.search.Query`/
-  `QueryType`, `qmd.generate.QueryExpander`/`TextGenerator`,
-  `qmd.formatter.*`, and `qmd.model.*`.
-- **GGUF engine**: `docs/gguf-inference-plan.md`; implement `Tokenizer` for
-  `qmd.chunk.Tokenizer`, and `TextGenerator` for `qmd.generate.TextGenerator`.
-- **CLI + MCP**: `cli/src/main.blood` is the `qmd.main` entry; the root `qmd`
-  package is a library. External consumers load `qmd.*` modules; `verify` is a
-  regular dependency so `src/verify/` stays loadable.
+- **GGUF engine (Phase 3)**: `docs/gguf-inference-plan.md`; implement
+  `EmbeddingEngine`, `RerankEngine`, and `GenerationEngine` as layers over the
+  pure GGUF kernels, and `qmd.chunk.Tokenizer` for the tokenizer. The BERT
+  cls-head rerank path is the parity target (see the upstream finding above).
+- **CLI + MCP (Phase 4)**: `cli/src/main.blood` is the `qmd.main` entry; wire
+  flags to `qmd.search_flows.*`, `qmd.store.Store`, `qmd.formatter.*`, and the
+  engine layers. The root `qmd` package is a library; `verify` is a regular
+  dependency so `src/verify/` stays loadable. The MCP server maps the compact
+  tools to the same flows.
 - **Parity audit**: differential harness against the Rust qmd binary and live
   tests with the cached models.
 

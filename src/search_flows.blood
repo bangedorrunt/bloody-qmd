@@ -1,0 +1,325 @@
+namespace qmd.search_flows
+
+// CLI search/embed flows ported from `qmd-cli/src/main.rs` (`cmd_search`,
+// `cmd_vsearch`, `cmd_query`, `cmd_embed`). These return results, notes, and
+// reports so the Phase 4 CLI only parses flags and formats output.
+
+/// Inputs shared by the search flows.
+@derive(Eq)
+pub struct SearchRequest {
+    pub query: str
+    pub collections: Vec<str> = []
+    pub limit: u64 = 10u64
+    pub min_score: Option<f64> = .None
+    pub deep: bool = false
+    pub full: bool = false
+}
+
+/// Search results plus the stderr notes the CLI prints.
+@derive(Eq)
+pub struct SearchFlowResult {
+    pub results: Vec<qmd.document.SearchResult> = []
+    pub notes: Vec<str> = []
+}
+
+/// Options for `embed_flow` (`qmd embed [-f] [--timeout N]`).
+@derive(Eq, Copy)
+pub struct EmbedOptions {
+    pub force: bool = false
+    pub timeout_minutes: u64 = 30u64
+}
+
+/// Summary of an embed run.
+@derive(Eq)
+pub struct EmbedReport {
+    pub cleared: u64 = 0u64
+    pub total: u64 = 0u64
+    pub embedded: u64 = 0u64
+    pub skipped: u64 = 0u64
+    pub warnings: Vec<str> = []
+    pub messages: Vec<str> = []
+}
+
+priv fn dedupe_sort_truncate(
+    results: Vec<qmd.document.SearchResult>,
+    limit: u64,
+) -> Vec<qmd.document.SearchResult> {
+    let all: Vec<qmd.document.SearchResult> = []
+    let seen: Set<str> = Set.new<str>()
+    for r in results {
+        let hash: str = r.doc.hash.clone()
+        if seen.insert(hash) {
+            all.push(r.clone())
+        }
+    }
+    all.sort_by({ (a: qmd.document.SearchResult, b: qmd.document.SearchResult) -> Ordering => {
+        if a.score > b.score { .Less } else if a.score < b.score { .Greater } else { .Equal }
+    } })
+    all.truncate(limit)
+    all
+}
+
+priv fn finalize_results(
+    mut store: qmd.store.Store,
+    results: Vec<qmd.document.SearchResult>,
+    min_score: Option<f64>,
+    full: bool,
+) -> Vec<qmd.document.SearchResult> needs { std.sys.Fs } {
+    let kept: Vec<qmd.document.SearchResult> = []
+    for r in results {
+        let keep: bool = match min_score {
+            .Some(t) => r.score >= t,
+            .None => true,
+        }
+        if keep {
+            let r2: qmd.document.SearchResult = r.clone()
+            if full && r2.doc.body is .None {
+                r2.doc.body = match try { qmd.store.Store.get_body_by_hash(mut store, r2.doc.hash)? } {
+                    .Ok(v) => v,
+                    .Err(_) => .None,
+                }
+            }
+            kept.push(r2)
+        }
+    }
+    kept
+}
+
+priv fn run_fts(
+    mut store: qmd.store.Store,
+    query: str,
+    collections: Vec<str>,
+    limit: u64,
+    use_deep: bool,
+    opts: qmd.store.SearchOptions,
+) -> Vec<qmd.document.SearchResult>
+needs { std.sys.Fs, std.sys.Clock, qmd.embed.EmbeddingEngine, qmd.generate.GenerationEngine, qmd.rerank.RerankEngine }
+fails { qmd.error.Error } {
+    if collections.len() > 1u64 {
+        let all: Vec<qmd.document.SearchResult> = []
+        for coll in collections {
+            let r: Vec<qmd.document.SearchResult> = if use_deep {
+                qmd.store.Store.structured_search(mut store, query, limit, .Some(coll.clone()), opts)
+            } else {
+                qmd.store.Store.search_fts(mut store, query, limit, .Some(coll.clone()))?
+            }
+            for item in move r {
+                all.push(item)
+            }
+        }
+        return dedupe_sort_truncate(all, limit)
+    }
+    let collection: Option<str> = if collections.len() == 1u64 {
+        .Some(collections[0].clone())
+    } else {
+        .None
+    }
+    if use_deep {
+        qmd.store.Store.structured_search(mut store, query, limit, collection, opts)
+    } else {
+        qmd.store.Store.search_fts(mut store, query, limit, collection)?
+    }
+}
+
+/// `qmd search`: FTS with semantic fallback, or deep hybrid search.
+pub fn search_flow(
+    mut store: qmd.store.Store,
+    req: SearchRequest,
+) -> SearchFlowResult
+needs { std.sys.Fs, std.sys.Clock, qmd.embed.EmbeddingEngine, qmd.generate.GenerationEngine, qmd.rerank.RerankEngine }
+fails { qmd.error.Error } {
+    if req.query.trim().is_empty() {
+        fail qmd.error.Error.Config("query is empty")
+    }
+    let notes: Vec<str> = []
+    let fts_valid: bool = qmd.search.validate_lex_query(req.query) is .None
+    let opts: qmd.store.SearchOptions = qmd.store.SearchOptions {}
+    let results: Vec<qmd.document.SearchResult> = if req.deep {
+        run_fts(mut store, req.query, req.collections, req.limit, true, opts)?
+    } else if fts_valid {
+        let fts_results: Vec<qmd.document.SearchResult> = run_fts(
+            mut store,
+            req.query,
+            req.collections,
+            req.limit,
+            false,
+            opts,
+        )?
+        if fts_results.len() == 0u64 {
+            notes.push("note: FTS returned no results for \"${req.query}\"; falling back to semantic search")
+            match try { run_fts(mut store, req.query, req.collections, req.limit, true, opts)? } {
+                .Ok(v) => v,
+                .Err(_) => [],
+            }
+        } else {
+            fts_results
+        }
+    } else {
+        notes.push("note: query not suitable for keyword search; using semantic search")
+        match try { run_fts(mut store, req.query, req.collections, req.limit, true, opts)? } {
+            .Ok(v) => v,
+            .Err(_) => [],
+        }
+    }
+    let finalized: Vec<qmd.document.SearchResult> = finalize_results(mut store, results, req.min_score, req.full)
+    SearchFlowResult { results: finalized, notes }
+}
+
+/// `qmd vsearch`: vector search with keyword/hybrid fallback for invalid queries.
+pub fn vsearch_flow(
+    mut store: qmd.store.Store,
+    req: SearchRequest,
+) -> SearchFlowResult
+needs { std.sys.Fs, std.sys.Clock, qmd.embed.EmbeddingEngine, qmd.generate.GenerationEngine, qmd.rerank.RerankEngine }
+fails { qmd.error.Error } {
+    if req.query.trim().is_empty() {
+        fail qmd.error.Error.Config("query is empty")
+    }
+    if qmd.search.validate_vec_query(req.query) is .Some(_) {
+        let fallback_req: SearchRequest = SearchRequest {
+            query: req.query.clone(),
+            collections: req.collections.clone(),
+            limit: req.limit,
+            min_score: .None,
+            deep: false,
+            full: req.full,
+        }
+        let fallback: SearchFlowResult = search_flow(mut store, fallback_req)?
+        let combined_notes: Vec<str> = ["note: query not suitable for semantic search; falling back to keyword/hybrid search"]
+        for n in fallback.notes {
+            combined_notes.push(n.clone())
+        }
+        return SearchFlowResult { results: fallback.results, notes: combined_notes }
+    }
+    let emb: Vec<f32> = qmd.embed.EmbeddingEngine.embed_query(req.query)?
+    let results: Vec<qmd.document.SearchResult> = if req.collections.len() > 1u64 {
+        let all: Vec<qmd.document.SearchResult> = []
+        for i in 0..req.collections.len() {
+            let coll: str = req.collections[i].clone()
+            let r: Vec<qmd.document.SearchResult> = qmd.store.Store.search_vec(mut store, emb, req.limit, .Some(coll))?
+            for item in move r {
+                all.push(item)
+            }
+        }
+        dedupe_sort_truncate(all, req.limit)
+    } else {
+        let collection: Option<str> = if req.collections.len() == 1u64 {
+            .Some(req.collections[0].clone())
+        } else {
+            .None
+        }
+        qmd.store.Store.search_vec(mut store, emb, req.limit, collection)?
+    }
+    let finalized: Vec<qmd.document.SearchResult> = finalize_results(mut store, results, req.min_score, req.full)
+    SearchFlowResult { results: finalized, notes: [] }
+}
+
+/// `qmd query`: full hybrid search (BM25 + vector + expansion + reranking).
+pub fn query_flow(
+    mut store: qmd.store.Store,
+    req: SearchRequest,
+) -> SearchFlowResult
+needs { std.sys.Fs, std.sys.Clock, qmd.embed.EmbeddingEngine, qmd.generate.GenerationEngine, qmd.rerank.RerankEngine }
+fails { qmd.error.Error } {
+    let opts: qmd.store.SearchOptions = qmd.store.SearchOptions {}
+    let results: Vec<qmd.document.SearchResult> = run_fts(
+        mut store,
+        req.query,
+        req.collections,
+        req.limit,
+        true,
+        opts,
+    )?
+    let finalized: Vec<qmd.document.SearchResult> = finalize_results(mut store, results, req.min_score, req.full)
+    SearchFlowResult { results: finalized, notes: [] }
+}
+
+priv fn embed_deadline(timeout_minutes: u64) -> Option<u64> needs { std.sys.Clock, std.sys.Env } {
+    let max_ms: Option<u64> = if timeout_minutes > 0u64 {
+        .Some(timeout_minutes * 60u64 * 1000u64)
+    } else {
+        match std.sys.Env.var("QMD_EMBED_MAX_DURATION_MS") {
+            .Some(v) => try {
+                let ms: u64 = std.num.parse_u64(v)?
+                if ms > 0u64 { .Some(ms) } else { .None }
+            } catch {
+                std.Malformed { .. } => .None,
+                std.Overflow { .. } => .None,
+            },
+            .None => .None,
+        }
+    }
+    match max_ms {
+        .Some(ms) => .Some(std.u64.saturating_add(std.sys.Clock.now(), std.u64.saturating_mul(ms, 1_000_000u64))),
+        .None => .None,
+    }
+}
+
+/// `qmd embed`: embed unembedded documents, optionally clearing first.
+pub fn embed_flow(
+    mut store: qmd.store.Store,
+    opts: EmbedOptions,
+) -> EmbedReport
+needs { std.sys.Fs, std.sys.Clock, std.sys.Env, qmd.embed.EmbeddingEngine }
+fails { qmd.error.Error } {
+    let report: EmbedReport = EmbedReport {}
+    if opts.force {
+        let cleared: u64 = qmd.store.Store.clear_embeddings(mut store)?
+        report.cleared = cleared
+        report.messages.push("Cleared ${cleared} embeddings.")
+    }
+    let docs: Vec<qmd.store.UnembeddedDoc> = qmd.store.Store.unembedded_docs(mut store)?
+    if docs.len() == 0u64 {
+        report.messages.push("All documents already have embeddings.")
+        return report
+    }
+    report.total = docs.len()
+    report.messages.push("Loading embedding model…")
+    let model_name: str = qmd.model.EMBED.filename
+    let now: str = qmd.store.now_rfc3339()
+    let deadline: Option<u64> = embed_deadline(opts.timeout_minutes)
+    let chunker: qmd.chunk.Chunker = qmd.chunk.Chunker.default()
+    let cfg: qmd.collections.Config = qmd.store.Store.config_snapshot(store)
+    let processed: u64 = 0
+    for doc in docs {
+        if deadline is .Some(dl) {
+            let now_ns: u64 = std.sys.Clock.now()
+            if now_ns >= dl {
+                report.skipped = report.total - processed
+                report.messages.push("Timeout reached; remaining documents skipped.")
+                break
+            }
+        }
+        let folder_context: Option<str> = qmd.collections.resolve_context(cfg, doc.collection, doc.path)
+        let ctx: qmd.chunk.DocumentContext = qmd.chunk.DocumentContext.new(
+            doc.collection,
+            doc.path,
+            doc.title,
+            folder_context,
+        )
+        let prepared: Vec<qmd.chunk.PreparedChunk> = qmd.chunk.prepare_document_chunks(chunker, ctx, doc.body)
+        let chunk_embeddings: Vec<qmd.store.ChunkEmbedding> = []
+        let chunk_err: Option<qmd.error.Error> = .None
+        for chunk in prepared {
+            match try { qmd.embed.EmbeddingEngine.embed_document(chunk.embed_text, .Some(chunk.embed_title.clone()))? } {
+                .Ok(emb) => chunk_embeddings.push(qmd.store.ChunkEmbedding.new(chunk.char_pos, emb)),
+                .Err(e) => {
+                    chunk_err = .Some(e)
+                    break
+                },
+            }
+        }
+        match chunk_err {
+            .Some(e) => report.warnings.push("warning: embed failed for ${doc.path}: ${qmd.error.Error.message(e)}"),
+            .None => {
+                match try { qmd.store.Store.replace_embeddings_for_hash(mut store, doc.hash, chunk_embeddings, model_name, now)? } {
+                    .Ok(_) => report.embedded += 1u64,
+                    .Err(e) => report.warnings.push("warning: embed store failed for ${doc.path}: ${qmd.error.Error.message(e)}"),
+                }
+            },
+        }
+        processed += 1u64
+    }
+    report.messages.push("Embedded ${report.total} documents.")
+    report
+}

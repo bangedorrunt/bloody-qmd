@@ -508,3 +508,175 @@ test "store: BM25 scores match SQLite FTS5 reference" {
         assert (hits[2].score - e2) < 1.0e-12 && (e2 - hits[2].score) < 1.0e-12
     }
 }
+
+priv layer StoreTestEmbedding(reply: Vec<f32>): qmd.embed.EmbeddingEngine {
+    fn embed_document(_text: str, _title: Option<str>) -> Vec<f32> fails { qmd.error.Error } { reply.clone() }
+    fn embed_query(_query: str) -> Vec<f32> fails { qmd.error.Error } { reply.clone() }
+}
+
+priv layer StoreTestGeneration(reply: str): qmd.generate.GenerationEngine {
+    fn generate(_prompt: str, _max_tokens: u64) -> str fails { qmd.error.Error } { reply.clone() }
+    fn expand_query(query: str, include_lexical: bool) -> Vec<qmd.search.Query> fails { qmd.error.Error } {
+        qmd.generate.parse_expanded_queries(reply, query, include_lexical)
+    }
+}
+
+priv layer StoreFailingGeneration: qmd.generate.GenerationEngine {
+    fn generate(_prompt: str, _max_tokens: u64) -> str fails { qmd.error.Error } {
+        fail qmd.error.Error.Model("generator unavailable")
+    }
+    fn expand_query(_query: str, _include_lexical: bool) -> Vec<qmd.search.Query> fails { qmd.error.Error } {
+        fail qmd.error.Error.Model("generator unavailable")
+    }
+}
+
+priv layer StoreTestRerank: qmd.rerank.RerankEngine {
+    fn rerank(_query: str, candidates: Vec<qmd.rerank.RerankCandidate>) -> Vec<qmd.rerank.Scored> fails { qmd.error.Error } {
+        let out: Vec<qmd.rerank.Scored> = []
+        for i in 0..candidates.len() {
+            let raw: f32 = 0.1f32 + 0.3f32 * i.to_f32()
+            let score: f32 = if raw > 0.9f32 { 0.9f32 } else { raw }
+            out.push(qmd.rerank.Scored { key: candidates[i].key.clone(), score, index: i })
+        }
+        out
+    }
+}
+
+priv fn insert_search_doc(
+    mut store: qmd.store.Store,
+    collection: str,
+    path: str,
+    title: str,
+    body: str,
+    embedding: Option<Vec<f32>>,
+) -> () needs { std.sys.Fs } fails { qmd.error.Error } {
+    let hash: str = qmd.ingest.hash_content(body)
+    qmd.store.Store.insert_content(mut store, hash, body, .None, "2026-01-01T00:00:00Z")?
+    qmd.store.Store.insert_document(mut store, qmd.store.NewDocument {
+        collection: collection.clone(),
+        path: path.clone(),
+        title: title.clone(),
+        hash: hash.clone(),
+        created_at: "2026-01-01T00:00:00Z",
+        modified_at: "2026-01-01T00:00:00Z",
+    })?
+    match embedding {
+        .Some(emb) => {
+            let chunks: Vec<qmd.store.ChunkEmbedding> = [qmd.store.ChunkEmbedding.new(0u64, emb)]
+            qmd.store.Store.replace_embeddings_for_hash(mut store, hash, chunks, "test-model", "2026-01-01T00:00:00Z")?
+        },
+        .None => (),
+    }
+}
+
+test "store: expand_queries honors strong signal, expand flag, cache and fallback" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+        let store = open_mem()?
+        defer qmd.store.Store.close(move store)
+        let strong: Vec<f64> = [0.95, 0.5, 0.4]
+        let simple = provide { qmd.store_tests.StoreFailingGeneration } {
+            qmd.store.Store.expand_queries(mut store, "alpha beta", strong, true)
+        }
+        assert simple.len() == 3u64
+        assert simple[0].kind == qmd.search.QueryType.Lex
+        let no_expand = provide { qmd.store_tests.StoreFailingGeneration } {
+            qmd.store.Store.expand_queries(mut store, "alpha beta", [], false)
+        }
+        assert no_expand.len() == 3u64
+        let weak: Vec<f64> = [0.5, 0.4, 0.3]
+        let fallback = provide { qmd.store_tests.StoreFailingGeneration } {
+            qmd.store.Store.expand_queries(mut store, "alpha beta", weak, true)
+        }
+        assert fallback.len() == 3u64
+        let reply = "lex: alpha keywords\nvec: alpha semantic\nhyde: beta hypothetical\n"
+        let expanded = provide { qmd.store_tests.StoreTestGeneration(reply) } {
+            qmd.store.Store.expand_queries(mut store, "alpha beta", weak, true)
+        }
+        assert expanded.len() == 3u64
+        let key: str = qmd.store.Store.cache_key("expand", "alpha beta")
+        let cached: Option<str> = qmd.store.Store.cache_get(mut store, key)?
+        assert cached == .Some("lex: alpha keywords\nvec: alpha semantic\nhyde: beta hypothetical")
+        let from_cache = provide { qmd.store_tests.StoreFailingGeneration } {
+            qmd.store.Store.expand_queries(mut store, "alpha beta", weak, true)
+        }
+        assert from_cache.len() == 3u64
+        assert from_cache[0].kind == qmd.search.QueryType.Lex
+    }
+}
+
+test "store: structured_search and search_with_queries fuse FTS and vectors" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, qmd.store_tests.StoreTestEmbedding([1.0f32, 0.0f32]), qmd.generate.NoopGeneration, qmd.rerank.NoopRerank } {
+        let store = open_mem()?
+        defer qmd.store.Store.close(move store)
+        insert_search_doc(mut store, "c1", "a.md", "Alpha", "alpha beta gamma", .Some([1.0f32, 0.0f32]))?
+        insert_search_doc(mut store, "c2", "b.md", "Beta", "alpha delta", .Some([0.8f32, 0.2f32]))?
+        let opts = qmd.store.SearchOptions { expand: false, rerank: false }
+        let all = qmd.store.Store.structured_search(mut store, "alpha", 10u64, .None, opts)
+        assert all.len() == 2u64
+        let filtered = qmd.store.Store.structured_search(mut store, "alpha", 10u64, .Some("c1"), opts)
+        assert filtered.len() == 1u64
+        assert filtered[0].doc.collection == "c1"
+        let queries: Vec<qmd.search.Query> = [
+            qmd.search.Query.lex("alpha"),
+            qmd.search.Query.vec("alpha semantic"),
+        ]
+        let pre = qmd.store.Store.search_with_queries(mut store, "alpha", queries, 10u64, .None, opts)
+        assert pre.len() == 2u64
+        let limited = qmd.store.Store.search_with_queries(mut store, "alpha", queries, 1u64, .None, opts)
+        assert limited.len() == 1u64
+    }
+}
+
+test "store: apply_reranking blends reranker scores by original position" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, qmd.store_tests.StoreTestRerank } {
+        let store = open_mem()?
+        defer qmd.store.Store.close(move store)
+        let bodies: [(str, str); 3] = [
+            ("h1", "alpha body one"),
+            ("h2", "alpha body two"),
+            ("h3", "alpha body three"),
+        ]
+        for b in bodies {
+            let (hash, body) = b
+            qmd.store.Store.insert_content(mut store, hash, body, .None, "2026-01-01T00:00:00Z")?
+        }
+        let results: Vec<qmd.document.SearchResult> = [
+            qmd.document.SearchResult {
+                doc: qmd.document.Document { collection: "c", path: "a.md", title: "A", hash: "h1", modified_at: "t", body_len: 14u64 },
+                score: 1.0,
+                source: .Fts,
+            },
+            qmd.document.SearchResult {
+                doc: qmd.document.Document { collection: "c", path: "b.md", title: "B", hash: "h2", modified_at: "t", body_len: 14u64 },
+                score: 0.5,
+                source: .Fts,
+            },
+            qmd.document.SearchResult {
+                doc: qmd.document.Document { collection: "c", path: "c.md", title: "C", hash: "h3", modified_at: "t", body_len: 16u64 },
+                score: 0.0,
+                source: .Fts,
+            },
+        ]
+        let reranked = qmd.store.Store.apply_reranking(mut store, "alpha", results, 2u64)
+        assert reranked.len() == 3u64
+        assert reranked[0].doc.path == "c.md"
+        assert reranked[1].doc.path == "b.md"
+        assert reranked[2].doc.path == "a.md"
+        assert (reranked[0].score - 0.525) < 1.0e-6 && (0.525 - reranked[0].score) < 1.0e-6
+        assert (reranked[1].score - 0.425) < 1.0e-6 && (0.425 - reranked[1].score) < 1.0e-6
+        assert (reranked[2].score - 0.325) < 1.0e-6 && (0.325 - reranked[2].score) < 1.0e-6
+    }
+}
+
+test "store: structured_search with rerank changes the top result" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, qmd.store_tests.StoreTestEmbedding([1.0f32, 0.0f32]), qmd.generate.NoopGeneration, qmd.store_tests.StoreTestRerank } {
+        let store = open_mem()?
+        defer qmd.store.Store.close(move store)
+        insert_search_doc(mut store, "c", "a.md", "Alpha", "alpha beta gamma", .Some([1.0f32, 0.0f32]))?
+        insert_search_doc(mut store, "c", "b.md", "Beta", "alpha delta", .Some([0.8f32, 0.2f32]))?
+        let opts = qmd.store.SearchOptions { expand: false, rerank: true }
+        let results = qmd.store.Store.structured_search(mut store, "alpha", 2u64, .None, opts)
+        assert results.len() == 2u64
+        assert results[0].score >= results[1].score
+    }
+}

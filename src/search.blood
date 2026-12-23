@@ -91,6 +91,20 @@ pub fn Query.from_llm_output(output: str, original_query: str) -> Vec<Query> {
     queries
 }
 
+/// Serialize expanded queries into the cacheable `kind: text` line format.
+pub fn serialize_queries(queries: Vec<Query>) -> str {
+    let parts: Vec<str> = []
+    for q in queries {
+        let kind: str = match q.kind {
+            .Lex => "lex",
+            .Vec => "vec",
+            .Hyde => "hyde",
+        }
+        parts.push("${kind}: ${q.text}")
+    }
+    std.text.join(parts, "\n")
+}
+
 /// Sanitize a single term for FTS5 (keep only letters, digits, apostrophes).
 pub fn sanitize_fts5_term(term: str) -> str {
     let out: str = ""

@@ -1,0 +1,194 @@
+namespace qmd.models.engine
+
+priv layer FakeTransport(
+    reply: str,
+    expect_url: str,
+    expect_bearer: Option<str>,
+    expect_body_contains: str,
+): Transport {
+    fn post_json(url: str, bearer: Option<str>, body: str) -> str fails { qmd.error.Error } {
+        if url != expect_url {
+            fail qmd.error.Error.Http("unexpected url: ${url}")
+        }
+        let bearer_ok: bool = match expect_bearer {
+            .Some(want) => match bearer {
+                .Some(got) => got == want,
+                .None => false,
+            },
+            .None => bearer.is_none(),
+        }
+        if !bearer_ok {
+            fail qmd.error.Error.Http("unexpected bearer")
+        }
+        if !body.contains(expect_body_contains) {
+            fail qmd.error.Error.Http("unexpected body: ${body}")
+        }
+        reply.clone()
+    }
+}
+
+test "engine: constructors, URLs and driver name match the Rust driver" {
+    let drv = qmd.models.engine.RemoteDriver.new("http://x/v1", .Some("k"), "m")
+    assert qmd.models.engine.RemoteDriver.embed_url(drv) == "http://x/v1/embeddings"
+    assert qmd.models.engine.RemoteDriver.chat_url(drv) == "http://x/v1/chat/completions"
+    assert qmd.models.engine.RemoteDriver.driver_name(drv) == "remote-api"
+    assert drv.api_key == .Some("k")
+    let ollama = qmd.models.engine.RemoteDriver.ollama("http://localhost:11434/v1", "qwen")
+    assert ollama.api_key is .None
+    let openai = qmd.models.engine.RemoteDriver.openai("https://api.openai.com/v1", "sk", "gpt")
+    assert openai.api_key == .Some("sk")
+    let eng = qmd.models.engine.InferenceEngine.remote("http://x/v1", .None, "m")
+    assert qmd.models.engine.InferenceEngine.driver_name(eng) == "remote-api"
+    let eng2 = qmd.models.engine.InferenceEngine.ollama("http://x/v1", "m")
+    assert qmd.models.engine.InferenceEngine.driver_name(eng2) == "remote-api"
+    let eng3 = qmd.models.engine.InferenceEngine.openai("http://x/v1", "sk", "m")
+    assert qmd.models.engine.InferenceEngine.driver_name(eng3) == "remote-api"
+}
+
+test "engine: request bodies match serde field order" {
+    assert qmd.models.engine.build_embed_request("m", "hi") == "{\"model\":\"m\",\"input\":\"hi\"}"
+    assert qmd.models.engine.build_chat_request("m", "hi") == "{\"model\":\"m\",\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}]}"
+}
+
+test "engine: response parsers read embedding and chat content" {
+    let v = qmd.models.engine.parse_embedding_response("{\"data\":[{\"embedding\":[0.5,1.5]}]}")?
+    assert v.len() == 2u64
+    assert v[0] == 0.5f32
+    assert v[1] == 1.5f32
+    let mixed = qmd.models.engine.parse_embedding_response("{\"data\":[{\"embedding\":[0.5,\"x\"]}]}")?
+    assert mixed.len() == 2u64
+    assert mixed[0] == 0.5f32
+    assert mixed[1] == 0.0f32
+    let missing = try qmd.models.engine.parse_embedding_response("{\"data\":[]}")
+    assert missing is .Err
+    let bad = try qmd.models.engine.parse_embedding_response("not json")
+    assert bad is .Err
+    assert qmd.models.engine.parse_chat_response("{\"choices\":[{\"message\":{\"content\":\"hello\"}}]}")? == "hello"
+    let no_content = try qmd.models.engine.parse_chat_response("{\"choices\":[]}")
+    assert no_content is .Err
+    let no_json = try qmd.models.engine.parse_chat_response("not json")
+    assert no_json is .Err
+}
+
+test "engine: RemoteDriver embed and complete over a fake transport" {
+    let drv = qmd.models.engine.RemoteDriver.openai("http://x/v1", "sk", "m")
+    provide {
+        qmd.models.engine.FakeTransport(
+            "{\"data\":[{\"embedding\":[1.0,2.0]}]}",
+            "http://x/v1/embeddings",
+            .Some("sk"),
+            "\"input\":\"hello\"",
+        ),
+    } {
+        let v = qmd.models.engine.RemoteDriver.embed(drv, "hello")?
+        assert v.len() == 2u64
+        assert v[0] == 1.0f32
+        assert v[1] == 2.0f32
+    }
+    provide {
+        qmd.models.engine.FakeTransport(
+            "{\"choices\":[{\"message\":{\"content\":\"world\"}}]}",
+            "http://x/v1/chat/completions",
+            .Some("sk"),
+            "\"content\":\"prompt\"",
+        ),
+    } {
+        assert qmd.models.engine.RemoteDriver.complete(drv, "prompt")? == "world"
+    }
+}
+
+test "engine: RemoteDriver expand_query uses the engine prompt and filters lexical" {
+    let drv = qmd.models.engine.RemoteDriver.ollama("http://localhost:11434/v1", "qwen")
+    let reply = "{\"choices\":[{\"message\":{\"content\":\"lex: alpha keywords\\nvec: alpha semantic\\nhyde: beta hypothetical\\n\"}}]}"
+    provide {
+        qmd.models.engine.FakeTransport(
+            reply,
+            "http://localhost:11434/v1/chat/completions",
+            .None,
+            "Expand this search query into different forms for retrieval.",
+        ),
+    } {
+        let all = qmd.models.engine.RemoteDriver.expand_query(drv, "alpha beta", true)?
+        assert all.len() == 3u64
+        assert all[0].kind == qmd.search.QueryType.Lex
+        let no_lex = qmd.models.engine.RemoteDriver.expand_query(drv, "alpha beta", false)?
+        assert no_lex.len() == 2u64
+        assert no_lex[0].kind == qmd.search.QueryType.Vec
+        assert no_lex[1].kind == qmd.search.QueryType.Hyde
+    }
+}
+
+test "engine: LlmDriver service and InferenceEngine dispatch through the transport" {
+    let drv = qmd.models.engine.RemoteDriver.ollama("http://x/v1", "m")
+    provide {
+        qmd.models.engine.FakeTransport(
+            "{\"data\":[{\"embedding\":[3.0]}]}",
+            "http://x/v1/embeddings",
+            .None,
+            "\"input\":\"q\"",
+        ),
+    } {
+        provide { qmd.models.engine.RemoteLlm(drv) } {
+            let v = qmd.models.engine.LlmDriver.embed("q")?
+            assert v.len() == 1u64
+            assert v[0] == 3.0f32
+            assert qmd.models.engine.LlmDriver.driver_name() == "remote-api"
+        }
+    }
+    provide {
+        qmd.models.engine.FakeTransport(
+            "{\"choices\":[{\"message\":{\"content\":\"ok\"}}]}",
+            "http://x/v1/chat/completions",
+            .None,
+            "\"content\":\"p\"",
+        ),
+    } {
+        provide { qmd.models.engine.RemoteLlm(drv) } {
+            assert qmd.models.engine.LlmDriver.complete("p")? == "ok"
+        }
+        let eng = qmd.models.engine.InferenceEngine.ollama("http://x/v1", "m")
+        assert qmd.models.engine.InferenceEngine.complete(eng, "p")? == "ok"
+    }
+}
+
+test "engine: HttpTransport posts JSON through http.Client and sets bearer" {
+    provide { http.Client.Stub(http.ClientStubConfig.empty()) } {
+        http.ClientStubCtrl.on_post("/v1/embeddings", 200u16, "{\"data\":[{\"embedding\":[0.25,0.75]}]}")
+        let drv = qmd.models.engine.RemoteDriver.openai("http://example.test/v1", "sk", "m")
+        provide { qmd.models.engine.HttpTransport } {
+            let v = qmd.models.engine.RemoteDriver.embed(drv, "hi")?
+            assert v.len() == 2u64
+            assert v[0] == 0.25f32
+            assert v[1] == 0.75f32
+        }
+        let sent = http.ClientStubCtrl.requests()
+        assert sent.len() == 1u64
+        assert sent[0].url == "http://example.test/v1/embeddings"
+        assert sent[0].headers.get("Authorization") == .Some("Bearer sk")
+        match sent[0].body {
+            .Json { data } => assert data.contains("\"input\":\"hi\""),
+            _ => assert false,
+        }
+    }
+}
+
+test "engine: HttpTransport chat endpoint and error body handling" {
+    provide { http.Client.Stub(http.ClientStubConfig.empty()) } {
+        http.ClientStubCtrl.on_post("/v1/chat/completions", 200u16, "{\"choices\":[{\"message\":{\"content\":\"hi\"}}]}")
+        let drv = qmd.models.engine.RemoteDriver.ollama("http://example.test/v1", "m")
+        provide { qmd.models.engine.HttpTransport } {
+            assert qmd.models.engine.RemoteDriver.complete(drv, "p")? == "hi"
+        }
+        let sent = http.ClientStubCtrl.requests()
+        assert sent.len() == 1u64
+        assert sent[0].headers.get("Authorization") is .None
+    }
+    provide { http.Client.Stub(http.ClientStubConfig.empty()) } {
+        http.ClientStubCtrl.on_post("/v1/embeddings", 500u16, "{\"error\":\"boom\"}")
+        let drv = qmd.models.engine.RemoteDriver.ollama("http://example.test/v1", "m")
+        provide { qmd.models.engine.HttpTransport } {
+            let r = try qmd.models.engine.RemoteDriver.embed(drv, "hi")
+            assert r is .Err
+        }
+    }
+}

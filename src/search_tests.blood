@@ -176,3 +176,14 @@ test "search property: extract_snippet stays within body and reports a line" {
         s.line >= 1u64 && s.text.len() <= body.len()
     }
 }
+
+test "search: serialize_queries uses the cacheable kind: text format" {
+    let qs: Vec<qmd.search.Query> = [
+        qmd.search.Query.lex("alpha"),
+        qmd.search.Query.vec("alpha semantic"),
+        qmd.search.Query.hyde("beta hypothetical"),
+    ]
+    assert qmd.search.serialize_queries(qs) == "lex: alpha\nvec: alpha semantic\nhyde: beta hypothetical"
+    let empty: Vec<qmd.search.Query> = []
+    assert qmd.search.serialize_queries(empty) == ""
+}

@@ -1,0 +1,268 @@
+namespace qmd.models.engine
+
+// LLM driver layer ported from `qmd/src/models/engine.rs`: OpenAI-compatible
+// `/embeddings` and `/chat/completions` over `pkg/http`, behind the injectable
+// `Transport` service seam. Tests provide a fake transport; no live network.
+
+/// A remote LLM endpoint configuration (OpenAI-compatible or Ollama).
+@derive(Eq)
+pub struct RemoteDriver {
+    pub base_url: str
+    pub api_key: Option<str>
+    pub model: str
+}
+
+pub fn RemoteDriver.new(base_url: str, api_key: Option<str>, model: str) -> RemoteDriver {
+    RemoteDriver { base_url: base_url.clone(), api_key: api_key.clone(), model: model.clone() }
+}
+
+/// Create a driver configured for Ollama (no API key).
+pub fn RemoteDriver.ollama(base_url: str, model: str) -> RemoteDriver {
+    RemoteDriver.new(base_url, .None, model)
+}
+
+/// Create a driver configured for OpenAI-compatible APIs.
+pub fn RemoteDriver.openai(base_url: str, api_key: str, model: str) -> RemoteDriver {
+    RemoteDriver.new(base_url, .Some(api_key.clone()), model)
+}
+
+/// Human-readable driver name, matching the Rust `LlmDriver::driver_name`.
+pub fn RemoteDriver.driver_name(_drv: RemoteDriver) -> str { "remote-api" }
+
+/// Full URL of the embeddings endpoint.
+pub fn RemoteDriver.embed_url(drv: RemoteDriver) -> str { "${drv.base_url}/embeddings" }
+
+/// Full URL of the chat-completions endpoint.
+pub fn RemoteDriver.chat_url(drv: RemoteDriver) -> str { "${drv.base_url}/chat/completions" }
+
+/// Request body for `/embeddings`.
+@derive(std.Json, Eq)
+pub struct EmbedRequest {
+    pub model: str
+    pub input: str
+}
+
+/// One chat message in a `/chat/completions` request.
+@derive(std.Json, Eq)
+pub struct ChatMessage {
+    pub role: str
+    pub content: str
+}
+
+/// Request body for `/chat/completions`.
+@derive(std.Json, Eq)
+pub struct ChatRequest {
+    pub model: str
+    pub messages: Vec<ChatMessage>
+}
+
+/// Encode the `/embeddings` request body.
+pub fn build_embed_request(model: str, text: str) -> str {
+    std.json.encode(EmbedRequest { model: model.clone(), input: text.clone() })
+}
+
+/// Encode the `/chat/completions` request body (one user message).
+pub fn build_chat_request(model: str, prompt: str) -> str {
+    std.json.encode(ChatRequest {
+        model: model.clone(),
+        messages: [ChatMessage { role: "user", content: prompt.clone() }],
+    })
+}
+
+/// Parse `response["data"][0]["embedding"]` into an f32 vector.
+pub fn parse_embedding_response(body: str) -> Vec<f32> fails { qmd.error.Error } {
+    let bytes: [u8] = body
+    let root: std.json.Cursor = std.json.Cursor.new(bytes)
+    let data: std.json.Cursor = try { root.field("data")? } catch {
+        std.json.Bad { .. } => fail qmd.error.Error.Model("no embedding in response"),
+    }
+    let first: std.json.Cursor = try { data.index(0u64)? } catch {
+        std.json.Bad { .. } => fail qmd.error.Error.Model("no embedding in response"),
+    }
+    let emb: std.json.Cursor = try { first.field("embedding")? } catch {
+        std.json.Bad { .. } => fail qmd.error.Error.Model("no embedding in response"),
+    }
+    let out: Vec<f32> = []
+    let it: std.json.Cursor = emb
+    loop {
+        let next: Option<std.json.Cursor> = try { it.next_elem()? } catch {
+            std.json.Bad { .. } => fail qmd.error.Error.Json("invalid embedding response"),
+        }
+        match next {
+            .Some(elem) => {
+                let v: f64 = try { elem.as_f64()? } catch { std.json.Bad { .. } => 0.0 }
+                out.push(v.to_f32())
+            },
+            .None => break,
+        }
+    }
+    out
+}
+
+/// Parse `response["choices"][0]["message"]["content"]`.
+pub fn parse_chat_response(body: str) -> str fails { qmd.error.Error } {
+    let bytes: [u8] = body
+    let root: std.json.Cursor = std.json.Cursor.new(bytes)
+    let choices: std.json.Cursor = try { root.field("choices")? } catch {
+        std.json.Bad { .. } => fail qmd.error.Error.Model("no content in response"),
+    }
+    let first: std.json.Cursor = try { choices.index(0u64)? } catch {
+        std.json.Bad { .. } => fail qmd.error.Error.Model("no content in response"),
+    }
+    let msg: std.json.Cursor = try { first.field("message")? } catch {
+        std.json.Bad { .. } => fail qmd.error.Error.Model("no content in response"),
+    }
+    let content: std.json.Cursor = try { msg.field("content")? } catch {
+        std.json.Bad { .. } => fail qmd.error.Error.Model("no content in response"),
+    }
+    try { content.as_str()? } catch {
+        std.json.Bad { .. } => fail qmd.error.Error.Model("no content in response"),
+    }
+}
+
+/// Injectable HTTP transport seam. Tests provide a fake layer; the live layer
+/// uses `pkg/http` (`http.Client`).
+pub service Transport {
+    fn post_json(url: str, bearer: Option<str>, body: str) -> str fails { qmd.error.Error };
+}
+
+/// Format an `http.ClientError` for a `qmd.error.Error.Http` message.
+pub fn client_error_text(err: http.ClientError) -> str {
+    match err {
+        http.ClientError.Request { method, url, kind } =>
+            "request ${http.method_name(method)} ${url} failed: ${std.text.show(kind)}",
+        http.ClientError.Response { method, url, status, kind, .. } =>
+            "response ${http.method_name(method)} ${url} status ${status}: ${std.text.show(kind)}",
+    }
+}
+
+/// Live transport over `pkg/http`'s `http.Client`.
+pub layer HttpTransport: Transport needs { http.Client } {
+    fn post_json(url: str, bearer: Option<str>, body: str) -> str fails { qmd.error.Error } {
+        let req0: http.ClientRequest = http.ClientRequest.post(url).with_json_body(body)
+        let req: http.ClientRequest = match bearer {
+            .Some(token) => {
+                let r: http.ClientRequest = req0.clone()
+                try { r.with_bearer(token)? } catch {
+                    _ => fail qmd.error.Error.Http("invalid bearer token"),
+                }
+            },
+            .None => req0,
+        }
+        let resp: http.ClientResponse = try { http.Client.execute(req)? } catch {
+            err => fail qmd.error.Error.Http(client_error_text(err)),
+        }
+        try { resp.text()? } catch {
+            err => fail qmd.error.Error.Http(client_error_text(err)),
+        }
+    }
+}
+
+/// Embed `text` through the configured transport.
+pub fn RemoteDriver.embed(drv: RemoteDriver, text: str) -> Vec<f32> needs { Transport } fails { qmd.error.Error } {
+    let body: str = build_embed_request(drv.model, text)
+    let resp: str = Transport.post_json(drv.embed_url(), drv.api_key, body)?
+    parse_embedding_response(resp)?
+}
+
+/// Complete `prompt` through the configured transport.
+pub fn RemoteDriver.complete(drv: RemoteDriver, prompt: str) -> str needs { Transport } fails { qmd.error.Error } {
+    let body: str = build_chat_request(drv.model, prompt)
+    let resp: str = Transport.post_json(drv.chat_url(), drv.api_key, body)?
+    parse_chat_response(resp)?
+}
+
+/// Expansion prompt used by the remote driver (no `/no_think` prefix, matching
+/// `models/engine.rs`; `GenerationEngine` uses the `/no_think` variant).
+pub fn build_expansion_prompt(query: str) -> str {
+    "Expand this search query into different forms for retrieval.\nOutput format (one per line):\nlex: keyword terms for BM25 search\nvec: semantic query for vector search\nhyde: hypothetical document that would answer the query\n\nQuery: ${query}\n"
+}
+
+/// Expand `query` via the remote driver's completion endpoint.
+pub fn RemoteDriver.expand_query(
+    drv: RemoteDriver,
+    query: str,
+    include_lexical: bool,
+) -> Vec<qmd.search.Query> needs { Transport } fails { qmd.error.Error } {
+    let prompt: str = build_expansion_prompt(query)
+    let text: str = RemoteDriver.complete(drv, prompt)?
+    let queries: Vec<qmd.search.Query> = qmd.search.Query.from_llm_output(text, query)
+    if include_lexical {
+        return queries
+    }
+    let kept: Vec<qmd.search.Query> = []
+    for q in move queries {
+        if q.kind != qmd.search.QueryType.Lex {
+            kept.push(q)
+        }
+    }
+    kept
+}
+
+/// Aggregate LLM engine type that dispatches to a concrete driver.
+@derive(Eq)
+pub enum InferenceEngine {
+    Remote(RemoteDriver)
+}
+
+pub fn InferenceEngine.remote(base_url: str, api_key: Option<str>, model: str) -> InferenceEngine {
+    InferenceEngine.Remote(RemoteDriver.new(base_url, api_key, model))
+}
+
+pub fn InferenceEngine.ollama(base_url: str, model: str) -> InferenceEngine {
+    InferenceEngine.Remote(RemoteDriver.ollama(base_url, model))
+}
+
+pub fn InferenceEngine.openai(base_url: str, api_key: str, model: str) -> InferenceEngine {
+    InferenceEngine.Remote(RemoteDriver.openai(base_url, api_key, model))
+}
+
+pub fn InferenceEngine.embed(eng: InferenceEngine, text: str) -> Vec<f32> needs { Transport } fails { qmd.error.Error } {
+    match eng {
+        InferenceEngine.Remote(d) => RemoteDriver.embed(d, text)?,
+    }
+}
+
+pub fn InferenceEngine.complete(eng: InferenceEngine, prompt: str) -> str needs { Transport } fails { qmd.error.Error } {
+    match eng {
+        InferenceEngine.Remote(d) => RemoteDriver.complete(d, prompt)?,
+    }
+}
+
+pub fn InferenceEngine.driver_name(eng: InferenceEngine) -> str {
+    match eng {
+        InferenceEngine.Remote(d) => RemoteDriver.driver_name(d),
+    }
+}
+
+pub fn InferenceEngine.expand_query(
+    eng: InferenceEngine,
+    query: str,
+    include_lexical: bool,
+) -> Vec<qmd.search.Query> needs { Transport } fails { qmd.error.Error } {
+    match eng {
+        InferenceEngine.Remote(d) => RemoteDriver.expand_query(d, query, include_lexical)?,
+    }
+}
+
+/// Capability-bearing `LlmDriver` equivalent (embed, complete, driver_name).
+pub service LlmDriver {
+    fn embed(text: str) -> Vec<f32> fails { qmd.error.Error };
+    fn complete(prompt: str) -> str fails { qmd.error.Error };
+    fn driver_name() -> str;
+}
+
+/// `LlmDriver` layer backed by a `RemoteDriver` and the active `Transport`.
+pub layer RemoteLlm(driver: RemoteDriver): LlmDriver needs { Transport } {
+    fn embed(text: str) -> Vec<f32> fails { qmd.error.Error } {
+        RemoteDriver.embed(driver, text)?
+    }
+
+    fn complete(prompt: str) -> str fails { qmd.error.Error } {
+        RemoteDriver.complete(driver, prompt)?
+    }
+
+    fn driver_name() -> str {
+        RemoteDriver.driver_name(driver)
+    }
+}
