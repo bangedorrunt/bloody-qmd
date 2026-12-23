@@ -1,0 +1,1878 @@
+namespace qmd.store
+
+// SQLite-backed store for documents, content, vectors, FTS5/BM25 search, the
+// LLM cache, snapshots and hash-based ingest. Persistence uses `pkg/bsqlite`
+// (pure Blood SQLite); the pure transitions and helpers live in
+// `qmd.store_state`, and FTS5 tokenization/BM25 scoring lives in
+// `qmd.store_fts`.
+
+/// A chunk embedding ready to persist for a content hash.
+@derive(Eq)
+pub struct ChunkEmbedding {
+    pub char_pos: u64
+    pub embedding: Vec<f32>
+}
+
+pub fn ChunkEmbedding.new(char_pos: u64, embedding: Vec<f32>) -> ChunkEmbedding {
+    ChunkEmbedding { char_pos, embedding: embedding.clone() }
+}
+
+/// Input for inserting or upserting a document row.
+@derive(Eq)
+pub struct NewDocument {
+    pub collection: str
+    pub path: str
+    pub title: str
+    pub hash: str
+    pub created_at: str
+    pub modified_at: str
+    pub context: Option<str> = .None
+}
+
+/// Flags for `Store.ingest_collection`.
+@derive(Eq, Copy)
+pub struct IngestOptions {
+    pub prune: bool = false
+    pub force: bool = false
+}
+
+/// Collection info from the database.
+@derive(Eq)
+pub struct CollectionInfo {
+    pub name: str
+    pub pwd: str
+    pub glob_pattern: str
+    pub active_count: u64
+    pub last_modified: Option<str> = .None
+}
+
+/// Unified index statistics and health.
+@derive(Eq)
+pub struct IndexStats {
+    pub total_docs: u64
+    pub needs_embedding: u64
+    pub has_vectors: bool
+    pub days_stale: Option<u64> = .None
+    pub collections: Vec<CollectionInfo> = []
+}
+
+pub fn IndexStats.is_healthy(s: IndexStats) -> bool {
+    let denom: u64 = if s.total_docs == 0u64 { 1u64 } else { s.total_docs }
+    let embedding_ok: bool = s.needs_embedding == 0u64
+        || (s.needs_embedding.to_f64() / denom.to_f64()) < 0.1
+    let fresh: bool = match s.days_stale {
+        .Some(d) => d < 14u64,
+        .None => true,
+    }
+    embedding_ok && fresh
+}
+
+/// A file entry returned by `list_files`.
+@derive(Eq)
+pub struct FileEntry {
+    pub path: str
+    pub title: str
+    pub modified_at: str
+    pub size: u64
+}
+
+/// A document that needs embedding.
+@derive(Eq)
+pub struct UnembeddedDoc {
+    pub hash: str
+    pub collection: str
+    pub path: str
+    pub title: str
+    pub body: str
+    pub gist: Option<str> = .None
+}
+
+/// A fuzzy-matched file.
+@derive(Eq)
+pub struct FuzzyMatch {
+    pub display: str
+    pub path: str
+    pub score: i64
+}
+
+/// An active document record (used during indexing).
+@derive(Eq)
+pub struct ActiveDoc {
+    pub id: i64
+    pub hash: str
+    pub title: str
+}
+
+/// A file found during a scan, ready for indexing.
+@derive(Eq)
+pub struct ScannedFile {
+    pub abs_path: str
+    pub rel_path: str
+    pub mtime: f64
+}
+
+/// The database store. Linear because it owns a `bsqlite.Database`.
+pub linear struct Store {
+    priv db: bsqlite.Database
+    priv db_path: str
+    priv config: qmd.collections.ConfigManager
+    priv cfg: qmd.collections.Config
+    priv home: Option<str>
+}
+
+// ─── Low-level SQLite helpers ───────────────────────────────────────────────
+
+priv fn db_err(e: bsqlite.Error) -> qmd.error.Error {
+    qmd.error.Error.Database(bsqlite.error_text(e))
+}
+
+priv fn exec_sql(mut db: bsqlite.Database, sql: str) needs { std.sys.Fs } fails { qmd.error.Error } {
+    let _ = try { db.exec(sql)? } catch { e => fail db_err(e) }
+}
+
+priv fn exec_params(mut db: bsqlite.Database, sql: str, params: [bsqlite.OwnedVal]) -> i64 needs { std.sys.Fs } fails { qmd.error.Error } {
+    try { db.exec_params(sql, params)? } catch { e => fail db_err(e) }
+}
+
+priv fn query_params(mut db: bsqlite.Database, sql: str, params: [bsqlite.OwnedVal]) -> bsqlite.RowSet needs { std.sys.Fs } fails { qmd.error.Error } {
+    try { db.query_params(sql, params)? } catch { e => fail db_err(e) }
+}
+
+priv fn checked_finish(move st: bsqlite.Statement, mut db: bsqlite.Database) needs { std.sys.Fs } fails { qmd.error.Error } {
+    match bsqlite.Statement.finish(move st, mut db) {
+        .Closed => (),
+        .Failed(e) => fail db_err(e),
+        .WrongOwner(still) => {
+            bsqlite.internal.release_statement(move still)
+            fail qmd.error.Error.Database("statement owner mismatch")
+        },
+    }
+}
+
+priv fn read_pragma_i64(mut db: bsqlite.Database, sql: str) -> i64 needs { std.sys.Fs } fails { qmd.error.Error } {
+    let st = try { db.prepare(sql)? } catch { e => fail db_err(e) }
+    let res: Result<bsqlite.OwnedVal, qmd.error.Error> = try {
+        let sr = try { st.step(mut db)? } catch { e => fail db_err(e) }
+        if sr != .Row {
+            fail qmd.error.Error.Database("pragma returned no row")
+        }
+        let v = try { st.column(0u32)?.to_owned() } catch { e => fail db_err(e) }
+        let sr2 = try { st.step(mut db)? } catch { e => fail db_err(e) }
+        if sr2 != .Done {
+            fail qmd.error.Error.Database("pragma returned extra rows")
+        }
+        v
+    }
+    let fin = try checked_finish(move st, mut db)
+    match fin {
+        .Ok(_) => (),
+        .Err(e) => fail e,
+    }
+    match res {
+        .Ok(v) => match owned_i64(v) {
+            .Some(n) => n,
+            .None => 0i64,
+        },
+        .Err(e) => fail e,
+    }
+}
+
+priv fn read_pragma_text(mut db: bsqlite.Database, sql: str) -> str needs { std.sys.Fs } fails { qmd.error.Error } {
+    let st = try { db.prepare(sql)? } catch { e => fail db_err(e) }
+    let res: Result<bsqlite.OwnedVal, qmd.error.Error> = try {
+        let sr = try { st.step(mut db)? } catch { e => fail db_err(e) }
+        if sr != .Row {
+            fail qmd.error.Error.Database("pragma returned no row")
+        }
+        let v = try { st.column(0u32)?.to_owned() } catch { e => fail db_err(e) }
+        let sr2 = try { st.step(mut db)? } catch { e => fail db_err(e) }
+        if sr2 != .Done {
+            fail qmd.error.Error.Database("pragma returned extra rows")
+        }
+        v
+    }
+    let fin = try checked_finish(move st, mut db)
+    match fin {
+        .Ok(_) => (),
+        .Err(e) => fail e,
+    }
+    match res {
+        .Ok(v) => owned_text(v) ?? "",
+        .Err(e) => fail e,
+    }
+}
+
+priv fn cell_owned(rows: bsqlite.RowSet, r: u64, c: u64) -> Option<bsqlite.OwnedVal> {
+    match rows.cell(r, c) {
+        .Some(v) => .Some(v.to_owned()),
+        .None => .None,
+    }
+}
+
+priv fn owned_text(v: bsqlite.OwnedVal) -> Option<str> {
+    match v {
+        .Null => .None,
+        .Text(b) => {
+            let ok: bool = true
+            let out: str = try { std.text.from_utf8(b)? } catch { std.Malformed { .. } => { ok = false; "" } }
+            if ok { .Some(out) } else { .None }
+        },
+        .Int(n) => .Some("${n}"),
+        .Real(f) => .Some("${f}"),
+        .Blob(b) => .Some("blob:${b.len()} bytes"),
+    }
+}
+
+priv fn owned_i64(v: bsqlite.OwnedVal) -> Option<i64> {
+    match v {
+        .Int(n) => .Some(n),
+        .Real(f) => .Some(f.to_i64()),
+        .Text(b) => {
+            let ok: bool = true
+            let s: str = try { std.text.from_utf8(b)? } catch { std.Malformed { .. } => { ok = false; "" } }
+            if !ok { return .None }
+            let ok2: bool = true
+            let n: i64 = try { std.num.parse_i64(s)? } catch { std.Malformed { .. } => { ok2 = false; 0i64 }, std.Overflow { .. } => { ok2 = false; 0i64 } }
+            if ok2 { .Some(n) } else { .None }
+        },
+        _ => .None,
+    }
+}
+
+priv fn owned_f64(v: bsqlite.OwnedVal) -> Option<f64> {
+    match v {
+        .Real(f) => .Some(f),
+        .Int(n) => .Some(n.to_f64()),
+        .Text(b) => {
+            let ok: bool = true
+            let s: str = try { std.text.from_utf8(b)? } catch { std.Malformed { .. } => { ok = false; "" } }
+            if !ok { return .None }
+            let ok2: bool = true
+            let n: f64 = try { std.num.parse_f64(s)? } catch { std.Malformed { .. } => { ok2 = false; 0.0 } }
+            if ok2 { .Some(n) } else { .None }
+        },
+        _ => .None,
+    }
+}
+
+priv fn owned_blob(v: bsqlite.OwnedVal) -> Option<Vec<u8>> {
+    match v {
+        .Blob(b) => .Some(b.clone()),
+        .Text(b) => .Some(b.clone()),
+        _ => .None,
+    }
+}
+
+priv fn text_param(s: str) -> bsqlite.OwnedVal {
+    bsqlite.OwnedVal.text(s)
+}
+
+priv fn i64_param(n: i64) -> bsqlite.OwnedVal {
+    bsqlite.OwnedVal.Int(n)
+}
+
+priv fn opt_text_param(v: Option<str>) -> bsqlite.OwnedVal {
+    match v {
+        .Some(s) => bsqlite.OwnedVal.text(s),
+        .None => bsqlite.OwnedVal.Null,
+    }
+}
+
+priv fn blob_param(b: Vec<u8>) -> bsqlite.OwnedVal {
+    bsqlite.OwnedVal.blob(b)
+}
+
+priv fn parent_dir(path: str) -> Option<str> {
+    let i: u64 = path.len()
+    while i > 0u64 {
+        if path.byte(i - 1u64) == 0x2fu8 {
+            if i == 1u64 {
+                return .Some("/")
+            }
+            let out: view str = path[0..i - 1u64]
+            return .Some(out.to_owned())
+        }
+        i -= 1u64
+    }
+    .None
+}
+
+priv fn file_name(path: str) -> str {
+    let start: u64 = 0
+    let i: u64 = 0
+    while i < path.len() {
+        if path.byte(i) == 0x2fu8 {
+            start = i + 1u64
+        }
+        i += 1u64
+    }
+    let out: view str = path[start..]
+    out.to_owned()
+}
+
+pub fn now_rfc3339() -> str needs { std.sys.Clock } {
+    std.time.format_rfc3339(std.sys.Clock.wall())
+}
+
+// ─── Schema ─────────────────────────────────────────────────────────────────
+
+priv fn init_db(mut db: bsqlite.Database, cfg: qmd.collections.Config) needs { std.sys.Fs } fails { qmd.error.Error } {
+    match try { exec_sql(mut db, "PRAGMA journal_mode = WAL")? } {
+        .Ok(_) => (),
+        .Err(_) => (),
+    }
+    exec_sql(mut db, "PRAGMA foreign_keys = ON; PRAGMA synchronous = NORMAL; PRAGMA cache_size = -16384;")?
+    match try { exec_sql(mut db, "PRAGMA mmap_size = 268435456")? } {
+        .Ok(_) => (),
+        .Err(_) => (),
+    }
+    let user_ver: i64 = read_pragma_i64(mut db, "PRAGMA user_version")?
+    let schema_rows: bsqlite.RowSet = query_params(mut db, "SELECT 1 FROM sqlite_master WHERE type='table' AND name='documents'", [])?
+    let has_schema: bool = schema_rows.len() > 0u64
+    if user_ver >= 2i64 && has_schema {
+        return
+    }
+    exec_sql(mut db, r"
+        CREATE TABLE IF NOT EXISTS content (
+            hash TEXT PRIMARY KEY,
+            doc TEXT NOT NULL,
+            abstract TEXT,
+            created_at TEXT NOT NULL
+        );
+        CREATE TABLE IF NOT EXISTS documents (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            collection TEXT NOT NULL,
+            path TEXT NOT NULL,
+            title TEXT NOT NULL,
+            hash TEXT NOT NULL,
+            created_at TEXT NOT NULL,
+            modified_at TEXT NOT NULL,
+            active INTEGER NOT NULL DEFAULT 1,
+            deactivated_at TEXT,
+            context TEXT,
+            FOREIGN KEY (hash) REFERENCES content(hash) ON DELETE RESTRICT,
+            UNIQUE(collection, path)
+        );
+        CREATE INDEX IF NOT EXISTS idx_documents_collection ON documents(collection, active);
+        CREATE INDEX IF NOT EXISTS idx_documents_hash ON documents(hash);
+        CREATE INDEX IF NOT EXISTS idx_documents_path ON documents(path, active);
+        CREATE VIRTUAL TABLE IF NOT EXISTS documents_fts USING fts5(
+            filepath, title, body, context,
+            tokenize='porter unicode61'
+        );
+        CREATE TABLE IF NOT EXISTS llm_cache (
+            hash TEXT PRIMARY KEY,
+            result TEXT NOT NULL,
+            created_at TEXT NOT NULL
+        );
+        CREATE TABLE IF NOT EXISTS content_vectors (
+            hash TEXT NOT NULL,
+            seq INTEGER NOT NULL DEFAULT 0,
+            pos INTEGER NOT NULL DEFAULT 0,
+            model TEXT NOT NULL,
+            embedded_at TEXT NOT NULL,
+            PRIMARY KEY (hash, seq)
+        );
+    ")?
+    match try { exec_sql(mut db, "ALTER TABLE content ADD COLUMN abstract TEXT")? } {
+        .Ok(_) => (),
+        .Err(_) => (),
+    }
+    match try { exec_sql(mut db, "ALTER TABLE documents ADD COLUMN deactivated_at TEXT")? } {
+        .Ok(_) => (),
+        .Err(_) => (),
+    }
+    match try { exec_sql(mut db, "ALTER TABLE documents ADD COLUMN context TEXT")? } {
+        .Ok(_) => (),
+        .Err(_) => (),
+    }
+    create_fts_triggers(mut db, cfg)?
+}
+
+priv fn create_fts_triggers(mut db: bsqlite.Database, cfg: qmd.collections.Config) needs { std.sys.Fs } fails { qmd.error.Error } {
+    let current: i64 = read_pragma_i64(mut db, "PRAGMA user_version")?
+    if current >= 2i64 {
+        return
+    }
+    exec_sql(mut db, "BEGIN IMMEDIATE")?
+    let inside: i64 = read_pragma_i64(mut db, "PRAGMA user_version")?
+    if inside >= 2i64 {
+        exec_sql(mut db, "COMMIT")?
+        return
+    }
+    let committed: bool = false
+    defer {
+        if !committed {
+            let _ = try exec_sql(mut db, "ROLLBACK")
+        }
+    }
+    exec_sql(mut db, "DROP TRIGGER IF EXISTS documents_ai")?
+    exec_sql(mut db, "DROP TRIGGER IF EXISTS documents_ad")?
+    exec_sql(mut db, "DROP TRIGGER IF EXISTS documents_au")?
+    exec_sql(mut db, "DROP TABLE IF EXISTS documents_fts")?
+    let _ = sync_document_contexts(mut db, cfg)?
+    exec_sql(mut db, r"
+        CREATE VIRTUAL TABLE documents_fts USING fts5(
+            filepath, title, body, context,
+            tokenize='porter unicode61'
+        );
+        INSERT INTO documents_fts(rowid, filepath, title, body, context)
+        SELECT
+            d.id,
+            d.collection || '/' || d.path,
+            d.title,
+            c.doc,
+            COALESCE(d.context, '')
+        FROM documents d
+        JOIN content c ON c.hash = d.hash
+        WHERE d.active = 1;
+        CREATE TRIGGER documents_ai AFTER INSERT ON documents
+        WHEN new.active = 1
+        BEGIN
+            INSERT INTO documents_fts(rowid, filepath, title, body, context)
+            SELECT
+                new.id,
+                new.collection || '/' || new.path,
+                new.title,
+                c.doc,
+                COALESCE(new.context, '')
+            FROM content c
+            WHERE c.hash = new.hash AND new.active = 1;
+        END;
+        CREATE TRIGGER documents_ad AFTER DELETE ON documents BEGIN
+            DELETE FROM documents_fts WHERE rowid = old.id;
+        END;
+        CREATE TRIGGER documents_au
+        AFTER UPDATE OF collection, path, title, hash, active, context ON documents
+        BEGIN
+            DELETE FROM documents_fts WHERE rowid = old.id;
+            INSERT INTO documents_fts(rowid, filepath, title, body, context)
+            SELECT
+                new.id,
+                new.collection || '/' || new.path,
+                new.title,
+                c.doc,
+                COALESCE(new.context, '')
+            FROM content c
+            WHERE c.hash = new.hash AND new.active = 1;
+        END;
+        PRAGMA user_version = 2;
+    ")?
+    exec_sql(mut db, "COMMIT")?
+    committed = true
+}
+
+priv fn sync_document_contexts(mut db: bsqlite.Database, cfg: qmd.collections.Config) -> u64 needs { std.sys.Fs } fails { qmd.error.Error } {
+    let rows: bsqlite.RowSet = query_params(mut db, "SELECT id, collection, path, context FROM documents WHERE active = 1", [])?
+    let ids: Vec<i64> = []
+    let colls: Vec<str> = []
+    let paths: Vec<str> = []
+    let olds: Vec<Option<str>> = []
+    let r: u64 = 0
+    while r < rows.len() {
+        ids.push(owned_i64(cell_owned(rows, r, 0u64) ?? bsqlite.OwnedVal.Null) ?? 0i64)
+        colls.push(owned_text(cell_owned(rows, r, 1u64) ?? bsqlite.OwnedVal.Null) ?? "")
+        paths.push(owned_text(cell_owned(rows, r, 2u64) ?? bsqlite.OwnedVal.Null) ?? "")
+        olds.push(owned_text(cell_owned(rows, r, 3u64) ?? bsqlite.OwnedVal.Null))
+        r += 1u64
+    }
+    let updated: u64 = 0
+    let i: u64 = 0
+    while i < ids.len() {
+        let next_ctx: Option<str> = qmd.collections.resolve_context(cfg, colls[i], paths[i])
+        let same: bool = match olds[i] {
+            .Some(o) => match next_ctx {
+                .Some(n) => o == n,
+                .None => false,
+            },
+            .None => next_ctx is .None,
+        }
+        if !same {
+            let _ = exec_params(mut db, "UPDATE documents SET context = ?1 WHERE id = ?2", [opt_text_param(next_ctx), i64_param(ids[i])])?
+            updated += 1u64
+        }
+        i += 1u64
+    }
+    updated
+}
+
+// ─── Open / close ───────────────────────────────────────────────────────────
+
+pub fn Store.open_with_home(
+    db_path: str,
+    config: qmd.collections.ConfigManager,
+    cfg: qmd.collections.Config,
+    home: Option<str>,
+    busy_ms: u64,
+) -> Store needs { std.sys.Fs } fails { qmd.error.Error } {
+    match parent_dir(db_path) {
+        .Some(p) => {
+            try { std.sys.Fs.make_dir_all(p)? } catch { std.sys.IoError { .. } => fail qmd.error.Error.Io("failed to create $p") }
+        },
+        .None => (),
+    }
+    let scratch: str = parent_dir(db_path) ?? "/"
+    let db = try { bsqlite.Database.open_writer(db_path, scratch)? } catch { e => fail db_err(e) }
+    if busy_ms > 0u64 {
+        db.set_busy_timeout(std.time.millis(busy_ms.to_i64()))
+    }
+    let init = try init_db(mut db, cfg)
+    match init {
+        .Ok(_) => (),
+        .Err(e) => {
+            bsqlite.Database.close(move db)
+            fail e
+        },
+    }
+    Store { db, db_path: db_path.clone(), config: config.clone(), cfg: cfg.clone(), home: home.clone() }
+}
+
+pub fn Store.open_with(
+    db_path: str,
+    config: qmd.collections.ConfigManager,
+    cfg: qmd.collections.Config,
+    busy_ms: u64,
+) -> Store needs { std.sys.Fs } fails { qmd.error.Error } {
+    Store.open_with_home(db_path, config, cfg, .None, busy_ms)?
+}
+
+pub fn Store.open(
+    db_path: str,
+    config: qmd.collections.ConfigManager,
+    busy_ms: u64,
+) -> Store needs { std.sys.Env, std.sys.Fs } fails { qmd.error.Error } {
+    let cfg: qmd.collections.Config = config.load()?
+    let home: Option<str> = qmd.config.home_dir()
+    Store.open_with_home(db_path, config, cfg, home, busy_ms)?
+}
+
+pub fn Store.open_path_with(db_path: str, cfg: qmd.collections.Config, busy_ms: u64) -> Store needs { std.sys.Fs } fails { qmd.error.Error } {
+    Store.open_with(db_path, qmd.collections.ConfigManager.new(qmd.collections.DEFAULT_INDEX), cfg, busy_ms)?
+}
+
+pub fn busy_timeout_from_env() -> u64 needs { std.sys.Env } {
+    match std.sys.Env.var("QMD_SQLITE_BUSY_TIMEOUT") {
+        .Some(s) => {
+            let ok: bool = true
+            let v: u64 = try { std.num.parse_u64(s)? } catch { std.Malformed { .. } => { ok = false; 0u64 }, std.Overflow { .. } => { ok = false; 0u64 } }
+            if ok { v } else { 120_000u64 }
+        },
+        .None => 120_000u64,
+    }
+}
+
+pub fn Store.open_path(db_path: str) -> Store needs { std.sys.Env, std.sys.Fs } fails { qmd.error.Error } {
+    Store.open(db_path, qmd.collections.ConfigManager.new(qmd.collections.DEFAULT_INDEX), busy_timeout_from_env())?
+}
+
+pub fn Store.with_index(index_name: str) -> Store needs { std.sys.Env, std.sys.Fs } fails { qmd.error.Error } {
+    let db_path: str = qmd.config.db_path(index_name)?
+    Store.open(db_path, qmd.collections.ConfigManager.new(index_name), busy_timeout_from_env())?
+}
+
+pub fn Store.new() -> Store needs { std.sys.Env, std.sys.Fs } fails { qmd.error.Error } {
+    Store.with_index(qmd.collections.DEFAULT_INDEX)?
+}
+
+pub fn Store.close(move store: Store) needs { std.sys.Fs } {
+    let Store { db, .. } = move store
+    bsqlite.Database.close(move db)
+}
+
+pub fn Store.db_path(store: Store) -> str { store.db_path.clone() }
+pub fn Store.config(store: Store) -> qmd.collections.ConfigManager { store.config.clone() }
+pub fn Store.config_snapshot(store: Store) -> qmd.collections.Config { store.cfg.clone() }
+pub fn Store.set_config(mut store: Store, cfg: qmd.collections.Config) { store.cfg = cfg.clone() }
+
+// ─── Content / document CRUD ────────────────────────────────────────────────
+
+pub fn Store.insert_content(
+    mut store: Store,
+    hash: str,
+    content: str,
+    gist: Option<str>,
+    created_at: str,
+) -> () needs { std.sys.Fs } fails { qmd.error.Error } {
+    let _ = exec_params(
+        mut store.db,
+        "INSERT INTO content (hash, doc, abstract, created_at) VALUES (?1, ?2, ?3, ?4) ON CONFLICT(hash) DO UPDATE SET abstract = excluded.abstract",
+        [text_param(hash), text_param(content), opt_text_param(gist), text_param(created_at)],
+    )?
+}
+
+pub fn Store.insert_document(
+    mut store: Store,
+    doc: NewDocument,
+) -> () needs { std.sys.Fs } fails { qmd.error.Error } {
+    let context: Option<str> = qmd.collections.resolve_context(store.cfg, doc.collection, doc.path)
+    Store.insert_document_with_context(mut store, doc, context)?
+}
+
+pub fn Store.insert_document_with_context(
+    mut store: Store,
+    doc: NewDocument,
+    context: Option<str>,
+) -> () needs { std.sys.Fs } fails { qmd.error.Error } {
+    let _ = exec_params(
+        mut store.db,
+        r"INSERT INTO documents (collection, path, title, hash, created_at, modified_at, active, context)
+          VALUES (?1, ?2, ?3, ?4, ?5, ?6, 1, ?7)
+          ON CONFLICT(collection, path) DO UPDATE SET
+            title = excluded.title,
+            hash = excluded.hash,
+            modified_at = excluded.modified_at,
+            active = 1,
+            deactivated_at = NULL,
+            context = excluded.context",
+        [
+            text_param(doc.collection),
+            text_param(doc.path),
+            text_param(doc.title),
+            text_param(doc.hash),
+            text_param(doc.created_at),
+            text_param(doc.modified_at),
+            opt_text_param(context),
+        ],
+    )?
+}
+
+pub fn Store.find_active_document(mut store: Store, collection: str, path: str) -> Option<ActiveDoc> needs { std.sys.Fs } fails { qmd.error.Error } {
+    let rows: bsqlite.RowSet = query_params(
+        mut store.db,
+        "SELECT id, hash, title FROM documents WHERE collection = ?1 AND path = ?2 AND active = 1",
+        [text_param(collection), text_param(path)],
+    )?
+    if rows.len() == 0u64 {
+        return .None
+    }
+    let id: i64 = owned_i64(cell_owned(rows, 0u64, 0u64) ?? bsqlite.OwnedVal.Null) ?? 0i64
+    let hash: str = owned_text(cell_owned(rows, 0u64, 1u64) ?? bsqlite.OwnedVal.Null) ?? ""
+    let title: str = owned_text(cell_owned(rows, 0u64, 2u64) ?? bsqlite.OwnedVal.Null) ?? ""
+    .Some(ActiveDoc { id, hash, title })
+}
+
+pub fn Store.content_exists(mut store: Store, hash: str) -> bool needs { std.sys.Fs } fails { qmd.error.Error } {
+    let rows: bsqlite.RowSet = query_params(mut store.db, "SELECT 1 FROM content WHERE hash = ?1", [text_param(hash)])?
+    rows.len() > 0u64
+}
+
+pub fn Store.document_exists(mut store: Store, collection: str, path: str) -> bool needs { std.sys.Fs } fails { qmd.error.Error } {
+    let rows: bsqlite.RowSet = query_params(
+        mut store.db,
+        "SELECT 1 FROM documents WHERE collection = ?1 AND path = ?2",
+        [text_param(collection), text_param(path)],
+    )?
+    rows.len() > 0u64
+}
+
+pub fn Store.update_document(
+    mut store: Store,
+    document_id: i64,
+    title: str,
+    hash: str,
+    modified_at: str,
+) -> () needs { std.sys.Fs } fails { qmd.error.Error } {
+    let rows: bsqlite.RowSet = query_params(
+        mut store.db,
+        "SELECT collection, path FROM documents WHERE id = ?1",
+        [i64_param(document_id)],
+    )?
+    let context: Option<str> = if rows.len() > 0u64 {
+        let coll: str = owned_text(cell_owned(rows, 0u64, 0u64) ?? bsqlite.OwnedVal.Null) ?? ""
+        let path: str = owned_text(cell_owned(rows, 0u64, 1u64) ?? bsqlite.OwnedVal.Null) ?? ""
+        qmd.collections.resolve_context(store.cfg, coll, path)
+    } else {
+        .None
+    }
+    Store.update_document_with_context(mut store, document_id, title, hash, modified_at, context)?
+}
+
+pub fn Store.update_document_with_context(
+    mut store: Store,
+    document_id: i64,
+    title: str,
+    hash: str,
+    modified_at: str,
+    context: Option<str>,
+) -> () needs { std.sys.Fs } fails { qmd.error.Error } {
+    let _ = exec_params(
+        mut store.db,
+        "UPDATE documents SET title = ?1, hash = ?2, modified_at = ?3, context = ?4 WHERE id = ?5",
+        [text_param(title), text_param(hash), text_param(modified_at), opt_text_param(context), i64_param(document_id)],
+    )?
+}
+
+pub fn Store.refresh_contexts(mut store: Store) -> u64 needs { std.sys.Fs } fails { qmd.error.Error } {
+    sync_document_contexts(mut store.db, store.cfg)?
+}
+
+pub fn Store.refresh_contexts_with(mut store: Store, cfg: qmd.collections.Config) -> u64 needs { std.sys.Fs } fails { qmd.error.Error } {
+    store.cfg = cfg.clone()
+    sync_document_contexts(mut store.db, store.cfg)?
+}
+
+pub fn Store.deactivate_document_at(
+    mut store: Store,
+    collection: str,
+    path: str,
+    deactivated_at: str,
+) -> () needs { std.sys.Fs } fails { qmd.error.Error } {
+    let _ = exec_params(
+        mut store.db,
+        "UPDATE documents SET active = 0, deactivated_at = ?3 WHERE collection = ?1 AND path = ?2",
+        [text_param(collection), text_param(path), text_param(deactivated_at)],
+    )?
+}
+
+pub fn Store.deactivate_document(mut store: Store, collection: str, path: str) -> () needs { std.sys.Clock, std.sys.Fs } fails { qmd.error.Error } {
+    let now: str = now_rfc3339()
+    Store.deactivate_document_at(mut store, collection, path, now)?
+}
+
+pub fn Store.purge_inactive_older_than(mut store: Store, cutoff_rfc3339: str) -> u64 needs { std.sys.Fs } fails { qmd.error.Error } {
+    let n: i64 = exec_params(
+        mut store.db,
+        "DELETE FROM documents WHERE active = 0 AND deactivated_at IS NOT NULL AND deactivated_at < ?1",
+        [text_param(cutoff_rfc3339)],
+    )?
+    if n < 0i64 { 0u64 } else { n.to_u64() }
+}
+
+pub fn Store.count_active_documents(mut store: Store) -> u64 needs { std.sys.Fs } fails { qmd.error.Error } {
+    let rows: bsqlite.RowSet = query_params(mut store.db, "SELECT COUNT(*) FROM documents WHERE active = 1", [])?
+    if rows.len() == 0u64 { return 0u64 }
+    let n: i64 = owned_i64(cell_owned(rows, 0u64, 0u64) ?? bsqlite.OwnedVal.Null) ?? 0i64
+    if n < 0i64 { 0u64 } else { n.to_u64() }
+}
+
+pub fn Store.get_active_document_paths(mut store: Store, collection: str) -> Vec<str> needs { std.sys.Fs } fails { qmd.error.Error } {
+    let rows: bsqlite.RowSet = query_params(
+        mut store.db,
+        "SELECT path FROM documents WHERE collection = ?1 AND active = 1",
+        [text_param(collection)],
+    )?
+    let out: Vec<str> = []
+    let r: u64 = 0
+    while r < rows.len() {
+        out.push(owned_text(cell_owned(rows, r, 0u64) ?? bsqlite.OwnedVal.Null) ?? "")
+        r += 1u64
+    }
+    out
+}
+
+// ─── FTS5 / BM25 search ─────────────────────────────────────────────────────
+
+priv struct FtsCandidate {
+    rowid: i64
+    result: qmd.document.SearchResult
+}
+
+pub fn Store.search_fts(
+    mut store: Store,
+    query: str,
+    limit: u64,
+    collection: Option<str>,
+) -> Vec<qmd.document.SearchResult> needs { std.sys.Fs } fails { qmd.error.Error } {
+    let fts_query: str = match qmd.search.build_fts5_query(query) {
+        .Some(q) => q,
+        .None => query.clone(),
+    }
+    let parsed: qmd.store_fts.FtsQuery = qmd.store_fts.parse_fts_query(fts_query)
+    if parsed.positive.len() == 0u64 {
+        return []
+    }
+    let match_query: str = qmd.store_fts.render_positive(parsed)
+    let coll_filter: str = match collection {
+        .Some(_) => " AND d.collection = ?2",
+        .None => "",
+    }
+    let sql: str = "SELECT documents_fts.rowid, d.collection, d.path, d.title, d.hash, d.modified_at, LENGTH(c.doc), c.abstract, d.context, c.doc FROM documents_fts JOIN documents d ON d.id = documents_fts.rowid JOIN content c ON c.hash = d.hash WHERE documents_fts MATCH ?1${coll_filter} AND d.active = 1"
+    let rows: bsqlite.RowSet = match collection {
+        .Some(coll) => query_params(mut store.db, sql, [text_param(match_query), text_param(coll)])?,
+        .None => query_params(mut store.db, sql, [text_param(match_query)])?,
+    }
+    let excluded: Vec<i64> = []
+    let neg_clauses: Vec<str> = qmd.store_fts.render_negative_clauses(parsed)
+    for clause in neg_clauses {
+        let neg_rows: bsqlite.RowSet = query_params(
+            mut store.db,
+            "SELECT rowid FROM documents_fts WHERE documents_fts MATCH ?1",
+            [text_param(clause)],
+        )?
+        let r: u64 = 0
+        while r < neg_rows.len() {
+            excluded.push(owned_i64(cell_owned(neg_rows, r, 0u64) ?? bsqlite.OwnedVal.Null) ?? 0i64)
+            r += 1u64
+        }
+    }
+    let size_rows: bsqlite.RowSet = query_params(mut store.db, "SELECT id, sz FROM documents_fts_docsize", [])?
+    let n_rows: u64 = size_rows.len()
+    let total_tokens: u64 = 0
+    let sr: u64 = 0
+    while sr < size_rows.len() {
+        let blob: Vec<u8> = owned_blob(cell_owned(size_rows, sr, 1u64) ?? bsqlite.OwnedVal.Null) ?? []
+        let counts: Vec<u64> = qmd.store_fts.decode_varints(blob)
+        for c in counts {
+            total_tokens += c
+        }
+        sr += 1u64
+    }
+    let avgdl: f64 = if n_rows == 0u64 { 1.0 } else { total_tokens.to_f64() / n_rows.to_f64() }
+    let n_hits: Vec<u64> = []
+    for ph in parsed.positive {
+        let ph_sql: str = qmd.store_fts.render_phrase(ph)
+        let count_rows: bsqlite.RowSet = query_params(
+            mut store.db,
+            "SELECT COUNT(*) FROM documents_fts WHERE documents_fts MATCH ?1",
+            [text_param(ph_sql)],
+        )?
+        let n: i64 = if count_rows.len() > 0u64 {
+            owned_i64(cell_owned(count_rows, 0u64, 0u64) ?? bsqlite.OwnedVal.Null) ?? 0i64
+        } else {
+            0i64
+        }
+        n_hits.push(if n < 0i64 { 0u64 } else { n.to_u64() })
+    }
+    let candidates: Vec<FtsCandidate> = []
+    let r: u64 = 0
+    while r < rows.len() {
+        let rowid: i64 = owned_i64(cell_owned(rows, r, 0u64) ?? bsqlite.OwnedVal.Null) ?? 0i64
+        let skip: bool = for ex in excluded {
+            if ex == rowid {
+                break true
+            }
+        } else {
+            false
+        }
+        if skip {
+            r += 1u64
+            continue
+        }
+        let coll: str = owned_text(cell_owned(rows, r, 1u64) ?? bsqlite.OwnedVal.Null) ?? ""
+        let path: str = owned_text(cell_owned(rows, r, 2u64) ?? bsqlite.OwnedVal.Null) ?? ""
+        let title: str = owned_text(cell_owned(rows, r, 3u64) ?? bsqlite.OwnedVal.Null) ?? ""
+        let hash: str = owned_text(cell_owned(rows, r, 4u64) ?? bsqlite.OwnedVal.Null) ?? ""
+        let modified_at: str = owned_text(cell_owned(rows, r, 5u64) ?? bsqlite.OwnedVal.Null) ?? ""
+        let body_len: i64 = owned_i64(cell_owned(rows, r, 6u64) ?? bsqlite.OwnedVal.Null) ?? 0i64
+        let gist: Option<str> = owned_text(cell_owned(rows, r, 7u64) ?? bsqlite.OwnedVal.Null)
+        let context: Option<str> = owned_text(cell_owned(rows, r, 8u64) ?? bsqlite.OwnedVal.Null)
+        let body: str = owned_text(cell_owned(rows, r, 9u64) ?? bsqlite.OwnedVal.Null) ?? ""
+        let filepath: str = "${coll}/${path}"
+        let columns: Vec<Vec<Vec<u8>>> = [
+            qmd.store_fts.tokenize(filepath),
+            qmd.store_fts.tokenize(title),
+            qmd.store_fts.tokenize(body),
+            qmd.store_fts.tokenize(context ?? ""),
+        ]
+        let mag: f64 = qmd.store_fts.bm25_magnitude(parsed.positive, columns, [10.0, 2.0, 1.0, 1.5], n_rows, avgdl, n_hits)
+        let score: f64 = qmd.search.normalize_bm25(mag)
+        let doc: qmd.document.Document = qmd.document.Document {
+            collection: coll,
+            path,
+            title,
+            hash,
+            modified_at,
+            body_len: if body_len < 0i64 { 0u64 } else { body_len.to_u64() },
+            body: .None,
+            gist,
+            context,
+        }
+        candidates.push(FtsCandidate {
+            rowid,
+            result: qmd.document.SearchResult { doc, score, source: .Fts, chunk_pos: .None },
+        })
+        r += 1u64
+    }
+    candidates.sort_by({ (a: FtsCandidate, b: FtsCandidate) -> Ordering => {
+        if a.result.score > b.result.score { .Less } else if a.result.score < b.result.score { .Greater } else if a.rowid < b.rowid { .Less } else if a.rowid > b.rowid { .Greater } else { .Equal }
+    } })
+    let out: Vec<qmd.document.SearchResult> = []
+    let lim: u64 = if limit < candidates.len() { limit } else { candidates.len() }
+    let i: u64 = 0
+    while i < lim {
+        out.push(candidates[i].result.clone())
+        i += 1u64
+    }
+    out
+}
+
+// ─── Document reads ─────────────────────────────────────────────────────────
+
+pub fn Store.get_document(mut store: Store, collection: str, path: str) -> Option<qmd.document.Document> needs { std.sys.Fs } fails { qmd.error.Error } {
+    let rows: bsqlite.RowSet = query_params(
+        mut store.db,
+        "SELECT d.title, d.hash, d.modified_at, c.doc, LENGTH(c.doc), c.abstract, d.context FROM documents d JOIN content c ON c.hash = d.hash WHERE d.collection = ?1 AND d.path = ?2 AND d.active = 1",
+        [text_param(collection), text_param(path)],
+    )?
+    if rows.len() == 0u64 {
+        return .None
+    }
+    let title: str = owned_text(cell_owned(rows, 0u64, 0u64) ?? bsqlite.OwnedVal.Null) ?? ""
+    let hash: str = owned_text(cell_owned(rows, 0u64, 1u64) ?? bsqlite.OwnedVal.Null) ?? ""
+    let modified_at: str = owned_text(cell_owned(rows, 0u64, 2u64) ?? bsqlite.OwnedVal.Null) ?? ""
+    let body: str = owned_text(cell_owned(rows, 0u64, 3u64) ?? bsqlite.OwnedVal.Null) ?? ""
+    let body_len: i64 = owned_i64(cell_owned(rows, 0u64, 4u64) ?? bsqlite.OwnedVal.Null) ?? 0i64
+    let gist: Option<str> = owned_text(cell_owned(rows, 0u64, 5u64) ?? bsqlite.OwnedVal.Null)
+    let context: Option<str> = owned_text(cell_owned(rows, 0u64, 6u64) ?? bsqlite.OwnedVal.Null)
+    .Some(qmd.document.Document {
+        collection: collection.clone(),
+        path: path.clone(),
+        title,
+        hash,
+        modified_at,
+        body_len: if body_len < 0i64 { 0u64 } else { body_len.to_u64() },
+        body: .Some(body),
+        gist,
+        context,
+    })
+}
+
+pub fn Store.find_document_by_docid(mut store: Store, docid: str) -> Option<(str, str)> needs { std.sys.Fs } fails { qmd.error.Error } {
+    let start: u64 = 0
+    while start < docid.len() && docid.byte(start) == 0x23u8 {
+        start += 1u64
+    }
+    let clean: view str = docid[start..]
+    let pattern: str = "${clean}%"
+    let rows: bsqlite.RowSet = query_params(
+        mut store.db,
+        "SELECT d.collection, d.path FROM documents d WHERE d.hash LIKE ?1 AND d.active = 1 LIMIT 1",
+        [text_param(pattern)],
+    )?
+    if rows.len() == 0u64 {
+        return .None
+    }
+    let coll: str = owned_text(cell_owned(rows, 0u64, 0u64) ?? bsqlite.OwnedVal.Null) ?? ""
+    let path: str = owned_text(cell_owned(rows, 0u64, 1u64) ?? bsqlite.OwnedVal.Null) ?? ""
+    .Some((coll, path))
+}
+
+pub fn Store.get_body_by_hash(mut store: Store, hash: str) -> Option<str> needs { std.sys.Fs } fails { qmd.error.Error } {
+    let rows: bsqlite.RowSet = query_params(mut store.db, "SELECT doc FROM content WHERE hash = ?1", [text_param(hash)])?
+    if rows.len() == 0u64 {
+        return .None
+    }
+    owned_text(cell_owned(rows, 0u64, 0u64) ?? bsqlite.OwnedVal.Null)
+}
+
+pub fn Store.get_document_body(
+    mut store: Store,
+    collection: str,
+    path: str,
+    from_line: Option<u64>,
+    max_lines: Option<u64>,
+) -> Option<(str, u64)> needs { std.sys.Fs } fails { qmd.error.Error } {
+    let doc: qmd.document.Document = match Store.get_document(mut store, collection, path)? {
+        .Some(d) => d,
+        .None => return .None,
+    }
+    let body: str = match doc.body {
+        .Some(b) => b,
+        .None => "",
+    }
+    let lines: Vec<str> = body.lines()
+    let total: u64 = lines.len()
+    let from: u64 = match from_line {
+        .Some(n) => if n > 0u64 { n - 1u64 } else { 0u64 },
+        .None => 0u64,
+    }
+    let start: u64 = if from > total { total } else { from }
+    let count: u64 = match max_lines {
+        .Some(n) => n,
+        .None => total - start,
+    }
+    let end: u64 = if start + count > total { total } else { start + count }
+    let parts: Vec<str> = []
+    let i: u64 = start
+    while i < end {
+        parts.push(lines[i].clone())
+        i += 1u64
+    }
+    .Some((std.text.join(parts, "\n"), total))
+}
+
+// ─── Vectors ────────────────────────────────────────────────────────────────
+
+pub fn Store.ensure_vector_table(mut store: Store, _dimensions: u64) -> () needs { std.sys.Fs } fails { qmd.error.Error } {
+    exec_sql(
+        mut store.db,
+        "CREATE TABLE IF NOT EXISTS vectors_vec (hash_seq TEXT PRIMARY KEY, embedding BLOB NOT NULL)",
+    )?
+}
+
+priv fn has_vectors_table(mut db: bsqlite.Database) -> bool needs { std.sys.Fs } fails { qmd.error.Error } {
+    let rows: bsqlite.RowSet = query_params(
+        mut db,
+        "SELECT 1 FROM sqlite_master WHERE type='table' AND name='vectors_vec'",
+        [],
+    )?
+    rows.len() > 0u64
+}
+
+pub fn Store.insert_embedding(
+    mut store: Store,
+    hash: str,
+    seq: u64,
+    pos: u64,
+    embedding: Vec<f32>,
+    model: str,
+    embedded_at: str,
+) -> () needs { std.sys.Fs } fails { qmd.error.Error } {
+    let _ = exec_params(
+        mut store.db,
+        "INSERT OR REPLACE INTO content_vectors (hash, seq, pos, model, embedded_at) VALUES (?1, ?2, ?3, ?4, ?5)",
+        [text_param(hash), i64_param(seq.to_i64()), i64_param(pos.to_i64()), text_param(model), text_param(embedded_at)],
+    )?
+    let hash_seq: str = "${hash}_${seq}"
+    let bytes: Vec<u8> = qmd.store_state.encode_f32s(embedding)
+    let _ = exec_params(
+        mut store.db,
+        "INSERT OR REPLACE INTO vectors_vec (hash_seq, embedding) VALUES (?1, ?2)",
+        [text_param(hash_seq), blob_param(bytes)],
+    )?
+}
+
+pub fn Store.replace_embeddings_for_hash(
+    mut store: Store,
+    hash: str,
+    chunks: Vec<ChunkEmbedding>,
+    model: str,
+    embedded_at: str,
+) -> () needs { std.sys.Fs } fails { qmd.error.Error } {
+    if chunks.len() > 0u64 {
+        let dims: u64 = chunks[0].embedding.len()
+        if dims == 0u64 {
+            fail qmd.error.Error.Model("empty chunk embedding vector")
+        }
+        for ch in chunks {
+            if ch.embedding.len() != dims {
+                fail qmd.error.Error.Model("mismatched chunk embedding dimensions: expected ${dims}, got ${ch.embedding.len()}")
+            }
+        }
+        Store.ensure_vector_table(mut store, dims)?
+    }
+    let has_vec: bool = has_vectors_table(mut store.db)?
+    exec_sql(mut store.db, "BEGIN IMMEDIATE")?
+    let committed: bool = false
+    defer {
+        if !committed {
+            let _ = try exec_sql(mut store.db, "ROLLBACK")
+        }
+    }
+    if has_vec {
+        let _ = exec_params(
+            mut store.db,
+            "DELETE FROM vectors_vec WHERE hash_seq IN (SELECT hash || '_' || seq FROM content_vectors WHERE hash = ?1) OR (length(hash_seq) > length(?1) + 1 AND substr(hash_seq, 1, length(?1) + 1) = ?1 || '_')",
+            [text_param(hash)],
+        )?
+    }
+    let _ = exec_params(mut store.db, "DELETE FROM content_vectors WHERE hash = ?1", [text_param(hash)])?
+    let seq: u64 = 0
+    for ch in chunks {
+        let _ = exec_params(
+            mut store.db,
+            "INSERT INTO content_vectors (hash, seq, pos, model, embedded_at) VALUES (?1, ?2, ?3, ?4, ?5)",
+            [text_param(hash), i64_param(seq.to_i64()), i64_param(ch.char_pos.to_i64()), text_param(model), text_param(embedded_at)],
+        )?
+        let hash_seq: str = "${hash}_${seq}"
+        let bytes: Vec<u8> = qmd.store_state.encode_f32s(ch.embedding)
+        let _ = exec_params(
+            mut store.db,
+            "INSERT INTO vectors_vec (hash_seq, embedding) VALUES (?1, ?2)",
+            [text_param(hash_seq), blob_param(bytes)],
+        )?
+        seq += 1u64
+    }
+    exec_sql(mut store.db, "COMMIT")?
+    committed = true
+}
+
+pub fn Store.unembedded_docs(mut store: Store) -> Vec<UnembeddedDoc> needs { std.sys.Fs } fails { qmd.error.Error } {
+    let rows: bsqlite.RowSet = query_params(
+        mut store.db,
+        r"SELECT d.hash, d.collection, d.path, d.title, c.doc, c.abstract
+          FROM documents d
+          JOIN content c ON c.hash = d.hash
+          LEFT JOIN content_vectors v ON d.hash = v.hash AND v.seq = 0
+          WHERE d.active = 1 AND v.hash IS NULL
+          GROUP BY d.hash
+          ORDER BY MIN(d.id)",
+        [],
+    )?
+    let out: Vec<UnembeddedDoc> = []
+    let r: u64 = 0
+    while r < rows.len() {
+        out.push(UnembeddedDoc {
+            hash: owned_text(cell_owned(rows, r, 0u64) ?? bsqlite.OwnedVal.Null) ?? "",
+            collection: owned_text(cell_owned(rows, r, 1u64) ?? bsqlite.OwnedVal.Null) ?? "",
+            path: owned_text(cell_owned(rows, r, 2u64) ?? bsqlite.OwnedVal.Null) ?? "",
+            title: owned_text(cell_owned(rows, r, 3u64) ?? bsqlite.OwnedVal.Null) ?? "",
+            body: owned_text(cell_owned(rows, r, 4u64) ?? bsqlite.OwnedVal.Null) ?? "",
+            gist: owned_text(cell_owned(rows, r, 5u64) ?? bsqlite.OwnedVal.Null),
+        })
+        r += 1u64
+    }
+    out
+}
+
+pub fn Store.get_embedding(mut store: Store, hash: str, seq: u64) -> Option<Vec<f32>> needs { std.sys.Fs } fails { qmd.error.Error } {
+    let hash_seq: str = "${hash}_${seq}"
+    let rows: bsqlite.RowSet = query_params(
+        mut store.db,
+        "SELECT embedding FROM vectors_vec WHERE hash_seq = ?1",
+        [text_param(hash_seq)],
+    )?
+    if rows.len() == 0u64 {
+        return .None
+    }
+    let bytes: Vec<u8> = owned_blob(cell_owned(rows, 0u64, 0u64) ?? bsqlite.OwnedVal.Null) ?? []
+    .Some(qmd.store_state.decode_f32s(bytes))
+}
+
+pub fn Store.has_vectors(mut store: Store) -> bool needs { std.sys.Fs } fails { qmd.error.Error } {
+    if !has_vectors_table(mut store.db)? {
+        return false
+    }
+    let rows: bsqlite.RowSet = query_params(mut store.db, "SELECT 1 FROM content_vectors LIMIT 1", [])?
+    rows.len() > 0u64
+}
+
+pub fn Store.search_vec(
+    mut store: Store,
+    query_embedding: Vec<f32>,
+    limit: u64,
+    collection: Option<str>,
+) -> Vec<qmd.document.SearchResult> needs { std.sys.Fs } fails { qmd.error.Error } {
+    let coll_filter: str = match collection {
+        .Some(_) => " AND d.collection = ?1",
+        .None => "",
+    }
+    let sql: str = "SELECT d.collection, d.path, d.title, d.hash, d.modified_at, LENGTH(c.doc), c.abstract, cv.pos, v.embedding, d.context FROM documents d JOIN content c ON c.hash = d.hash JOIN content_vectors cv ON cv.hash = d.hash JOIN vectors_vec v ON v.hash_seq = d.hash || '_' || cv.seq WHERE d.active = 1${coll_filter} ORDER BY cv.seq ASC"
+    let rows: bsqlite.RowSet = match collection {
+        .Some(coll) => query_params(mut store.db, sql, [text_param(coll)])?,
+        .None => query_params(mut store.db, sql, [])?,
+    }
+    let best: Map<str, qmd.document.SearchResult> = Map.new<str, qmd.document.SearchResult>()
+    let r: u64 = 0
+    while r < rows.len() {
+        let coll: str = owned_text(cell_owned(rows, r, 0u64) ?? bsqlite.OwnedVal.Null) ?? ""
+        let path: str = owned_text(cell_owned(rows, r, 1u64) ?? bsqlite.OwnedVal.Null) ?? ""
+        let title: str = owned_text(cell_owned(rows, r, 2u64) ?? bsqlite.OwnedVal.Null) ?? ""
+        let hash: str = owned_text(cell_owned(rows, r, 3u64) ?? bsqlite.OwnedVal.Null) ?? ""
+        let modified_at: str = owned_text(cell_owned(rows, r, 4u64) ?? bsqlite.OwnedVal.Null) ?? ""
+        let body_len: i64 = owned_i64(cell_owned(rows, r, 5u64) ?? bsqlite.OwnedVal.Null) ?? 0i64
+        let gist: Option<str> = owned_text(cell_owned(rows, r, 6u64) ?? bsqlite.OwnedVal.Null)
+        let chunk_pos: i64 = owned_i64(cell_owned(rows, r, 7u64) ?? bsqlite.OwnedVal.Null) ?? 0i64
+        let emb_bytes: Vec<u8> = owned_blob(cell_owned(rows, r, 8u64) ?? bsqlite.OwnedVal.Null) ?? []
+        let context: Option<str> = owned_text(cell_owned(rows, r, 9u64) ?? bsqlite.OwnedVal.Null)
+        let emb: Vec<f32> = qmd.store_state.decode_f32s(emb_bytes)
+        let sim: f64 = qmd.store_state.cosine_similarity(query_embedding, emb)
+        let key: str = "${coll}/${path}"
+        let pos: u64 = if chunk_pos < 0i64 { 0u64 } else { chunk_pos.to_u64() }
+        let replace: bool = match best.lookup(key) {
+            .Some(prev) => qmd.store_state.better_chunk(sim, pos, prev.score, prev.chunk_pos),
+            .None => true,
+        }
+        if replace {
+            let doc: qmd.document.Document = qmd.document.Document {
+                collection: coll,
+                path,
+                title,
+                hash,
+                modified_at,
+                body_len: if body_len < 0i64 { 0u64 } else { body_len.to_u64() },
+                body: .None,
+                gist,
+                context,
+            }
+            best.insert(key, qmd.document.SearchResult { doc, score: sim, source: .Vec, chunk_pos: .Some(pos) })
+        }
+        r += 1u64
+    }
+    let results: Vec<qmd.document.SearchResult> = []
+    for k in best.keys_view() {
+        match best.lookup(k) {
+            .Some(v) => results.push(v.clone()),
+            .None => (),
+        }
+    }
+    results.sort_by({ (a: qmd.document.SearchResult, b: qmd.document.SearchResult) -> Ordering => {
+        if a.score > b.score { .Less } else if a.score < b.score { .Greater } else if a.doc.collection < b.doc.collection { .Less } else if a.doc.collection > b.doc.collection { .Greater } else if a.doc.path < b.doc.path { .Less } else if a.doc.path > b.doc.path { .Greater } else { .Equal }
+    } })
+    let out: Vec<qmd.document.SearchResult> = []
+    let lim: u64 = if limit < results.len() { limit } else { results.len() }
+    let i: u64 = 0
+    while i < lim {
+        out.push(results[i].clone())
+        i += 1u64
+    }
+    out
+}
+
+pub fn Store.clear_embeddings(mut store: Store) -> u64 needs { std.sys.Fs } fails { qmd.error.Error } {
+    let n: i64 = exec_params(mut store.db, "DELETE FROM content_vectors", [])?
+    match try { exec_sql(mut store.db, "DELETE FROM vectors_vec")? } {
+        .Ok(_) => (),
+        .Err(_) => (),
+    }
+    if n < 0i64 { 0u64 } else { n.to_u64() }
+}
+
+// ─── LLM cache / vacuum ─────────────────────────────────────────────────────
+
+pub fn Store.cache_get_at(mut store: Store, key: str, now: str) -> Option<str> needs { std.sys.Fs } fails { qmd.error.Error } {
+    let rows: bsqlite.RowSet = query_params(
+        mut store.db,
+        "SELECT result, created_at FROM llm_cache WHERE hash = ?1",
+        [text_param(key)],
+    )?
+    if rows.len() > 0u64 {
+        let result: str = owned_text(cell_owned(rows, 0u64, 0u64) ?? bsqlite.OwnedVal.Null) ?? ""
+        let created_at: str = owned_text(cell_owned(rows, 0u64, 1u64) ?? bsqlite.OwnedVal.Null) ?? ""
+        if qmd.store_state.is_fresh(created_at, now) {
+            return .Some(result)
+        }
+    }
+    match try { exec_params(mut store.db, "DELETE FROM llm_cache WHERE hash = ?1", [text_param(key)])? } {
+        .Ok(_) => (),
+        .Err(_) => (),
+    }
+    .None
+}
+
+pub fn Store.cache_get(mut store: Store, key: str) -> Option<str> needs { std.sys.Clock, std.sys.Fs } fails { qmd.error.Error } {
+    let now: str = now_rfc3339()
+    Store.cache_get_at(mut store, key, now)?
+}
+
+pub fn Store.cache_set_at(mut store: Store, key: str, result: str, now: str) -> () needs { std.sys.Fs } fails { qmd.error.Error } {
+    let _ = exec_params(
+        mut store.db,
+        "INSERT OR REPLACE INTO llm_cache (hash, result, created_at) VALUES (?1, ?2, ?3)",
+        [text_param(key), text_param(result), text_param(now)],
+    )?
+    if qmd.store_state.cache_should_evict(key, result, now) {
+        let _ = exec_params(
+            mut store.db,
+            "DELETE FROM llm_cache WHERE hash NOT IN (SELECT hash FROM llm_cache ORDER BY created_at DESC LIMIT 1000)",
+            [],
+        )?
+    }
+}
+
+pub fn Store.cache_set(mut store: Store, key: str, result: str) -> () needs { std.sys.Clock, std.sys.Fs } fails { qmd.error.Error } {
+    let now: str = now_rfc3339()
+    Store.cache_set_at(mut store, key, result, now)?
+}
+
+pub fn Store.cache_key(operation: str, body: str) -> str {
+    qmd.sha256.sha256_str("${operation}${body}")
+}
+
+pub fn Store.clear_cache(mut store: Store) -> u64 needs { std.sys.Fs } fails { qmd.error.Error } {
+    let n: i64 = exec_params(mut store.db, "DELETE FROM llm_cache", [])?
+    if n < 0i64 { 0u64 } else { n.to_u64() }
+}
+
+pub fn Store.vacuum_at(mut store: Store, now: str) -> u64 needs { std.sys.Fs } fails { qmd.error.Error } {
+    let now_ts: std.time.Timestamp = try { std.time.parse_rfc3339(now)? } catch { std.Malformed { .. } => return 0u64 }
+    let cutoff_ts: std.time.Timestamp = try { std.time.add(now_ts, std.time.seconds(-86_400))? } catch { std.Overflow { .. } => return 0u64 }
+    let cutoff: str = std.time.format_rfc3339(cutoff_ts)
+    let evicted: i64 = exec_params(mut store.db, "DELETE FROM llm_cache WHERE created_at < ?1", [text_param(cutoff)])?
+    exec_sql(mut store.db, "VACUUM MAIN")?
+    if evicted < 0i64 { 0u64 } else { evicted.to_u64() }
+}
+
+pub fn Store.vacuum(mut store: Store) -> u64 needs { std.sys.Clock, std.sys.Fs } fails { qmd.error.Error } {
+    let now: str = now_rfc3339()
+    Store.vacuum_at(mut store, now)?
+}
+
+// ─── Cleanup / collections / stats ──────────────────────────────────────────
+
+pub fn Store.remove_collection_documents(mut store: Store, name: str) -> (u64, u64) needs { std.sys.Fs } fails { qmd.error.Error } {
+    let count_rows: bsqlite.RowSet = query_params(
+        mut store.db,
+        "SELECT COUNT(*) FROM documents WHERE collection = ?1",
+        [text_param(name)],
+    )?
+    let doc_count: i64 = if count_rows.len() > 0u64 {
+        owned_i64(cell_owned(count_rows, 0u64, 0u64) ?? bsqlite.OwnedVal.Null) ?? 0i64
+    } else {
+        0i64
+    }
+    let _ = exec_params(mut store.db, "DELETE FROM documents WHERE collection = ?1", [text_param(name)])?
+    let cleaned: u64 = Store.cleanup_orphaned_content(mut store)?
+    (if doc_count < 0i64 { 0u64 } else { doc_count.to_u64() }, cleaned)
+}
+
+pub fn Store.rename_collection_documents(mut store: Store, old_name: str, new_name: str) -> () needs { std.sys.Fs } fails { qmd.error.Error } {
+    let _ = exec_params(
+        mut store.db,
+        "UPDATE documents SET collection = ?1 WHERE collection = ?2",
+        [text_param(new_name), text_param(old_name)],
+    )?
+}
+
+pub fn Store.cleanup_orphaned_content(mut store: Store) -> u64 needs { std.sys.Fs } fails { qmd.error.Error } {
+    let n: i64 = exec_params(
+        mut store.db,
+        "DELETE FROM content WHERE hash NOT IN (SELECT DISTINCT hash FROM documents)",
+        [],
+    )?
+    if n < 0i64 { 0u64 } else { n.to_u64() }
+}
+
+pub fn Store.cleanup_orphaned_vectors(mut store: Store) -> u64 needs { std.sys.Fs } fails { qmd.error.Error } {
+    if has_vectors_table(mut store.db)? {
+        let _ = exec_params(
+            mut store.db,
+            "DELETE FROM vectors_vec WHERE hash_seq IN (SELECT hash || '_' || seq FROM content_vectors WHERE hash NOT IN (SELECT DISTINCT hash FROM documents))",
+            [],
+        )?
+    }
+    let n: i64 = exec_params(
+        mut store.db,
+        "DELETE FROM content_vectors WHERE hash NOT IN (SELECT DISTINCT hash FROM documents)",
+        [],
+    )?
+    if n < 0i64 { 0u64 } else { n.to_u64() }
+}
+
+pub fn Store.delete_inactive_documents(mut store: Store) -> u64 needs { std.sys.Fs } fails { qmd.error.Error } {
+    let n: i64 = exec_params(mut store.db, "DELETE FROM documents WHERE active = 0", [])?
+    if n < 0i64 { 0u64 } else { n.to_u64() }
+}
+
+pub fn Store.list_collections(mut store: Store) -> Vec<CollectionInfo> needs { std.sys.Fs } fails { qmd.error.Error } {
+    let names: Vec<str> = qmd.collections.sorted_map_keys(store.cfg.collections)
+    let out: Vec<CollectionInfo> = []
+    for name in names {
+        let coll: qmd.collections.Collection = match store.cfg.collections.lookup(name) {
+            .Some(c) => c.clone(),
+            .None => continue,
+        }
+        let rows: bsqlite.RowSet = query_params(
+            mut store.db,
+            "SELECT COUNT(*), MAX(modified_at) FROM documents WHERE collection = ?1 AND active = 1",
+            [text_param(name)],
+        )?
+        let count: i64 = if rows.len() > 0u64 {
+            owned_i64(cell_owned(rows, 0u64, 0u64) ?? bsqlite.OwnedVal.Null) ?? 0i64
+        } else {
+            0i64
+        }
+        let last_modified: Option<str> = if rows.len() > 0u64 {
+            owned_text(cell_owned(rows, 0u64, 1u64) ?? bsqlite.OwnedVal.Null)
+        } else {
+            .None
+        }
+        out.push(CollectionInfo {
+            name: name.clone(),
+            pwd: qmd.collections.resolved_path(coll, store.home),
+            glob_pattern: coll.pattern.clone(),
+            active_count: if count < 0i64 { 0u64 } else { count.to_u64() },
+            last_modified,
+        })
+    }
+    out
+}
+
+pub fn Store.stats_with_now(mut store: Store, now: str) -> IndexStats needs { std.sys.Fs } fails { qmd.error.Error } {
+    let total_rows: bsqlite.RowSet = query_params(mut store.db, "SELECT COUNT(*) FROM documents WHERE active = 1", [])?
+    let total_docs: i64 = if total_rows.len() > 0u64 {
+        owned_i64(cell_owned(total_rows, 0u64, 0u64) ?? bsqlite.OwnedVal.Null) ?? 0i64
+    } else {
+        0i64
+    }
+    let emb_rows: bsqlite.RowSet = query_params(
+        mut store.db,
+        "SELECT COUNT(DISTINCT d.hash) FROM documents d LEFT JOIN content_vectors v ON d.hash = v.hash AND v.seq = 0 WHERE d.active = 1 AND v.hash IS NULL",
+        [],
+    )?
+    let needs_embedding: i64 = if emb_rows.len() > 0u64 {
+        owned_i64(cell_owned(emb_rows, 0u64, 0u64) ?? bsqlite.OwnedVal.Null) ?? 0i64
+    } else {
+        0i64
+    }
+    let has_vec: bool = has_vectors_table(mut store.db)?
+    let stale_rows: bsqlite.RowSet = query_params(
+        mut store.db,
+        "SELECT CAST(julianday(?1) - julianday(MAX(modified_at)) AS INTEGER) FROM documents WHERE active = 1",
+        [text_param(now)],
+    )?
+    let days_stale: Option<u64> = if stale_rows.len() > 0u64 {
+        match owned_i64(cell_owned(stale_rows, 0u64, 0u64) ?? bsqlite.OwnedVal.Null) {
+            .Some(d) => if d < 0i64 { .Some(0u64) } else { .Some(d.to_u64()) },
+            .None => .None,
+        }
+    } else {
+        .None
+    }
+    let collections: Vec<CollectionInfo> = Store.list_collections(mut store)?
+    IndexStats {
+        total_docs: if total_docs < 0i64 { 0u64 } else { total_docs.to_u64() },
+        needs_embedding: if needs_embedding < 0i64 { 0u64 } else { needs_embedding.to_u64() },
+        has_vectors: has_vec,
+        days_stale,
+        collections,
+    }
+}
+
+pub fn Store.stats(mut store: Store) -> IndexStats needs { std.sys.Clock, std.sys.Fs } fails { qmd.error.Error } {
+    let now: str = now_rfc3339()
+    Store.stats_with_now(mut store, now)?
+}
+
+// ─── File listing / fuzzy / glob ────────────────────────────────────────────
+
+pub fn Store.list_files(mut store: Store, collection: str, path_prefix: Option<str>) -> Vec<FileEntry> needs { std.sys.Fs } fails { qmd.error.Error } {
+    let rows: bsqlite.RowSet = match path_prefix {
+        .Some(prefix) => {
+            let pattern: str = "${prefix}%"
+            query_params(
+                mut store.db,
+                "SELECT d.path, d.title, d.modified_at, LENGTH(c.doc) FROM documents d JOIN content c ON d.hash = c.hash WHERE d.collection = ?1 AND d.path LIKE ?2 AND d.active = 1 ORDER BY d.path",
+                [text_param(collection), text_param(pattern)],
+            )?
+        },
+        .None => query_params(
+            mut store.db,
+            "SELECT d.path, d.title, d.modified_at, LENGTH(c.doc) FROM documents d JOIN content c ON d.hash = c.hash WHERE d.collection = ?1 AND d.active = 1 ORDER BY d.path",
+            [text_param(collection)],
+        )?,
+    }
+    let out: Vec<FileEntry> = []
+    let r: u64 = 0
+    while r < rows.len() {
+        let size: i64 = owned_i64(cell_owned(rows, r, 3u64) ?? bsqlite.OwnedVal.Null) ?? 0i64
+        out.push(FileEntry {
+            path: owned_text(cell_owned(rows, r, 0u64) ?? bsqlite.OwnedVal.Null) ?? "",
+            title: owned_text(cell_owned(rows, r, 1u64) ?? bsqlite.OwnedVal.Null) ?? "",
+            modified_at: owned_text(cell_owned(rows, r, 2u64) ?? bsqlite.OwnedVal.Null) ?? "",
+            size: if size < 0i64 { 0u64 } else { size.to_u64() },
+        })
+        r += 1u64
+    }
+    out
+}
+
+pub fn Store.find_similar_files(mut store: Store, query: str, limit: u64) -> Vec<FuzzyMatch> needs { std.sys.Fs } fails { qmd.error.Error } {
+    let matcher: fuzzy.Matcher = fuzzy.Matcher.new(.Insensitive)
+    let query_lower: str = std.text.ascii_lower_str(query)
+    let query_bytes: Vec<u8> = std.bytes.of_str(query_lower)
+    let rows: bsqlite.RowSet = query_params(mut store.db, "SELECT collection, path FROM documents WHERE active = 1", [])?
+    let hits: Vec<FuzzyMatch> = []
+    let r: u64 = 0
+    while r < rows.len() {
+        let collection: str = owned_text(cell_owned(rows, r, 0u64) ?? bsqlite.OwnedVal.Null) ?? ""
+        let path: str = owned_text(cell_owned(rows, r, 1u64) ?? bsqlite.OwnedVal.Null) ?? ""
+        let path_lower: str = std.text.ascii_lower_str(path)
+        let path_bytes: Vec<u8> = std.bytes.of_str(path_lower)
+        match matcher.score_only(query_bytes.view_of(), path_bytes.view_of()) {
+            .Some(score) => {
+                hits.push(FuzzyMatch {
+                    display: qmd.path.build_virtual(collection, path),
+                    path,
+                    score,
+                })
+            },
+            .None => (),
+        }
+        r += 1u64
+    }
+    hits.sort_by({ (a: FuzzyMatch, b: FuzzyMatch) -> Ordering => {
+        if a.score > b.score { .Less } else if a.score < b.score { .Greater } else if a.path < b.path { .Less } else if a.path > b.path { .Greater } else { .Equal }
+    } })
+    let out: Vec<FuzzyMatch> = []
+    let lim: u64 = if limit < hits.len() { limit } else { hits.len() }
+    let i: u64 = 0
+    while i < lim {
+        out.push(hits[i].clone())
+        i += 1u64
+    }
+    out
+}
+
+pub fn Store.match_files_by_glob(mut store: Store, pattern: str) -> Vec<qmd.document.Document> needs { std.sys.Fs } fails { qmd.error.Error } {
+    if !qmd.store_state.glob_valid(pattern) {
+        fail qmd.error.Error.Config("invalid glob pattern: ${pattern}")
+    }
+    let rows: bsqlite.RowSet = query_params(
+        mut store.db,
+        "SELECT d.collection, d.path, d.title, d.hash, d.modified_at, LENGTH(c.doc), c.abstract, d.context FROM documents d JOIN content c ON d.hash = c.hash WHERE d.active = 1",
+        [],
+    )?
+    let out: Vec<qmd.document.Document> = []
+    let r: u64 = 0
+    while r < rows.len() {
+        let collection: str = owned_text(cell_owned(rows, r, 0u64) ?? bsqlite.OwnedVal.Null) ?? ""
+        let path: str = owned_text(cell_owned(rows, r, 1u64) ?? bsqlite.OwnedVal.Null) ?? ""
+        if qmd.store_state.glob_match(pattern, path) {
+            let body_len: i64 = owned_i64(cell_owned(rows, r, 5u64) ?? bsqlite.OwnedVal.Null) ?? 0i64
+            out.push(qmd.document.Document {
+                collection,
+                path,
+                title: owned_text(cell_owned(rows, r, 2u64) ?? bsqlite.OwnedVal.Null) ?? "",
+                hash: owned_text(cell_owned(rows, r, 3u64) ?? bsqlite.OwnedVal.Null) ?? "",
+                modified_at: owned_text(cell_owned(rows, r, 4u64) ?? bsqlite.OwnedVal.Null) ?? "",
+                body_len: if body_len < 0i64 { 0u64 } else { body_len.to_u64() },
+                body: .None,
+                gist: owned_text(cell_owned(rows, r, 6u64) ?? bsqlite.OwnedVal.Null),
+                context: owned_text(cell_owned(rows, r, 7u64) ?? bsqlite.OwnedVal.Null),
+            })
+        }
+        r += 1u64
+    }
+    out
+}
+
+// ─── Raw SQL ────────────────────────────────────────────────────────────────
+
+priv fn owned_to_sql_string(v: bsqlite.OwnedVal) -> str {
+    match v {
+        .Null => "null",
+        .Int(n) => "${n}",
+        .Real(f) => "${f}",
+        .Text(b) => {
+            let ok: bool = true
+            let s: str = try { std.text.from_utf8(b)? } catch { std.Malformed { .. } => { ok = false; "" } }
+            if ok { s } else { "" }
+        },
+        .Blob(b) => "blob:${b.len()} bytes",
+    }
+}
+
+pub fn Store.execute_sql(mut store: Store, sql: str) -> Vec<Map<str, str>> needs { std.sys.Fs } fails { qmd.error.Error } {
+    let st = try { store.db.prepare(sql)? } catch { e => fail db_err(e) }
+    let col_count: u32 = st.column_count()
+    let names: Vec<str> = []
+    let loop_err: Option<qmd.error.Error> = .None
+    let c: u32 = 0u32
+    while c < col_count {
+        let ok: bool = true
+        let raw: [u8] = try { st.column_name(c)? } catch { e => { loop_err = .Some(db_err(e)); ok = false; [] } }
+        if !ok { break }
+        let ok2: bool = true
+        let name: str = try { std.text.from_utf8_slice(raw)? } catch { std.Malformed { .. } => { ok2 = false; "" } }
+        names.push(if ok2 { name } else { "" })
+        c += 1u32
+    }
+    let out: Vec<Map<str, str>> = []
+    let done: bool = false
+    while !done {
+        let sr = try { st.step(mut store.db)? } catch { e => { loop_err = .Some(db_err(e)); break } }
+        match sr {
+            .Row => {
+                let row: Map<str, str> = Map.new<str, str>()
+                let ci: u32 = 0u32
+                let row_err: bool = false
+                while ci < col_count {
+                    let v = try { st.column(ci)?.to_owned() } catch { e => { loop_err = .Some(db_err(e)); row_err = true; break } }
+                    row.insert(names[ci.to_u64()].clone(), owned_to_sql_string(v))
+                    ci += 1u32
+                }
+                if row_err { break }
+                out.push(row)
+            },
+            .Done => done = true,
+        }
+    }
+    let fin = try checked_finish(move st, mut store.db)
+    match fin {
+        .Ok(_) => (),
+        .Err(e) => fail e,
+    }
+    match loop_err {
+        .Some(e) => fail e,
+        .None => (),
+    }
+    out
+}
+
+// ─── Snapshot / backup ──────────────────────────────────────────────────────
+
+pub fn Store.snapshot(mut store: Store, target_path: str) -> () needs { std.sys.Fs } fails { qmd.error.Error } {
+    exec_sql(mut store.db, "PRAGMA wal_checkpoint(TRUNCATE)")?
+    match parent_dir(target_path) {
+        .Some(p) => {
+            try { std.sys.Fs.make_dir_all(p)? } catch { std.sys.IoError { .. } => fail qmd.error.Error.Io("failed to create $p") }
+        },
+        .None => (),
+    }
+    let _ = try { std.sys.Fs.copy_file(store.db_path, target_path)? } catch { std.sys.IoError { .. } => fail qmd.error.Error.Io("failed to copy snapshot to ${target_path}") }
+}
+
+pub fn Store.verify_snapshot(path: str) -> str needs { std.sys.Fs } fails { qmd.error.Error } {
+    let db = try { bsqlite.Database.open(path)? } catch { e => fail db_err(e) }
+    let res = try read_pragma_text(mut db, "PRAGMA integrity_check")
+    bsqlite.Database.close(move db)
+    match res {
+        .Ok(s) => s,
+        .Err(e) => fail e,
+    }
+}
+
+priv fn backup_timestamp(now: str) -> str {
+    let out: str = ""
+    let i: u64 = 0
+    while i < now.len() {
+        let b: u8 = now.byte(i)
+        if b != 0x2du8 && b != 0x3au8 {
+            out.push(now[i..i + 1u64])
+        }
+        i += 1u64
+    }
+    out
+}
+
+priv fn prune_old_backups(db_path: str, keep: u64) needs { std.sys.Fs } {
+    let parent: str = match parent_dir(db_path) {
+        .Some(p) => p,
+        .None => return,
+    }
+    let stem: str = file_name(db_path)
+    let prefix: str = "${stem}.bak-"
+    let entries: Vec<std.sys.DirEntry> = try { std.sys.Fs.list(parent)? } catch { std.sys.IoError { .. } => return }
+    let names: Vec<str> = []
+    for e in entries {
+        let name: str = e.name.clone()
+        if name.starts_with(prefix) && !name.ends_with("-wal") && !name.ends_with("-shm") {
+            names.push(name)
+        }
+    }
+    names.sort_by({ (a: str, b: str) -> Ordering => {
+        if a > b { .Less } else if a < b { .Greater } else { .Equal }
+    } })
+    if names.len() <= keep {
+        return
+    }
+    let i: u64 = keep
+    while i < names.len() {
+        let p: str = if parent == "/" { "/${names[i]}" } else { "${parent}/${names[i]}" }
+        match try { std.sys.Fs.remove(p)? } {
+            .Ok(_) => (),
+            .Err(_) => (),
+        }
+        match try { std.sys.Fs.remove("${p}-wal")? } {
+            .Ok(_) => (),
+            .Err(_) => (),
+        }
+        match try { std.sys.Fs.remove("${p}-shm")? } {
+            .Ok(_) => (),
+            .Err(_) => (),
+        }
+        i += 1u64
+    }
+}
+
+pub fn Store.backup_database_at(db_path: str, now: str) -> str needs { std.sys.Fs } fails { qmd.error.Error } {
+    let ts: str = backup_timestamp(now)
+    let fname: str = file_name(db_path)
+    let backup_name: str = "${fname}.bak-${ts}"
+    let backup_path: str = match parent_dir(db_path) {
+        .Some(p) => if p == "/" { "/${backup_name}" } else { "${p}/${backup_name}" },
+        .None => backup_name.clone(),
+    }
+    let _ = try { std.sys.Fs.copy_file(db_path, backup_path)? } catch { std.sys.IoError { .. } => fail qmd.error.Error.Io("failed to copy backup to ${backup_path}") }
+    prune_old_backups(db_path, 5u64)
+    backup_path
+}
+
+pub fn Store.backup_database(db_path: str) -> str needs { std.sys.Clock, std.sys.Fs } fails { qmd.error.Error } {
+    let now: str = now_rfc3339()
+    Store.backup_database_at(db_path, now)?
+}
+
+// ─── Directory scan / ingest ────────────────────────────────────────────────
+
+priv fn is_excluded_dir(name: str) -> bool {
+    for d in qmd.config.EXCLUDE_DIRS {
+        if d == name {
+            return true
+        }
+    }
+    false
+}
+
+priv fn rel_has_excluded_dir(rel: str) -> bool {
+    let start: u64 = 0
+    let i: u64 = 0
+    while i <= rel.len() {
+        if i == rel.len() || rel.byte(i) == 0x2fu8 {
+            let part: view str = rel[start..i]
+            if is_excluded_dir(part.to_owned()) {
+                return true
+            }
+            start = i + 1u64
+        }
+        i += 1u64
+    }
+    false
+}
+
+priv fn timestamp_to_f64(ts: std.time.Timestamp) -> f64 {
+    let s: str = std.time.format_rfc3339(ts)
+    if s.len() < 19u64 {
+        return 0.0
+    }
+    let date_part: view str = s[0..10]
+    let d: std.time.Date = try { std.time.parse_date(date_part.to_owned())? } catch { std.Malformed { .. } => return 0.0 }
+    let days: i64 = std.time.days_from_civil(d)
+    let h: i64 = parse_two(s, 11u64)
+    let m: i64 = parse_two(s, 14u64)
+    let sec: i64 = parse_two(s, 17u64)
+    (days * 86_400i64 + h * 3_600i64 + m * 60i64 + sec).to_f64()
+}
+
+priv fn parse_two(s: str, at: u64) -> i64 {
+    if at + 2u64 > s.len() {
+        return 0i64
+    }
+    let a: i64 = (s.byte(at) - 0x30u8).to_i64()
+    let b: i64 = (s.byte(at + 1u64) - 0x30u8).to_i64()
+    a * 10i64 + b
+}
+
+priv fn glob_matches_path(pattern: str, rel: str) -> bool {
+    if pattern == "**/*" || pattern.is_empty() {
+        return true
+    }
+    if qmd.store_state.glob_match(pattern, rel) {
+        return true
+    }
+    let base_start: u64 = 0
+    let i: u64 = 0
+    while i < rel.len() {
+        if rel.byte(i) == 0x2fu8 {
+            base_start = i + 1u64
+        }
+        i += 1u64
+    }
+    let base: view str = rel[base_start..]
+    if qmd.store_state.glob_match(pattern, base.to_owned()) {
+        return true
+    }
+    if pattern.starts_with("**/") {
+        let rest: view str = pattern[3u64..]
+        if qmd.store_state.glob_match(rest.to_owned(), rel) || qmd.store_state.glob_match(rest.to_owned(), base.to_owned()) {
+            return true
+        }
+    }
+    false
+}
+
+pub fn Store.scan_directory(root: str, glob_pattern: str) -> Vec<ScannedFile> needs { std.sys.Fs } fails { qmd.error.Error } {
+    let entries: Vec<std.fs_ops.WalkEntry> = try { std.fs_ops.walk_dir(root)? } catch { std.sys.IoError { .. } => fail qmd.error.Error.Io("failed to scan ${root}") }
+    let out: Vec<ScannedFile> = []
+    for e in entries {
+        if e.is_dir {
+            continue
+        }
+        let abs: str = e.path.clone()
+        if !abs.starts_with(root) {
+            continue
+        }
+        let start: u64 = if root == "/" { 1u64 } else if root.ends_with("/") { root.len() } else { root.len() + 1u64 }
+        if start > abs.len() {
+            continue
+        }
+        let rel_view: view str = abs[start..]
+        let rel_owned: str = rel_view.to_owned()
+        let rel: str = rel_owned.replace("\\", "/")
+        if rel_has_excluded_dir(rel) {
+            continue
+        }
+        if !glob_matches_path(glob_pattern, rel) {
+            continue
+        }
+        let mtime: f64 = try { let st = std.sys.Fs.stat(abs)?; timestamp_to_f64(st.modified) } catch { std.sys.IoError { .. } => 0.0 }
+        out.push(ScannedFile { abs_path: abs, rel_path: rel, mtime })
+    }
+    out
+}
+
+pub fn Store.count_disk_files(root: str, glob_pattern: str) -> u64 needs { std.sys.Fs } fails { qmd.error.Error } {
+    let files: Vec<ScannedFile> = Store.scan_directory(root, glob_pattern)?
+    files.len()
+}
+
+pub fn Store.ingest_collection(
+    mut store: Store,
+    collection: str,
+    root: str,
+    glob_pattern: str,
+    opts: IngestOptions,
+) -> (u64, u64, u64) needs { std.sys.Clock, std.sys.Fs } fails { qmd.error.Error } {
+    let now: str = now_rfc3339()
+    let scanned: Vec<ScannedFile> = Store.scan_directory(root, glob_pattern)?
+    let active_paths: Vec<str> = Store.get_active_document_paths(mut store, collection)?
+    let pre_active: u64 = active_paths.len()
+    let added: u64 = 0
+    let updated: u64 = 0
+    for file in scanned {
+        let ok: bool = true
+        let content: str = try { std.sys.Fs.read_text(file.abs_path)? } catch { std.sys.IoError { .. } => { ok = false; "" }, std.Malformed { .. } => { ok = false; "" } }
+        if !ok {
+            continue
+        }
+        let hash: str = qmd.ingest.hash_content(content)
+        let title: str = qmd.ingest.extract_title(content, file.rel_path)
+        let gist: str = qmd.ingest.generate_gist(content)
+        let existing: Option<ActiveDoc> = Store.find_active_document(mut store, collection, file.rel_path)?
+        match existing {
+            .Some(ex) => {
+                if ex.hash == hash && !opts.force {
+                    continue
+                }
+                Store.insert_content(mut store, hash, content, .Some(gist), now)?
+                Store.update_document(mut store, ex.id, title, hash, now)?
+                updated += 1u64
+            },
+            .None => {
+                Store.insert_content(mut store, hash, content, .Some(gist), now)?
+                Store.insert_document(mut store, NewDocument {
+                    collection: collection.clone(),
+                    path: file.rel_path.clone(),
+                    title: title.clone(),
+                    hash: hash.clone(),
+                    created_at: now.clone(),
+                    modified_at: now.clone(),
+                })?
+                added += 1u64
+            },
+        }
+    }
+    let scanned_paths: Vec<str> = []
+    for f in scanned {
+        scanned_paths.push(f.rel_path.clone())
+    }
+    let to_deactivate: Vec<str> = []
+    for p in active_paths {
+        let found: bool = for s in scanned_paths {
+            if s == p {
+                break true
+            }
+        } else {
+            false
+        }
+        if !found {
+            to_deactivate.push(p.clone())
+        }
+    }
+    let would_remove: u64 = to_deactivate.len()
+    let skip: bool = qmd.store_state.deactivation_skip(pre_active, scanned_paths.len(), would_remove, opts.prune)
+    let removed: u64 = 0
+    if !skip {
+        for p in to_deactivate {
+            Store.deactivate_document_at(mut store, collection, p, now)?
+            removed += 1u64
+        }
+    }
+    let _ = Store.refresh_contexts(mut store)?
+    (added, updated, removed)
+}
+
+pub fn Store.drift_needs_reindex(active: u64, disk: u64) -> bool {
+    qmd.ingest.drift_needs_reindex(active, disk)
+}

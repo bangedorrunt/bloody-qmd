@@ -1,0 +1,93 @@
+namespace qmd.store_fts_tests
+
+priv fn tok_text(t: Vec<u8>) -> str {
+    let start: u64 = if t.len() > 0u64 && t[0] == qmd.store_fts.TOKEN_PREFIX { 1u64 } else { 0u64 }
+    let out: str = ""
+    let i: u64 = start
+    while i < t.len() {
+        out.push(std.text.from_scalar(t[i].to_u32()))
+        i += 1u64
+    }
+    out
+}
+
+test "store_fts: tokenize folds case, diacritics and porter stems" {
+    let toks = qmd.store_fts.tokenize("Hello, Café! Running ponies")
+    let words: Vec<str> = []
+    for t in toks {
+        words.push(tok_text(t))
+    }
+    assert words.len() == 4u64
+    assert words[0] == "hello"
+    assert words[1] == "cafe"
+    assert words[2] == "run"
+    assert words[3] == "poni"
+}
+
+test "store_fts: parse and render quoted, prefix, AND and NOT queries" {
+    let q1 = qmd.store_fts.parse_fts_query("\"hello\"* \"world\"*")
+    assert q1.positive.len() == 2u64
+    assert q1.positive[0].prefix
+    assert q1.negative.len() == 0u64
+    assert qmd.store_fts.render_positive(q1) == "\"hello\"* AND \"world\"*"
+    let q2 = qmd.store_fts.parse_fts_query("\"hello\"* NOT \"world\"*")
+    assert q2.positive.len() == 1u64
+    assert q2.negative.len() == 1u64
+    let neg = qmd.store_fts.render_negative_clauses(q2)
+    assert neg.len() == 1u64
+    assert neg[0] == "\"world\"*"
+    let q3 = qmd.store_fts.parse_fts_query("\"quick brown\"")
+    assert q3.positive.len() == 1u64
+    assert q3.positive[0].tokens.len() == 2u64
+    assert !q3.positive[0].prefix
+    assert qmd.store_fts.render_phrase(q3.positive[0]) == "\"quick brown\""
+    let q4 = qmd.store_fts.parse_fts_query("")
+    assert q4.positive.len() == 0u64
+}
+
+test "store_fts: count_phrase_hits handles phrases and prefixes" {
+    let toks = qmd.store_fts.tokenize("the quick brown fox quick brown")
+    let p1 = qmd.store_fts.Phrase { tokens: qmd.store_fts.tokenize("quick brown"), prefix: false }
+    assert qmd.store_fts.count_phrase_hits(toks, p1) == 2u64
+    let p2 = qmd.store_fts.Phrase { tokens: qmd.store_fts.tokenize("qu"), prefix: true }
+    assert qmd.store_fts.count_phrase_hits(toks, p2) == 2u64
+    let p3 = qmd.store_fts.Phrase { tokens: qmd.store_fts.tokenize("brown quick"), prefix: false }
+    assert qmd.store_fts.count_phrase_hits(toks, p3) == 0u64
+    let p4 = qmd.store_fts.Phrase { tokens: qmd.store_fts.tokenize("fox"), prefix: false }
+    assert qmd.store_fts.count_phrase_hits(toks, p4) == 1u64
+}
+
+test "store_fts: bm25 magnitude rewards term frequency and clamps idf" {
+    let ph = qmd.store_fts.Phrase { tokens: qmd.store_fts.tokenize("fox"), prefix: false }
+    let low: Vec<Vec<Vec<u8>>> = [
+        qmd.store_fts.tokenize("a.md"),
+        qmd.store_fts.tokenize("title"),
+        qmd.store_fts.tokenize("the fox"),
+        qmd.store_fts.tokenize(""),
+    ]
+    let high: Vec<Vec<Vec<u8>>> = [
+        qmd.store_fts.tokenize("a.md"),
+        qmd.store_fts.tokenize("title"),
+        qmd.store_fts.tokenize("fox fox fox"),
+        qmd.store_fts.tokenize(""),
+    ]
+    let s_low = qmd.store_fts.bm25_magnitude([ph.clone()], low, [10.0, 2.0, 1.0, 1.5], 10u64, 5.0, [2u64])
+    let s_high = qmd.store_fts.bm25_magnitude([ph.clone()], high, [10.0, 2.0, 1.0, 1.5], 10u64, 5.0, [2u64])
+    assert s_high > s_low
+    assert s_low > 0.0
+    let s_clamped = qmd.store_fts.bm25_magnitude([ph.clone()], low, [10.0, 2.0, 1.0, 1.5], 10u64, 5.0, [9u64])
+    assert s_clamped > 0.0
+    let s_zero = qmd.store_fts.bm25_magnitude([ph], low, [10.0, 2.0, 1.0, 1.5], 10u64, 5.0, [0u64])
+    assert s_zero > s_low
+}
+
+test "store_fts: decode_varints reads SQLite varint blobs" {
+    let v = qmd.store_fts.decode_varints([0x01u8, 0x02u8, 0x81u8, 0x00u8, 0x7fu8])
+    assert v.len() == 4u64
+    assert v[0] == 1u64
+    assert v[1] == 2u64
+    assert v[2] == 128u64
+    assert v[3] == 127u64
+    let empty = qmd.store_fts.decode_varints([])
+    assert empty.len() == 0u64
+}

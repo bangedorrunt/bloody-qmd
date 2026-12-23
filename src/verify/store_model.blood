@@ -1,0 +1,807 @@
+namespace qmd.verify.store_model
+
+// Abstract state of the store protocol: two documents (`a.md`, `b.md`), two
+// content hashes (`h0`, `h1`), one vector slot for `h0`, one cache key, and
+// the FTS row set. Invariants: every document hash has content, FTS row ids
+// match active documents, cleanup keeps referenced content and removes
+// orphans, purge removes only old inactive docs, invalid vector replacement
+// leaves vectors untouched, stale cache entries are evicted on get/vacuum,
+// and ingest's deactivation guard is honored.
+
+@derive(Eq, Ord, Hash, Copy)
+pub struct StoreModelState {
+    pub doc0: u8
+    pub doc1: u8
+    pub content0: bool
+    pub content1: bool
+    pub vec0: u8
+    pub cache0: u8
+    pub fts0: bool
+    pub fts1: bool
+    pub ok: bool
+}
+
+@derive(Eq, Ord, Hash, Copy)
+pub enum StoreAct {
+    InsertContent { hash: u8 }
+    InsertDoc { doc: u8, hash: u8 }
+    UpdateDoc { doc: u8, hash: u8 }
+    Deactivate { doc: u8, old: bool }
+    Purge
+    DeleteInactive
+    CleanupContent
+    CleanupVectors
+    ReplaceVec { chunks: u8 }
+    ReplaceVecInvalid
+    ClearVectors
+    CacheSet { stale: bool }
+    CacheGet
+    Vacuum
+    Ingest { scanned: u8, prune: bool }
+}
+
+/// `bug` 0 honest; 1 cleanup removes referenced content; 2 purge removes new
+/// inactive docs; 3 insert does not reactivate; 4 invalid vector replace
+/// clobbers vectors; 5 cache get keeps stale; 6 vacuum keeps stale; 7
+/// deactivate leaves FTS row; 8 ingest ignores the guard; 9 cleanup leaves
+/// orphans; 10 replace leaves a stale chunk.
+@derive(Copy)
+pub struct StoreModel {
+    pub bug: u8,
+}
+
+priv fn initial_state() -> StoreModelState {
+    StoreModelState {
+        doc0: 0u8,
+        doc1: 0u8,
+        content0: false,
+        content1: false,
+        vec0: 0u8,
+        cache0: 0u8,
+        fts0: false,
+        fts1: false,
+        ok: true,
+    }
+}
+
+priv fn action_name(a: StoreAct) -> str {
+    match a {
+        StoreAct.InsertContent { hash } => "insert-content ${hash}",
+        StoreAct.InsertDoc { doc, hash } => "insert-doc ${doc} ${hash}",
+        StoreAct.UpdateDoc { doc, hash } => "update-doc ${doc} ${hash}",
+        StoreAct.Deactivate { doc, old } => "deactivate ${doc} ${old}",
+        StoreAct.Purge => "purge",
+        StoreAct.DeleteInactive => "delete-inactive",
+        StoreAct.CleanupContent => "cleanup-content",
+        StoreAct.CleanupVectors => "cleanup-vectors",
+        StoreAct.ReplaceVec { chunks } => "replace-vec ${chunks}",
+        StoreAct.ReplaceVecInvalid => "replace-vec-invalid",
+        StoreAct.ClearVectors => "clear-vectors",
+        StoreAct.CacheSet { stale } => "cache-set ${stale}",
+        StoreAct.CacheGet => "cache-get",
+        StoreAct.Vacuum => "vacuum",
+        StoreAct.Ingest { scanned, prune } => "ingest ${scanned} ${prune}",
+    }
+}
+
+impl verify.Named<StoreAct> for StoreModel {
+    fn action_name(_m: Self, a: StoreAct) -> str { action_name(a) }
+}
+
+priv fn doc_hash(d: u8) -> u8 {
+    if d == 1u8 || d == 3u8 || d == 5u8 {
+        0u8
+    } else if d == 2u8 || d == 4u8 || d == 6u8 {
+        1u8
+    } else {
+        2u8
+    }
+}
+
+priv fn doc_active(d: u8) -> bool { d == 1u8 || d == 2u8 }
+priv fn doc_inactive(d: u8) -> bool { d >= 3u8 && d <= 6u8 }
+priv fn doc_old(d: u8) -> bool { d == 3u8 || d == 4u8 }
+priv fn doc_new(d: u8) -> bool { d == 5u8 || d == 6u8 }
+
+priv fn active_state(hash: u8) -> u8 {
+    if hash == 0u8 { 1u8 } else { 2u8 }
+}
+
+priv fn inactive_state(hash: u8, old: bool) -> u8 {
+    if hash == 0u8 {
+        if old { 3u8 } else { 5u8 }
+    } else {
+        if old { 4u8 } else { 6u8 }
+    }
+}
+
+priv fn content_present(s: StoreModelState, hash: u8) -> bool {
+    if hash == 0u8 { s.content0 } else { s.content1 }
+}
+
+priv fn hash_referenced(s: StoreModelState, hash: u8) -> bool {
+    doc_hash(s.doc0) == hash || doc_hash(s.doc1) == hash
+}
+
+priv fn active_count(s: StoreModelState) -> u64 {
+    let n: u64 = 0
+    if doc_active(s.doc0) { n += 1u64 }
+    if doc_active(s.doc1) { n += 1u64 }
+    n
+}
+
+priv fn bug_invariant(bug: u8) -> (str, str) {
+    match bug {
+        1u8 => ("cleanup-keeps-referenced", "removed-referenced"),
+        2u8 => ("purge-old-only", "removed-new-inactive"),
+        3u8 => ("insert-reactivates", "stayed-inactive"),
+        4u8 => ("invalid-replace-preserves", "clobbered-vectors"),
+        5u8 => ("cache-get-evicts-stale", "kept-stale"),
+        6u8 => ("vacuum-evicts-stale", "kept-stale"),
+        7u8 => ("deactivate-syncs-fts", "left-fts-row"),
+        8u8 => ("ingest-guard", "ignored-guard"),
+        9u8 => ("cleanup-removes-orphans", "left-orphan"),
+        10u8 => ("replace-no-stale-chunk", "left-stale-chunk"),
+        _ => ("store-invariants", "store-bug"),
+    }
+}
+
+priv fn model_step(m: StoreModel, s: StoreModelState, a: StoreAct) -> Option<StoreModelState> {
+    let out = s
+    out.ok = true
+    match a {
+        StoreAct.InsertContent { hash } => {
+            if hash > 1u8 { return .None }
+            if hash == 0u8 { out.content0 = true } else { out.content1 = true }
+            .Some(out)
+        },
+        StoreAct.InsertDoc { doc, hash } => {
+            if doc > 1u8 || hash > 1u8 { return .None }
+            if !content_present(s, hash) { return .None }
+            let prev: u8 = if doc == 0u8 { s.doc0 } else { s.doc1 }
+            if m.bug == 3u8 && doc_inactive(prev) {
+                out.ok = false
+            } else {
+                if doc == 0u8 {
+                    out.doc0 = active_state(hash)
+                    out.fts0 = true
+                } else {
+                    out.doc1 = active_state(hash)
+                    out.fts1 = true
+                }
+            }
+            .Some(out)
+        },
+        StoreAct.UpdateDoc { doc, hash } => {
+            if doc > 1u8 || hash > 1u8 { return .None }
+            let prev: u8 = if doc == 0u8 { s.doc0 } else { s.doc1 }
+            if !doc_active(prev) || !content_present(s, hash) { return .None }
+            if doc == 0u8 {
+                out.doc0 = active_state(hash)
+                out.fts0 = true
+            } else {
+                out.doc1 = active_state(hash)
+                out.fts1 = true
+            }
+            .Some(out)
+        },
+        StoreAct.Deactivate { doc, old } => {
+            if doc > 1u8 { return .None }
+            let prev: u8 = if doc == 0u8 { s.doc0 } else { s.doc1 }
+            if !doc_active(prev) { return .None }
+            let hash: u8 = doc_hash(prev)
+            let next: u8 = inactive_state(hash, old)
+            if doc == 0u8 {
+                out.doc0 = next
+                if m.bug == 7u8 {
+                    out.ok = false
+                } else {
+                    out.fts0 = false
+                }
+            } else {
+                out.doc1 = next
+                if m.bug == 7u8 {
+                    out.ok = false
+                } else {
+                    out.fts1 = false
+                }
+            }
+            .Some(out)
+        },
+        StoreAct.Purge => {
+            if doc_old(s.doc0) {
+                out.doc0 = 0u8
+                out.fts0 = false
+            }
+            if doc_old(s.doc1) {
+                out.doc1 = 0u8
+                out.fts1 = false
+            }
+            if m.bug == 2u8 {
+                if doc_new(s.doc0) {
+                    out.doc0 = 0u8
+                    out.fts0 = false
+                    out.ok = false
+                }
+                if doc_new(s.doc1) {
+                    out.doc1 = 0u8
+                    out.fts1 = false
+                    out.ok = false
+                }
+            }
+            .Some(out)
+        },
+        StoreAct.DeleteInactive => {
+            if doc_inactive(s.doc0) {
+                out.doc0 = 0u8
+                out.fts0 = false
+            }
+            if doc_inactive(s.doc1) {
+                out.doc1 = 0u8
+                out.fts1 = false
+            }
+            .Some(out)
+        },
+        StoreAct.CleanupContent => {
+            let ref0: bool = hash_referenced(s, 0u8)
+            let ref1: bool = hash_referenced(s, 1u8)
+            if m.bug == 1u8 {
+                if s.content0 {
+                    if ref0 { out.ok = false }
+                    out.content0 = false
+                }
+                if s.content1 {
+                    if ref1 { out.ok = false }
+                    out.content1 = false
+                }
+            } else if m.bug == 9u8 {
+                if s.content0 && !ref0 { out.ok = false }
+                if s.content1 && !ref1 { out.ok = false }
+            } else {
+                if s.content0 && !ref0 { out.content0 = false }
+                if s.content1 && !ref1 { out.content1 = false }
+            }
+            .Some(out)
+        },
+        StoreAct.CleanupVectors => {
+            if s.vec0 > 0u8 && !hash_referenced(s, 0u8) {
+                out.vec0 = 0u8
+            }
+            .Some(out)
+        },
+        StoreAct.ReplaceVec { chunks } => {
+            if chunks > 2u8 { return .None }
+            if m.bug == 10u8 && chunks == 1u8 {
+                out.vec0 = 2u8
+                out.ok = false
+            } else {
+                out.vec0 = chunks
+            }
+            .Some(out)
+        },
+        StoreAct.ReplaceVecInvalid => {
+            if m.bug == 4u8 {
+                out.vec0 = 0u8
+                out.ok = false
+            }
+            .Some(out)
+        },
+        StoreAct.ClearVectors => {
+            out.vec0 = 0u8
+            .Some(out)
+        },
+        StoreAct.CacheSet { stale } => {
+            out.cache0 = if stale { 2u8 } else { 1u8 }
+            .Some(out)
+        },
+        StoreAct.CacheGet => {
+            if s.cache0 == 2u8 {
+                if m.bug == 5u8 {
+                    out.ok = false
+                } else {
+                    out.cache0 = 0u8
+                }
+            }
+            .Some(out)
+        },
+        StoreAct.Vacuum => {
+            if s.cache0 == 2u8 {
+                if m.bug == 6u8 {
+                    out.ok = false
+                } else {
+                    out.cache0 = 0u8
+                }
+            }
+            .Some(out)
+        },
+        StoreAct.Ingest { scanned, prune } => {
+            if scanned > 2u8 { return .None }
+            let pre_active: u64 = active_count(s)
+            let would_remove: u64 = 0u64
+            if doc_active(s.doc0) && scanned == 0u8 { would_remove += 1u64 }
+            if doc_active(s.doc1) && scanned <= 1u8 { would_remove += 1u64 }
+            let skip: bool = qmd.store_state.deactivation_skip(pre_active, scanned.to_u64(), would_remove, prune)
+            if skip && !(m.bug == 8u8 && would_remove > 0u64) {
+                return .Some(out)
+            }
+            if m.bug == 8u8 && skip && would_remove > 0u64 {
+                out.ok = false
+            }
+            if scanned == 0u8 && doc_active(s.doc0) {
+                out.doc0 = inactive_state(doc_hash(s.doc0), false)
+                out.fts0 = false
+            }
+            if scanned <= 1u8 && doc_active(s.doc1) {
+                out.doc1 = inactive_state(doc_hash(s.doc1), false)
+                out.fts1 = false
+            }
+            .Some(out)
+        },
+    }
+}
+
+priv fn model_check(m: StoreModel, s: StoreModelState, mut broken: Vec<verify.FailureId>) {
+    if !s.ok {
+        let (op, kind) = bug_invariant(m.bug)
+        broken.push(verify.FailureId.invariant(op, verify.FailureKind.Custom(kind)))
+    }
+    if doc_hash(s.doc0) == 0u8 && !s.content0 {
+        broken.push(verify.FailureId.invariant("content-referenced", verify.FailureKind.Custom("missing-content")))
+    }
+    if doc_hash(s.doc0) == 1u8 && !s.content1 {
+        broken.push(verify.FailureId.invariant("content-referenced", verify.FailureKind.Custom("missing-content")))
+    }
+    if doc_hash(s.doc1) == 0u8 && !s.content0 {
+        broken.push(verify.FailureId.invariant("content-referenced", verify.FailureKind.Custom("missing-content")))
+    }
+    if doc_hash(s.doc1) == 1u8 && !s.content1 {
+        broken.push(verify.FailureId.invariant("content-referenced", verify.FailureKind.Custom("missing-content")))
+    }
+    if s.fts0 != doc_active(s.doc0) {
+        broken.push(verify.FailureId.invariant("fts-sync", verify.FailureKind.Custom("fts-drift")))
+    }
+    if s.fts1 != doc_active(s.doc1) {
+        broken.push(verify.FailureId.invariant("fts-sync", verify.FailureKind.Custom("fts-drift")))
+    }
+}
+
+impl verify.Model<StoreModelState, StoreAct> for StoreModel {
+    fn init(_m: Self, mut out: Vec<StoreModelState>) {
+        out.push(initial_state())
+    }
+
+    fn actions(_m: Self, _s: StoreModelState, mut out: Vec<StoreAct>) {
+        out.push(StoreAct.InsertContent { hash: 0u8 })
+        out.push(StoreAct.InsertContent { hash: 1u8 })
+        for doc in 0..=1u8 {
+            for hash in 0..=1u8 {
+                out.push(StoreAct.InsertDoc { doc, hash })
+                out.push(StoreAct.UpdateDoc { doc, hash })
+            }
+            out.push(StoreAct.Deactivate { doc, old: false })
+            out.push(StoreAct.Deactivate { doc, old: true })
+        }
+        out.push(StoreAct.Purge)
+        out.push(StoreAct.DeleteInactive)
+        out.push(StoreAct.CleanupContent)
+        out.push(StoreAct.CleanupVectors)
+        for chunks in 0..=2u8 {
+            out.push(StoreAct.ReplaceVec { chunks })
+        }
+        out.push(StoreAct.ReplaceVecInvalid)
+        out.push(StoreAct.ClearVectors)
+        out.push(StoreAct.CacheSet { stale: false })
+        out.push(StoreAct.CacheSet { stale: true })
+        out.push(StoreAct.CacheGet)
+        out.push(StoreAct.Vacuum)
+        for scanned in 0..=2u8 {
+            out.push(StoreAct.Ingest { scanned, prune: false })
+            out.push(StoreAct.Ingest { scanned, prune: true })
+        }
+    }
+
+    fn step(m: Self, s: StoreModelState, a: StoreAct) -> Option<StoreModelState> {
+        model_step(m, s, a)
+    }
+
+    fn check(m: Self, s: StoreModelState, mut broken: Vec<verify.FailureId>) {
+        model_check(m, s, mut broken)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// SUT wrapping the real pure qmd.store_state transitions
+// ---------------------------------------------------------------------------
+
+const TS: str = "2026-01-01T00:00:00Z"
+const OLD_TS: str = "2020-01-01T00:00:00Z"
+const NEW_TS: str = "2026-12-23T00:00:00Z"
+const CUTOFF: str = "2026-01-01T00:00:00Z"
+const NOW: str = "2026-12-23T00:00:00Z"
+const STALE_TS: str = "2026-12-20T00:00:00Z"
+
+pub struct StoreSut {
+    pub state: qmd.store_state.StoreState,
+}
+
+priv fn new_sut() -> StoreSut {
+    StoreSut { state: qmd.store_state.empty() }
+}
+
+priv fn hash_str(hash: u8) -> str {
+    if hash == 0u8 { "h0" } else { "h1" }
+}
+
+priv fn doc_path(doc: u8) -> str {
+    if doc == 0u8 { "a.md" } else { "b.md" }
+}
+
+priv fn make_chunks(chunks: u8) -> Vec<qmd.store_state.ChunkEmbedding> {
+    if chunks == 0u8 {
+        []
+    } else if chunks == 1u8 {
+        [qmd.store_state.ChunkEmbedding.new(0u64, [1.0f32, 0.0f32])]
+    } else {
+        [
+            qmd.store_state.ChunkEmbedding.new(0u64, [1.0f32, 0.0f32]),
+            qmd.store_state.ChunkEmbedding.new(5u64, [0.0f32, 1.0f32]),
+        ]
+    }
+}
+
+priv fn apply_store(mut s: qmd.store_state.StoreState, a: StoreAct) fails { verify.Refused } {
+    match a {
+        StoreAct.InsertContent { hash } => {
+            if hash > 1u8 { fail verify.Refused {} }
+            qmd.store_state.insert_content(mut s, hash_str(hash), "body", .None, TS)
+        },
+        StoreAct.InsertDoc { doc, hash } => {
+            if doc > 1u8 || hash > 1u8 { fail verify.Refused {} }
+            if qmd.store_state.content_index(s, hash_str(hash)) is .None { fail verify.Refused {} }
+            qmd.store_state.insert_document(mut s, qmd.store_state.NewDocument { collection: "c", path: doc_path(doc), title: "T", hash: hash_str(hash), created_at: TS, modified_at: TS })
+        },
+        StoreAct.UpdateDoc { doc, hash } => {
+            if doc > 1u8 || hash > 1u8 { fail verify.Refused {} }
+            if qmd.store_state.content_index(s, hash_str(hash)) is .None { fail verify.Refused {} }
+            let active = qmd.store_state.find_active_document(s, "c", doc_path(doc))
+            match active {
+                .Some(d) => qmd.store_state.update_document(mut s, d.id, "T", hash_str(hash), TS, .None),
+                .None => fail verify.Refused {},
+            }
+        },
+        StoreAct.Deactivate { doc, old } => {
+            if doc > 1u8 { fail verify.Refused {} }
+            if qmd.store_state.find_active_document(s, "c", doc_path(doc)) is .None { fail verify.Refused {} }
+            let ts: str = if old { OLD_TS } else { NEW_TS }
+            qmd.store_state.deactivate_document_at(mut s, "c", doc_path(doc), ts)
+        },
+        StoreAct.Purge => {
+            let _ = qmd.store_state.purge_inactive_older_than(mut s, CUTOFF)
+        },
+        StoreAct.DeleteInactive => {
+            let _ = qmd.store_state.delete_inactive_documents(mut s)
+        },
+        StoreAct.CleanupContent => {
+            let _ = qmd.store_state.cleanup_orphaned_content(mut s)
+        },
+        StoreAct.CleanupVectors => {
+            let _ = qmd.store_state.cleanup_orphaned_vectors(mut s)
+        },
+        StoreAct.ReplaceVec { chunks } => {
+            if chunks > 2u8 { fail verify.Refused {} }
+            match try { qmd.store_state.replace_embeddings_for_hash(mut s, "h0", make_chunks(chunks), "m", TS)? } {
+                .Ok(_) => (),
+                .Err(_) => (),
+            }
+        },
+        StoreAct.ReplaceVecInvalid => {
+            let bad: Vec<qmd.store_state.ChunkEmbedding> = [qmd.store_state.ChunkEmbedding.new(0u64, [])]
+            match try { qmd.store_state.replace_embeddings_for_hash(mut s, "h0", bad, "m", TS)? } {
+                .Ok(_) => (),
+                .Err(_) => (),
+            }
+        },
+        StoreAct.ClearVectors => {
+            let _ = qmd.store_state.clear_embeddings(mut s)
+        },
+        StoreAct.CacheSet { stale } => {
+            let ts: str = if stale { STALE_TS } else { NOW }
+            qmd.store_state.cache_set_at(mut s, "k", "v", ts)
+        },
+        StoreAct.CacheGet => {
+            let _ = qmd.store_state.cache_get_at(mut s, "k", NOW)
+        },
+        StoreAct.Vacuum => {
+            let _ = qmd.store_state.vacuum_at(mut s, NOW)
+        },
+        StoreAct.Ingest { scanned, prune } => {
+            if scanned > 2u8 { fail verify.Refused {} }
+            let paths: Vec<str> = if scanned == 0u8 {
+                []
+            } else if scanned == 1u8 {
+                ["a.md"]
+            } else {
+                ["a.md", "b.md"]
+            }
+            let _ = qmd.store_state.ingest_scan(mut s, "c", paths, prune, NOW)
+        },
+    }
+}
+
+priv fn doc_state_of(s: qmd.store_state.StoreState, path: str) -> u8 {
+    match qmd.store_state.doc_index(s, "c", path) {
+        .None => 0u8,
+        .Some(i) => {
+            let d = s.documents[i]
+            let hash: u8 = if d.hash == "h0" { 0u8 } else { 1u8 }
+            if d.active {
+                if hash == 0u8 { 1u8 } else { 2u8 }
+            } else {
+                let old: bool = match d.deactivated_at {
+                    .Some(ts) => qmd.store_state.str_lt(ts, CUTOFF),
+                    .None => false,
+                }
+                if hash == 0u8 {
+                    if old { 3u8 } else { 5u8 }
+                } else {
+                    if old { 4u8 } else { 6u8 }
+                }
+            }
+        },
+    }
+}
+
+priv fn observe_state(s: qmd.store_state.StoreState) -> StoreModelState {
+    let vec_meta: u64 = 0
+    let i: u64 = 0
+    while i < s.content_vectors.len() {
+        if s.content_vectors[i].hash == "h0" {
+            vec_meta += 1u64
+        }
+        i += 1u64
+    }
+    let vec_rows: u64 = 0
+    let j: u64 = 0
+    while j < s.vectors.len() {
+        if s.vectors[j].hash_seq.starts_with("h0_") {
+            vec_rows += 1u64
+        }
+        j += 1u64
+    }
+    let vec0: u8 = if vec_meta != vec_rows || vec_meta > 2u64 {
+        3u8
+    } else {
+        vec_meta.to_u8()
+    }
+    let cache_state: u8 = 0u8
+    let k: u64 = 0
+    while k < s.cache.len() {
+        if s.cache[k].key == "k" {
+            if qmd.store_state.is_fresh(s.cache[k].created_at, NOW) {
+                cache_state = 1u8
+            } else {
+                cache_state = 2u8
+            }
+        }
+        k += 1u64
+    }
+    let fts0: bool = match qmd.store_state.doc_index(s, "c", "a.md") {
+        .Some(idx) => {
+            let d = s.documents[idx]
+            let found: bool = false
+            let a: u64 = 0
+            while a < s.fts_ids.len() {
+                if s.fts_ids[a] == d.id {
+                    found = true
+                    break
+                }
+                a += 1u64
+            }
+            d.active && found
+        },
+        .None => false,
+    }
+    let fts1: bool = match qmd.store_state.doc_index(s, "c", "b.md") {
+        .Some(idx) => {
+            let d = s.documents[idx]
+            let found: bool = false
+            let a: u64 = 0
+            while a < s.fts_ids.len() {
+                if s.fts_ids[a] == d.id {
+                    found = true
+                    break
+                }
+                a += 1u64
+            }
+            d.active && found
+        },
+        .None => false,
+    }
+    StoreModelState {
+        doc0: doc_state_of(s, "a.md"),
+        doc1: doc_state_of(s, "b.md"),
+        content0: qmd.store_state.content_index(s, "h0") is .Some(_),
+        content1: qmd.store_state.content_index(s, "h1") is .Some(_),
+        vec0,
+        cache0: cache_state,
+        fts0,
+        fts1,
+        ok: qmd.store_state.state_consistent(s),
+    }
+}
+
+impl verify.Sut<StoreModelState, StoreAct> for StoreSut {
+    fn reset(mut sut: Self) {
+        sut.state = qmd.store_state.empty()
+    }
+
+    fn apply(mut sut: Self, a: StoreAct) fails { verify.Refused } {
+        apply_store(mut sut.state, a)?
+    }
+
+    fn observe(sut: Self) -> StoreModelState {
+        observe_state(sut.state)
+    }
+}
+
+/// Deliberately broken SUT over the real pure store state; `bug` matches the
+/// model's planted-bug numbering.
+pub struct BrokenStoreSut {
+    pub state: qmd.store_state.StoreState,
+    pub bug: u8,
+}
+
+priv fn remove_content(mut s: qmd.store_state.StoreState, hash: str) {
+    let kept: Vec<qmd.store_state.ContentRow> = []
+    let i: u64 = 0
+    while i < s.content.len() {
+        let c = s.content[i].clone()
+        if c.hash != hash {
+            kept.push(c)
+        }
+        i += 1u64
+    }
+    s.content = kept
+}
+
+priv fn remove_new_inactive(mut s: qmd.store_state.StoreState) {
+    let kept: Vec<qmd.store_state.DocRow> = []
+    let i: u64 = 0
+    while i < s.documents.len() {
+        let d = s.documents[i].clone()
+        let drop: bool = !d.active && match d.deactivated_at {
+            .Some(ts) => !qmd.store_state.str_lt(ts, CUTOFF),
+            .None => false,
+        }
+        if !drop {
+            kept.push(d)
+        }
+        i += 1u64
+    }
+    s.documents = kept
+}
+
+priv fn restore_cache(mut s: qmd.store_state.StoreState, row: Option<qmd.store_state.CacheRow>) {
+    match row {
+        .Some(r) => {
+            let kept: Vec<qmd.store_state.CacheRow> = []
+            let i: u64 = 0
+            while i < s.cache.len() {
+                if s.cache[i].key != r.key {
+                    kept.push(s.cache[i].clone())
+                }
+                i += 1u64
+            }
+            kept.push(r.clone())
+            s.cache = kept
+        },
+        .None => (),
+    }
+}
+
+priv fn cache_row_of(s: qmd.store_state.StoreState, key: str) -> Option<qmd.store_state.CacheRow> {
+    let i: u64 = 0
+    while i < s.cache.len() {
+        if s.cache[i].key == key {
+            return .Some(s.cache[i].clone())
+        }
+        i += 1u64
+    }
+    .None
+}
+
+impl verify.Sut<StoreModelState, StoreAct> for BrokenStoreSut {
+    fn reset(mut sut: Self) {
+        sut.state = qmd.store_state.empty()
+    }
+
+    fn apply(mut sut: Self, a: StoreAct) fails { verify.Refused } {
+        let bug: u8 = sut.bug
+        let pre_cache: Option<qmd.store_state.CacheRow> = cache_row_of(sut.state, "k")
+        let pre_doc: u8 = doc_state_of(sut.state, "a.md")
+        let pre_doc_id: Option<u64> = match qmd.store_state.doc_index(sut.state, "c", "a.md") {
+            .Some(i) => .Some(sut.state.documents[i].id),
+            .None => .None,
+        }
+        if bug == 9u8 && a is StoreAct.CleanupContent {
+            return
+        }
+        if bug == 8u8 {
+            match a {
+                StoreAct.Ingest { scanned, prune } => {
+                    let paths: Vec<str> = if scanned == 0u8 {
+                        []
+                    } else if scanned == 1u8 {
+                        ["a.md"]
+                    } else {
+                        ["a.md", "b.md"]
+                    }
+                    let _ = qmd.store_state.ingest_scan(mut sut.state, "c", paths, true, NOW)
+                    return
+                },
+                _ => (),
+            }
+        }
+        apply_store(mut sut.state, a)?
+        match a {
+            StoreAct.CleanupContent => {
+                if bug == 1u8 && qmd.store_state.hash_referenced(sut.state, "h0") {
+                    remove_content(mut sut.state, "h0")
+                }
+            },
+            StoreAct.Purge => {
+                if bug == 2u8 {
+                    remove_new_inactive(mut sut.state)
+                }
+            },
+            StoreAct.InsertDoc { doc, hash } => {
+                if bug == 3u8 && doc == 0u8 && doc_inactive(pre_doc) {
+                    match qmd.store_state.doc_index(sut.state, "c", "a.md") {
+                        .Some(i) => {
+                            sut.state.documents[i].active = false
+                            sut.state.documents[i].deactivated_at = .Some(NEW_TS)
+                        },
+                        .None => (),
+                    }
+                }
+            },
+            StoreAct.ReplaceVecInvalid => {
+                if bug == 4u8 {
+                    let _ = qmd.store_state.clear_embeddings(mut sut.state)
+                }
+            },
+            StoreAct.CacheGet => {
+                if bug == 5u8 {
+                    restore_cache(mut sut.state, pre_cache)
+                }
+            },
+            StoreAct.Vacuum => {
+                if bug == 6u8 {
+                    restore_cache(mut sut.state, pre_cache)
+                }
+            },
+            StoreAct.Deactivate { doc, old } => {
+                if bug == 7u8 {
+                    match pre_doc_id {
+                        .Some(id) => {
+                            if !qmd.store_state.u64_in_vec(sut.state.fts_ids, id) {
+                                sut.state.fts_ids.push(id)
+                            }
+                        },
+                        .None => (),
+                    }
+                }
+            },
+            StoreAct.ReplaceVec { chunks } => {
+                if bug == 10u8 && chunks == 1u8 {
+                    qmd.store_state.insert_embedding(mut sut.state, "h0", 1u64, 5u64, [0.0f32, 1.0f32], "m", TS)
+                }
+            },
+            _ => (),
+        }
+    }
+
+    fn observe(sut: Self) -> StoreModelState {
+        observe_state(sut.state)
+    }
+}

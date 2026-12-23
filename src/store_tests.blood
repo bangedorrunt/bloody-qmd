@@ -1,0 +1,510 @@
+namespace qmd.store_tests
+
+priv fn open_mem() -> qmd.store.Store needs { std.sys.Fs } fails { qmd.error.Error } {
+    qmd.store.Store.open_path_with("/t.sqlite", qmd.collections.Config {}, 0u64)?
+}
+
+test "store: open, insert, FTS search and trigger sync" {
+    provide { std.sys.MemFs } {
+        let store = open_mem()?
+        defer qmd.store.Store.close(move store)
+        let body = "# Hello\nworld of markdown"
+        let hash = qmd.ingest.hash_content(body)
+        qmd.store.Store.insert_content(mut store, hash, body, .Some("gist"), "2026-01-01T00:00:00Z")?
+        qmd.store.Store.insert_document(mut store, qmd.store.NewDocument { collection: "c", path: "a.md", title: "Hello", hash: hash.clone(), created_at: "2026-01-01T00:00:00Z", modified_at: "2026-01-01T00:00:00Z" })?
+        let hits = qmd.store.Store.search_fts(mut store, "markdown", 10u64, .None)?
+        assert hits.len() == 1u64
+        assert hits[0].doc.path == "a.md"
+        assert hits[0].source == .Fts
+        assert hits[0].score > 0.0
+        let doc = qmd.store.Store.get_document(mut store, "c", "a.md")?
+        match doc {
+            .Some(d) => {
+                assert d.title == "Hello"
+                assert d.body == .Some(body)
+                assert d.gist == .Some("gist")
+            },
+            .None => assert false,
+        }
+        qmd.store.Store.deactivate_document_at(mut store, "c", "a.md", "2026-01-02T00:00:00Z")?
+        let gone = qmd.store.Store.search_fts(mut store, "markdown", 10u64, .None)?
+        assert gone.len() == 0u64
+    }
+}
+
+test "store: vector replace, dedup, tie-break and validation" {
+    provide { std.sys.MemFs } {
+        let store = open_mem()?
+        defer qmd.store.Store.close(move store)
+        let body = "# Doc\nfirst part.\n\nsecond part with deep answer."
+        let hash = qmd.ingest.hash_content(body)
+        qmd.store.Store.insert_content(mut store, hash, body, .None, "2026-01-01T00:00:00Z")?
+        qmd.store.Store.insert_document(mut store, qmd.store.NewDocument { collection: "c", path: "doc.md", title: "Doc", hash: hash.clone(), created_at: "2026-01-01T00:00:00Z", modified_at: "2026-01-01T00:00:00Z" })?
+        let chunks: Vec<qmd.store.ChunkEmbedding> = [
+            qmd.store.ChunkEmbedding.new(0u64, [1.0f32, 0.0f32, 0.0f32]),
+            qmd.store.ChunkEmbedding.new(18u64, [0.0f32, 1.0f32, 0.0f32]),
+        ]
+        qmd.store.Store.replace_embeddings_for_hash(mut store, hash, chunks, "test-model", "2026-01-01T00:00:00Z")?
+        let hits = qmd.store.Store.search_vec(mut store, [0.0f32, 1.0f32, 0.0f32], 10u64, .None)?
+        assert hits.len() == 1u64
+        assert hits[0].chunk_pos == .Some(18u64)
+        assert hits[0].score > 0.999999
+        let one: Vec<qmd.store.ChunkEmbedding> = [qmd.store.ChunkEmbedding.new(0u64, [1.0f32, 0.0f32, 0.0f32])]
+        qmd.store.Store.replace_embeddings_for_hash(mut store, hash, one, "test-model", "2026-01-01T00:00:01Z")?
+        let rows = qmd.store.Store.execute_sql(mut store, "SELECT COUNT(*) AS n FROM vectors_vec")?
+        assert rows.len() == 1u64
+        assert (rows[0].lookup("n") ?? "") == "1"
+        let bad_empty: Vec<qmd.store.ChunkEmbedding> = [qmd.store.ChunkEmbedding.new(0u64, [])]
+        let r1 = try qmd.store.Store.replace_embeddings_for_hash(mut store, hash, bad_empty, "test-model", "2026-01-01T00:00:02Z")
+        assert r1 is .Err
+        let bad_dims: Vec<qmd.store.ChunkEmbedding> = [
+            qmd.store.ChunkEmbedding.new(0u64, [1.0f32, 0.0f32, 0.0f32]),
+            qmd.store.ChunkEmbedding.new(10u64, [1.0f32, 0.0f32]),
+        ]
+        let r2 = try qmd.store.Store.replace_embeddings_for_hash(mut store, hash, bad_dims, "test-model", "2026-01-01T00:00:03Z")
+        assert r2 is .Err
+        let body_a = "other body"
+        let hash_a = qmd.ingest.hash_content(body_a)
+        qmd.store.Store.insert_content(mut store, hash_a, body_a, .None, "2026-01-01T00:00:00Z")?
+        qmd.store.Store.insert_document(mut store, qmd.store.NewDocument { collection: "c", path: "a.md", title: "A", hash: hash_a.clone(), created_at: "2026-01-01T00:00:00Z", modified_at: "2026-01-01T00:00:00Z" })?
+        let chunks_a: Vec<qmd.store.ChunkEmbedding> = [qmd.store.ChunkEmbedding.new(0u64, [1.0f32, 0.0f32, 0.0f32])]
+        qmd.store.Store.replace_embeddings_for_hash(mut store, hash_a, chunks_a, "test-model", "2026-01-01T00:00:00Z")?
+        let tied = qmd.store.Store.search_vec(mut store, [1.0f32, 0.0f32, 0.0f32], 10u64, .None)?
+        assert tied.len() == 2u64
+        assert tied[0].doc.path == "a.md"
+        assert tied[1].doc.path == "doc.md"
+    }
+}
+
+test "store: snapshot, verify and overwrite" {
+    provide { std.sys.MemFs } {
+        let store = open_mem()?
+        defer qmd.store.Store.close(move store)
+        let body = "# A\nbody a"
+        let hash = qmd.ingest.hash_content(body)
+        qmd.store.Store.insert_content(mut store, hash, body, .None, "2026-01-01T00:00:00Z")?
+        qmd.store.Store.insert_document(mut store, qmd.store.NewDocument { collection: "c", path: "a.md", title: "A", hash: hash.clone(), created_at: "2026-01-01T00:00:00Z", modified_at: "2026-01-01T00:00:00Z" })?
+        qmd.store.Store.snapshot(mut store, "/snap.sqlite")?
+        assert qmd.store.Store.verify_snapshot("/snap.sqlite")? == "ok"
+        let snap = qmd.store.Store.open_path_with("/snap.sqlite", qmd.collections.Config {}, 0u64)?
+        defer qmd.store.Store.close(move snap)
+        assert qmd.store.Store.count_active_documents(mut snap)? == 1u64
+        qmd.store.Store.snapshot(mut store, "/snap.sqlite")?
+        assert qmd.store.Store.verify_snapshot("/snap.sqlite")? == "ok"
+    }
+}
+
+test "store: backup creates .bak file and prunes to five" {
+    provide { std.sys.MemFs } {
+        std.sys.write_text("/index.sqlite", "hello")?
+        let bak = qmd.store.Store.backup_database_at("/index.sqlite", "2026-01-02T03:04:05Z")?
+        assert bak == "/index.sqlite.bak-20260102T030405Z"
+        assert std.sys.Fs.exists(bak)?
+        let content = std.sys.Fs.read_text(bak)?
+        assert content == "hello"
+        let i: u64 = 0
+        while i < 7u64 {
+            let day: u64 = i + 1u64
+            let ts: str = if day < 10u64 { "2026-01-0${day}T00:00:00Z" } else { "2026-01-${day}T00:00:00Z" }
+            let _ = qmd.store.Store.backup_database_at("/index.sqlite", ts)?
+            i += 1u64
+        }
+        let entries = std.sys.Fs.list("/")?
+        let count: u64 = 0
+        for e in entries {
+            if e.name.starts_with("index.sqlite.bak-") {
+                count += 1u64
+            }
+        }
+        assert count == 5u64
+    }
+}
+
+test "store: cache TTL, eviction, clear and vacuum" {
+    provide { std.sys.MemFs } {
+        let store = open_mem()?
+        defer qmd.store.Store.close(move store)
+        qmd.store.Store.cache_set_at(mut store, "k", "v", "2026-01-01T00:00:00Z")?
+        assert qmd.store.Store.cache_get_at(mut store, "k", "2026-01-01T12:00:00Z")? == .Some("v")
+        assert qmd.store.Store.cache_get_at(mut store, "k", "2026-01-03T00:00:00Z")? == .None
+        assert qmd.store.Store.cache_get_at(mut store, "k", "2026-01-03T00:00:00Z")? == .None
+        qmd.store.Store.cache_set_at(mut store, "old", "v1", "2026-01-01T00:00:00Z")?
+        qmd.store.Store.cache_set_at(mut store, "new", "v2", "2026-01-02T12:00:00Z")?
+        let evicted = qmd.store.Store.vacuum_at(mut store, "2026-01-03T00:00:00Z")?
+        assert evicted == 1u64
+        assert qmd.store.Store.cache_get_at(mut store, "new", "2026-01-03T00:00:00Z")? == .Some("v2")
+        assert qmd.store.Store.cache_get_at(mut store, "old", "2026-01-03T00:00:00Z")? == .None
+        assert qmd.store.Store.clear_cache(mut store)? == 1u64
+        assert qmd.store.Store.cache_key("op", "body") == qmd.sha256.sha256_str("opbody")
+    }
+}
+
+test "store: cleanup keeps inactive-referenced content and reclaims orphans" {
+    provide { std.sys.MemFs } {
+        let store = open_mem()?
+        defer qmd.store.Store.close(move store)
+        let body = "# Solo\nbody text"
+        let hash = qmd.ingest.hash_content(body)
+        qmd.store.Store.insert_content(mut store, hash, body, .None, "2026-01-01T00:00:00Z")?
+        qmd.store.Store.insert_document(mut store, qmd.store.NewDocument { collection: "c", path: "a.md", title: "Solo", hash: hash.clone(), created_at: "2026-01-01T00:00:00Z", modified_at: "2026-01-01T00:00:00Z" })?
+        assert qmd.store.Store.cleanup_orphaned_content(mut store)? == 0u64
+        qmd.store.Store.deactivate_document_at(mut store, "c", "a.md", "2026-01-02T00:00:00Z")?
+        assert qmd.store.Store.cleanup_orphaned_content(mut store)? == 0u64
+        assert qmd.store.Store.content_exists(mut store, hash)?
+        assert qmd.store.Store.delete_inactive_documents(mut store)? == 1u64
+        assert qmd.store.Store.cleanup_orphaned_content(mut store)? == 1u64
+        assert !qmd.store.Store.content_exists(mut store, hash)?
+    }
+}
+
+test "store: purge window, reactivation and shared content" {
+    provide { std.sys.MemFs } {
+        let store = open_mem()?
+        defer qmd.store.Store.close(move store)
+        let body = "# Same\nidentical body"
+        let hash = qmd.ingest.hash_content(body)
+        qmd.store.Store.insert_content(mut store, hash, body, .None, "2026-01-01T00:00:00Z")?
+        qmd.store.Store.insert_document(mut store, qmd.store.NewDocument { collection: "c", path: "a.md", title: "Same", hash: hash.clone(), created_at: "2026-01-01T00:00:00Z", modified_at: "2026-01-01T00:00:00Z" })?
+        qmd.store.Store.insert_document(mut store, qmd.store.NewDocument { collection: "c", path: "b.md", title: "Same", hash: hash.clone(), created_at: "2026-01-01T00:00:00Z", modified_at: "2026-01-01T00:00:00Z" })?
+        qmd.store.Store.deactivate_document_at(mut store, "c", "a.md", "2026-01-01T00:00:00Z")?
+        assert qmd.store.Store.purge_inactive_older_than(mut store, "2026-01-02T00:00:00Z")? == 1u64
+        assert qmd.store.Store.cleanup_orphaned_content(mut store)? == 0u64
+        assert qmd.store.Store.content_exists(mut store, hash)?
+        assert qmd.store.Store.document_exists(mut store, "c", "b.md")?
+        qmd.store.Store.deactivate_document_at(mut store, "c", "b.md", "2026-01-03T00:00:00Z")?
+        qmd.store.Store.insert_document(mut store, qmd.store.NewDocument { collection: "c", path: "b.md", title: "Same", hash: hash.clone(), created_at: "2026-01-01T00:00:00Z", modified_at: "2026-01-04T00:00:00Z" })?
+        let rows = qmd.store.Store.execute_sql(mut store, "SELECT deactivated_at FROM documents WHERE path = 'b.md'")?
+        assert rows.len() == 1u64
+        assert (rows[0].lookup("deactivated_at") ?? "") == "null"
+    }
+}
+
+test "store: stats, list_collections, list_files and glob" {
+    provide { std.sys.MemFs } {
+        let ctx: Map<str, str> = Map.new<str, str>()
+        ctx.insert("/docs", "Docs context")
+        let colls: Map<str, qmd.collections.Collection> = Map.new<str, qmd.collections.Collection>()
+        colls.insert("notes", qmd.collections.Collection { path: "/notes", pattern: "**/*.md", context: .Some(ctx) })
+        let cfg = qmd.collections.Config { collections: colls }
+        let store = qmd.store.Store.open_path_with("/t.sqlite", cfg, 0u64)?
+        defer qmd.store.Store.close(move store)
+        let body = "# A\nbody a"
+        let hash = qmd.ingest.hash_content(body)
+        qmd.store.Store.insert_content(mut store, hash, body, .None, "2026-01-01T00:00:00Z")?
+        qmd.store.Store.insert_document(mut store, qmd.store.NewDocument { collection: "notes", path: "docs/a.md", title: "A", hash: hash.clone(), created_at: "2026-01-01T00:00:00Z", modified_at: "2026-01-01T00:00:00Z" })?
+        let stats = qmd.store.Store.stats_with_now(mut store, "2026-01-03T00:00:00Z")?
+        assert stats.total_docs == 1u64
+        assert stats.needs_embedding == 1u64
+        assert !stats.has_vectors
+        assert stats.days_stale == .Some(2u64)
+        assert stats.collections.len() == 1u64
+        assert stats.collections[0].name == "notes"
+        assert stats.collections[0].active_count == 1u64
+        assert stats.collections[0].pwd == "/notes"
+        assert !qmd.store.IndexStats.is_healthy(stats)
+        let files = qmd.store.Store.list_files(mut store, "notes", .Some("docs/"))?
+        assert files.len() == 1u64
+        assert files[0].path == "docs/a.md"
+        let globbed = qmd.store.Store.match_files_by_glob(mut store, "**/*.md")?
+        assert globbed.len() == 1u64
+        assert globbed[0].context == .Some("Docs context")
+        let none = qmd.store.Store.match_files_by_glob(mut store, "*.txt")?
+        assert none.len() == 0u64
+        let bad = try qmd.store.Store.match_files_by_glob(mut store, "[abc")
+        assert bad is .Err
+    }
+}
+
+test "store: fuzzy file matching and execute_sql" {
+    provide { std.sys.MemFs } {
+        let store = open_mem()?
+        defer qmd.store.Store.close(move store)
+        let body = "# A\nbody a"
+        let hash = qmd.ingest.hash_content(body)
+        qmd.store.Store.insert_content(mut store, hash, body, .None, "2026-01-01T00:00:00Z")?
+        qmd.store.Store.insert_document(mut store, qmd.store.NewDocument { collection: "c", path: "docs/architecture.md", title: "A", hash: hash.clone(), created_at: "2026-01-01T00:00:00Z", modified_at: "2026-01-01T00:00:00Z" })?
+        let hits = qmd.store.Store.find_similar_files(mut store, "arch", 10u64)?
+        assert hits.len() == 1u64
+        assert hits[0].display == "qmd://c/docs/architecture.md"
+        let rows = qmd.store.Store.execute_sql(mut store, "SELECT path, 42 AS n, NULL AS z FROM documents")?
+        assert rows.len() == 1u64
+        assert (rows[0].lookup("path") ?? "") == "docs/architecture.md"
+        assert (rows[0].lookup("n") ?? "") == "42"
+        assert (rows[0].lookup("z") ?? "") == "null"
+    }
+}
+
+test "store: ingest adds, skips unchanged, updates changed, force and guards" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+        std.sys.Fs.make_dir_all("/notes")?
+        std.sys.write_text("/notes/a.md", "# A\nbody a")?
+        std.sys.write_text("/notes/b.md", "# B\nbody b")?
+        let store = open_mem()?
+        defer qmd.store.Store.close(move store)
+        let (added, updated, removed) = qmd.store.Store.ingest_collection(mut store, "c", "/notes", "**/*.md", qmd.store.IngestOptions { prune: false, force: false })?
+        assert added == 2u64
+        assert updated == 0u64
+        assert removed == 0u64
+        let (a2, u2, r2) = qmd.store.Store.ingest_collection(mut store, "c", "/notes", "**/*.md", qmd.store.IngestOptions { prune: false, force: false })?
+        assert a2 == 0u64
+        assert u2 == 0u64
+        assert r2 == 0u64
+        let (_, u3, _) = qmd.store.Store.ingest_collection(mut store, "c", "/notes", "**/*.md", qmd.store.IngestOptions { prune: false, force: true })?
+        assert u3 == 2u64
+        std.sys.write_text("/notes/a.md", "# A changed\nbody a2")?
+        let (_, u4, _) = qmd.store.Store.ingest_collection(mut store, "c", "/notes", "**/*.md", qmd.store.IngestOptions { prune: false, force: false })?
+        assert u4 == 1u64
+        let hits = qmd.store.Store.search_fts(mut store, "changed", 10u64, .None)?
+        assert hits.len() == 1u64
+        assert hits[0].doc.path == "a.md"
+    }
+}
+
+test "store: ingest deactivation guard blocks empty scan and cliff, prune forces" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+        std.sys.Fs.make_dir_all("/notes")?
+        let i: u64 = 0
+        while i < 4u64 {
+            std.sys.write_text("/notes/f${i}.md", "# ${i}\nbody ${i}")?
+            i += 1u64
+        }
+        let store = open_mem()?
+        defer qmd.store.Store.close(move store)
+        let _ = qmd.store.Store.ingest_collection(mut store, "c", "/notes", "**/*.md", qmd.store.IngestOptions { prune: false, force: false })?
+        assert qmd.store.Store.get_active_document_paths(mut store, "c")?.len() == 4u64
+        std.sys.Fs.remove("/notes/f0.md")?
+        std.sys.Fs.remove("/notes/f1.md")?
+        let (_, _, removed) = qmd.store.Store.ingest_collection(mut store, "c", "/notes", "**/*.md", qmd.store.IngestOptions { prune: false, force: false })?
+        assert removed == 0u64
+        assert qmd.store.Store.get_active_document_paths(mut store, "c")?.len() == 4u64
+        let (_, _, removed2) = qmd.store.Store.ingest_collection(mut store, "c", "/notes", "**/*.md", qmd.store.IngestOptions { prune: true, force: false })?
+        assert removed2 == 2u64
+        assert qmd.store.Store.get_active_document_paths(mut store, "c")?.len() == 2u64
+        std.sys.Fs.remove("/notes/f2.md")?
+        std.sys.Fs.remove("/notes/f3.md")?
+        let (_, _, removed3) = qmd.store.Store.ingest_collection(mut store, "c", "/notes", "**/*.md", qmd.store.IngestOptions { prune: false, force: false })?
+        assert removed3 == 0u64
+        let (_, _, removed4) = qmd.store.Store.ingest_collection(mut store, "c", "/notes", "**/*.md", qmd.store.IngestOptions { prune: true, force: false })?
+        assert removed4 == 2u64
+        assert qmd.store.Store.get_active_document_paths(mut store, "c")?.len() == 0u64
+    }
+}
+
+test "store: scan_directory excludes EXCLUDE_DIRS and matches glob" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/root/node_modules")?
+        std.sys.Fs.make_dir_all("/root/target")?
+        std.sys.Fs.make_dir_all("/root/sub")?
+        std.sys.write_text("/root/keep.md", "x")?
+        std.sys.write_text("/root/sub/deep.md", "y")?
+        std.sys.write_text("/root/node_modules/skip.md", "z")?
+        std.sys.write_text("/root/target/skip2.md", "w")?
+        std.sys.write_text("/root/ignore.txt", "t")?
+        let files = qmd.store.Store.scan_directory("/root", "**/*.md")?
+        assert files.len() == 2u64
+        let n = qmd.store.Store.count_disk_files("/root", "**/*.md")?
+        assert n == 2u64
+        let top = qmd.store.Store.scan_directory("/root", "keep*.md")?
+        assert top.len() == 1u64
+        assert top[0].rel_path == "keep.md"
+    }
+}
+
+test "store: FTS context refresh and direct context update" {
+    provide { std.sys.MemFs } {
+        let ctx: Map<str, str> = Map.new<str, str>()
+        ctx.insert("/docs", "Architecture handbook mentioning xanaducontexttoken")
+        let colls: Map<str, qmd.collections.Collection> = Map.new<str, qmd.collections.Collection>()
+        colls.insert("docs", qmd.collections.Collection { path: "/docs", pattern: "**/*.md", context: .Some(ctx) })
+        let cfg = qmd.collections.Config { collections: colls }
+        let store = qmd.store.Store.open_path_with("/t.sqlite", cfg, 0u64)?
+        defer qmd.store.Store.close(move store)
+        let body = "Standard troubleshooting notes."
+        let hash = qmd.ingest.hash_content(body)
+        qmd.store.Store.insert_content(mut store, hash, body, .None, "2026-01-01T00:00:00Z")?
+        qmd.store.Store.insert_document(mut store, qmd.store.NewDocument { collection: "docs", path: "docs/guide.md", title: "Troubleshooting", hash: hash.clone(), created_at: "2026-01-01T00:00:00Z", modified_at: "2026-01-01T00:00:00Z" })?
+        let hits = qmd.store.Store.search_fts(mut store, "xanaducontexttoken", 10u64, .None)?
+        assert hits.len() == 1u64
+        let cleared = qmd.store.Store.refresh_contexts_with(mut store, qmd.collections.Config {})?
+        assert cleared == 1u64
+        let gone = qmd.store.Store.search_fts(mut store, "xanaducontexttoken", 10u64, .None)?
+        assert gone.len() == 0u64
+    }
+}
+
+test "store: migration v1 to v2 populates FTS and passes integrity check" {
+    provide { std.sys.MemFs } {
+        let db = bsqlite.Database.open_writer("/legacy.sqlite", "/")?
+        let exec_res: Result<bsqlite.Outcome, bsqlite.Error> = try { db.exec(r"
+            CREATE TABLE content (hash TEXT PRIMARY KEY, doc TEXT NOT NULL, abstract TEXT, created_at TEXT NOT NULL);
+            CREATE TABLE documents (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                collection TEXT NOT NULL,
+                path TEXT NOT NULL,
+                title TEXT NOT NULL,
+                hash TEXT NOT NULL,
+                created_at TEXT NOT NULL,
+                modified_at TEXT NOT NULL,
+                active INTEGER NOT NULL DEFAULT 1,
+                deactivated_at TEXT,
+                UNIQUE(collection, path)
+            );
+            CREATE VIRTUAL TABLE documents_fts USING fts5(filepath, title, body, tokenize='porter unicode61');
+            CREATE TABLE content_vectors (hash TEXT NOT NULL, seq INTEGER NOT NULL DEFAULT 0, pos INTEGER NOT NULL DEFAULT 0, model TEXT NOT NULL, embedded_at TEXT NOT NULL, PRIMARY KEY (hash, seq));
+            INSERT INTO content (hash, doc, abstract, created_at) VALUES ('h1', 'legacy body text', NULL, '2026-01-01T00:00:00Z');
+            INSERT INTO documents (collection, path, title, hash, created_at, modified_at, active) VALUES ('c', 'old.md', 'Legacy', 'h1', '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z', 1);
+            PRAGMA user_version = 1;
+        ")? }
+        bsqlite.Database.close(move db)
+        match exec_res {
+            .Ok(_) => (),
+            .Err(e) => fail e,
+        }
+        let store = qmd.store.Store.open_path_with("/legacy.sqlite", qmd.collections.Config {}, 0u64)?
+        defer qmd.store.Store.close(move store)
+        let ver = qmd.store.Store.execute_sql(mut store, "PRAGMA user_version")?
+        assert ver.len() == 1u64
+        assert (ver[0].lookup("user_version") ?? "") == "2"
+        let ic = qmd.store.Store.execute_sql(mut store, "PRAGMA integrity_check")?
+        assert ic.len() == 1u64
+        assert (ic[0].lookup("integrity_check") ?? "") == "ok"
+        let hits = qmd.store.Store.search_fts(mut store, "legacy body", 10u64, .None)?
+        assert hits.len() == 1u64
+        assert hits[0].doc.path == "old.md"
+    }
+}
+
+test "store: busy timeout, unembedded docs, embeddings and cleanup vectors" {
+    provide { std.sys.MemFs } {
+        let store = qmd.store.Store.open_path_with("/t.sqlite", qmd.collections.Config {}, 5000u64)?
+        defer qmd.store.Store.close(move store)
+        let bt = qmd.store.Store.execute_sql(mut store, "PRAGMA busy_timeout")?
+        assert bt.len() == 1u64
+        assert (bt[0].lookup("timeout") ?? "") == "5000"
+        let body = "# Vec\nSome body"
+        let hash = qmd.ingest.hash_content(body)
+        qmd.store.Store.insert_content(mut store, hash, body, .None, "2026-01-01T00:00:00Z")?
+        qmd.store.Store.insert_document(mut store, qmd.store.NewDocument { collection: "c", path: "vec.md", title: "Vec", hash: hash.clone(), created_at: "2026-01-01T00:00:00Z", modified_at: "2026-01-01T00:00:00Z" })?
+        assert !qmd.store.Store.has_vectors(mut store)?
+        qmd.store.Store.ensure_vector_table(mut store, 3u64)?
+        assert !qmd.store.Store.has_vectors(mut store)?
+        let un = qmd.store.Store.unembedded_docs(mut store)?
+        assert un.len() == 1u64
+        assert un[0].hash == hash
+        let chunks: Vec<qmd.store.ChunkEmbedding> = [qmd.store.ChunkEmbedding.new(0u64, [1.0f32, 0.0f32, 0.0f32])]
+        qmd.store.Store.replace_embeddings_for_hash(mut store, hash, chunks, "m", "2026-01-01T00:00:00Z")?
+        assert qmd.store.Store.has_vectors(mut store)?
+        assert qmd.store.Store.unembedded_docs(mut store)?.len() == 0u64
+        let emb = qmd.store.Store.get_embedding(mut store, hash, 0u64)?
+        match emb {
+            .Some(v) => {
+                assert v.len() == 3u64
+                assert v[0] == 1.0f32
+            },
+            .None => assert false,
+        }
+        let other = "orphan body"
+        let oh = qmd.ingest.hash_content(other)
+        qmd.store.Store.insert_content(mut store, oh, other, .None, "2026-01-01T00:00:00Z")?
+        let ochunks: Vec<qmd.store.ChunkEmbedding> = [qmd.store.ChunkEmbedding.new(0u64, [0.0f32, 1.0f32, 0.0f32])]
+        qmd.store.Store.replace_embeddings_for_hash(mut store, oh, ochunks, "m", "2026-01-01T00:00:00Z")?
+        assert qmd.store.Store.cleanup_orphaned_vectors(mut store)? == 1u64
+        let vc = qmd.store.Store.execute_sql(mut store, "SELECT COUNT(*) AS n FROM vectors_vec")?
+        assert (vc[0].lookup("n") ?? "") == "1"
+        assert qmd.store.Store.clear_embeddings(mut store)? == 1u64
+        assert !qmd.store.Store.has_vectors(mut store)?
+    }
+}
+
+test "store: collection remove/rename, docid, body slice and stats health" {
+    provide { std.sys.MemFs } {
+        let store = open_mem()?
+        defer qmd.store.Store.close(move store)
+        let body = "line one\nline two\nline three"
+        let hash = qmd.ingest.hash_content(body)
+        qmd.store.Store.insert_content(mut store, hash, body, .None, "2026-01-01T00:00:00Z")?
+        qmd.store.Store.insert_document(mut store, qmd.store.NewDocument { collection: "c1", path: "a.md", title: "A", hash: hash.clone(), created_at: "2026-01-01T00:00:00Z", modified_at: "2026-01-01T00:00:00Z" })?
+        qmd.store.Store.insert_document(mut store, qmd.store.NewDocument { collection: "c2", path: "b.md", title: "B", hash: hash.clone(), created_at: "2026-01-01T00:00:00Z", modified_at: "2026-01-01T00:00:00Z" })?
+        let found = qmd.store.Store.find_document_by_docid(mut store, "#${hash}")?
+        match found {
+            .Some((coll, path)) => {
+                assert coll == "c1"
+                assert path == "a.md"
+            },
+            .None => assert false,
+        }
+        let slice = qmd.store.Store.get_document_body(mut store, "c1", "a.md", .Some(2u64), .Some(1u64))?
+        match slice {
+            .Some((text, total)) => {
+                assert text == "line two"
+                assert total == 3u64
+            },
+            .None => assert false,
+        }
+        let (docs, cleaned) = qmd.store.Store.remove_collection_documents(mut store, "c1")?
+        assert docs == 1u64
+        assert cleaned == 0u64
+        qmd.store.Store.rename_collection_documents(mut store, "c2", "c3")?
+        assert qmd.store.Store.document_exists(mut store, "c3", "b.md")?
+        assert !qmd.store.Store.document_exists(mut store, "c2", "b.md")?
+        let stats = qmd.store.Store.stats_with_now(mut store, "2026-01-01T00:00:00Z")?
+        assert stats.total_docs == 1u64
+        assert stats.days_stale == .Some(0u64)
+    }
+}
+
+test "store: FTS porter, diacritics, prefix, phrase, negation and collection filter" {
+    provide { std.sys.MemFs } {
+        let store = open_mem()?
+        defer qmd.store.Store.close(move store)
+        let b1 = "# Running\nA café guide to architecture"
+        let h1 = qmd.ingest.hash_content(b1)
+        qmd.store.Store.insert_content(mut store, h1, b1, .None, "2026-01-01T00:00:00Z")?
+        qmd.store.Store.insert_document(mut store, qmd.store.NewDocument { collection: "c", path: "a.md", title: "Running", hash: h1.clone(), created_at: "2026-01-01T00:00:00Z", modified_at: "2026-01-01T00:00:00Z" })?
+        let b2 = "# Other\nA quiet note about ponies"
+        let h2 = qmd.ingest.hash_content(b2)
+        qmd.store.Store.insert_content(mut store, h2, b2, .None, "2026-01-01T00:00:00Z")?
+        qmd.store.Store.insert_document(mut store, qmd.store.NewDocument { collection: "d", path: "b.md", title: "Other", hash: h2.clone(), created_at: "2026-01-01T00:00:00Z", modified_at: "2026-01-01T00:00:00Z" })?
+        assert qmd.store.Store.search_fts(mut store, "run", 10u64, .None)?.len() == 1u64
+        assert qmd.store.Store.search_fts(mut store, "cafe", 10u64, .None)?.len() == 1u64
+        assert qmd.store.Store.search_fts(mut store, "arch", 10u64, .None)?.len() == 1u64
+        assert qmd.store.Store.search_fts(mut store, "\"cafe guide\"", 10u64, .None)?.len() == 1u64
+        assert qmd.store.Store.search_fts(mut store, "\"guide cafe\"", 10u64, .None)?.len() == 0u64
+        assert qmd.store.Store.search_fts(mut store, "guide -ponies", 10u64, .None)?.len() == 1u64
+        assert qmd.store.Store.search_fts(mut store, "guide -cafe", 10u64, .None)?.len() == 0u64
+        assert qmd.store.Store.search_fts(mut store, "guide", 10u64, .Some("c"))?.len() == 1u64
+        assert qmd.store.Store.search_fts(mut store, "guide", 10u64, .Some("d"))?.len() == 0u64
+        let ponies = qmd.store.Store.search_fts(mut store, "poni", 10u64, .None)?
+        assert ponies.len() == 1u64
+        assert ponies[0].doc.path == "b.md"
+    }
+}
+
+test "store: BM25 scores match SQLite FTS5 reference" {
+    provide { std.sys.MemFs } {
+        let store = open_mem()?
+        defer qmd.store.Store.close(move store)
+        let docs: [(str, str, str, str); 3] = [
+            ("a.md", "Alpha", "the quick brown fox jumps over the lazy dog", ""),
+            ("b.md", "Beta", "quick quick fox", ""),
+            ("c.md", "Gamma", "slow turtle", "context quick"),
+        ]
+        for d in docs {
+            let (path, title, body, ctx) = d
+            let hash = qmd.ingest.hash_content(body)
+            qmd.store.Store.insert_content(mut store, hash, body, .None, "2026-01-01T00:00:00Z")?
+            qmd.store.Store.insert_document_with_context(mut store, qmd.store.NewDocument { collection: "c", path: path.clone(), title: title.clone(), hash: hash.clone(), created_at: "2026-01-01T00:00:00Z", modified_at: "2026-01-01T00:00:00Z" }, .Some(ctx.clone()))?
+        }
+        let hits = qmd.store.Store.search_fts(mut store, "quick", 10u64, .None)?
+        assert hits.len() == 3u64
+        assert hits[0].doc.path == "b.md"
+        assert hits[1].doc.path == "c.md"
+        assert hits[2].doc.path == "a.md"
+        let e0: f64 = 1.4789894092257474e-06
+        let e1: f64 = 1.2833316863910027e-06
+        let e2: f64 = 8.615377192905805e-07
+        assert (hits[0].score - e0) < 1.0e-12 && (e0 - hits[0].score) < 1.0e-12
+        assert (hits[1].score - e1) < 1.0e-12 && (e1 - hits[1].score) < 1.0e-12
+        assert (hits[2].score - e2) < 1.0e-12 && (e2 - hits[2].score) < 1.0e-12
+    }
+}

@@ -4,17 +4,19 @@ A pure-Blood port of [qmd](https://github.com/bangedorrunt/qmd) v1.3.0 — a
 local-first knowledge-base search engine. No Rust, no C, no FFI: the library,
 CLI, verification harness, and (planned) GGUF inference engine are all Blood.
 
-**Status: Phase 0 — scaffold, pure core, verification harness, and GGUF
-feasibility study.** The pure core modules are ported and tested; the CLI is a
-version/usage stub; storage, search, GGUF inference, and the MCP server land in
+**Status: Phase 1 — pure core + SQLite store.** The pure core modules and the
+SQLite-backed store (schema, CRUD, hash-based ingest, FTS5/BM25, vector search,
+cleanup, vacuum, stats, snapshots, backups) are ported and tested; the CLI is a
+version/usage stub; hybrid search, GGUF inference, and the MCP server land in
 later phases. The offline gates (`blood check`, `blood test`, `blood lint`,
 `blood build`) are green.
 
 ## Requirements
 
 - Blood 0.0.19 (`export PATH="$HOME/.blood/bin:$PATH"`).
-- No other runtime dependencies. `pkg/yaml` and `pkg/verify` are resolved from
-  the Blood package registry (cached under `.blood/pkgs/`).
+- No other runtime dependencies. `pkg/yaml`, `pkg/verify`, `pkg/bsqlite`, and
+  `pkg/fuzzy` are resolved from the Blood package registry (cached under
+  `.blood/pkgs/`).
 - The cached GGUF models under `~/.cache/qmd/models/` are only needed by the
   future inference engine; Phase 0 does not load them.
 
@@ -24,7 +26,7 @@ later phases. The offline gates (`blood check`, `blood test`, `blood lint`,
 export PATH="$HOME/.blood/bin:$PATH"
 
 blood check          # type/ownership/effect check
-blood test           # 146 tests (unit, property, model conformance, mutation)
+blood test           # 191 tests (unit, property, model conformance, mutation)
 blood lint src cli/src   # 0 findings
 blood build          # builds ./qmd
 ./qmd --version      # qmd 1.3.0
@@ -51,7 +53,7 @@ do not invent new behavior.
 | Path | Contents |
 | --- | --- |
 | `workspace.blood` | Workspace members: root library package and `cli`. |
-| `package.blood` | Root package `qmd` (library): deps `yaml` + `verify`, batches `qmd` and `tests`. |
+| `package.blood` | Root package `qmd` (library): deps `yaml`, `verify`, `bsqlite`, `fuzzy`; batches `qmd` and `tests`. |
 | `cli/package.blood` | Binary package `qmd_cli`, entry `qmd.main`, depends on root `qmd` via `.Path { path: ".." }`. |
 | `cli/src/main.blood` | Thin `qmd.main` version/usage stub; later phases wire the full CLI here. |
 | `src/lib.blood` | Facade: `VERSION`, `version`, `default_chunker`, virtual paths, `chunk_markdown`, `prepare_chunks`, `gist`, `title`, `format_search_results`, `model_specs`. |
@@ -65,6 +67,9 @@ do not invent new behavior.
 | `src/chunker.blood` | Legacy `SmartChunker` line-based chunker with overlap. |
 | `src/chunk.blood` | `Chunker` scored-break-point splitter, `Tokenizer` trait, heading paths, ATX headings, code fences, frontmatter description, `prepare_document_chunks`. |
 | `src/search.blood` | `QueryType`/`Query`, LLM output parsing, simple expansion, FTS5 sanitization/query building, BM25 normalization, strong-signal check, RRF, score normalization, snippets, lex/vec validation, line numbers. |
+| `src/store_state.blood` | Pure store reference: `StoreState` transitions (content/documents/vectors/cache/FTS row set), deactivation guard, glob matcher, cosine similarity, f32 encoding, cache freshness/eviction, `ingest_scan`, structural invariants. |
+| `src/store_fts.blood` | Pure FTS5 support: unicode61 (remove_diacritics=1) + porter tokenizer ported from bsqlite/SQLite, FTS5 query parser/renderer, phrase hit counting, BM25 magnitude with FTS5 weight semantics, docsize varint decoder. |
+| `src/store.blood` | `bsqlite`-backed `Store` (linear): schema + FTS triggers/migration, content/document CRUD, FTS5/BM25 search, vector storage + brute-force cosine search, LLM cache, cleanup, vacuum, stats, snapshots, backups, directory scan + hash-based ingest, fuzzy/glob file lookup, raw SQL. |
 | `src/formatter.blood` | `Format` (JSON/CSV/XML/MD/Files/CLI/explain), `FormatOptions`, `ResultRow`, result/document formatting, escaping, hyperlinks, editor URIs, fixed float formatting. |
 | `src/generate.blood` | `QueryExpander`/`TextGenerator` traits, expansion prompt, LLM output parsing, `expand_query_with`. |
 | `src/model.blood` | `ModelSpec` (`EMBED`/`RERANK`/`GENERATE`), HF URI parse/URL, cache paths, `ModelCacheState` pin state machine. |
@@ -72,6 +77,7 @@ do not invent new behavior.
 | `src/hardware.blood` | macOS `sysctl` / Linux `/proc/meminfo` parsers and `total_memory`. |
 | `src/doctor.blood` | `Level`, `Check`, `PathForm`, path classification, collection checks, model-pin check. |
 | `src/verify/chunk_model.blood` | `pkg/verify` model of `SmartChunker` line chunking: state invariants, conformance SUT, broken SUTs. |
+| `src/verify/store_model.blood` | `pkg/verify` model of the store protocol: document/content/vector/cache/FTS invariants, conformance SUT over `qmd.store_state`, broken SUTs. |
 | `docs/gguf-inference-plan.md` | GGUF feasibility study: `pkg/gguf` scope, model inventory, dequant/tokenizer/graph/sampler plan, measured throughput, risks. |
 
 Each `src/*.blood` module has a sibling `*_tests.blood` (and
@@ -92,9 +98,25 @@ machine and checks the invariants that matter for chunk boundaries:
   each bug, and an honest `Survives` check proves the mutation gate is not
   vacuous.
 
-`src/verify/chunk_model_tests.blood` contains 11 model tests. Input-shaped
-logic (parsers, heuristics, formatting, tokenizers) uses property tests and
-fixtures in the sibling test files.
+`src/verify/store_model.blood` models the store protocol as a bounded state
+machine (two documents, two content hashes, one vector slot, one cache key, FTS
+row set) and checks:
+
+- every document hash has content, FTS row ids match active documents, cleanup
+  keeps referenced content and removes orphans, purge removes only old inactive
+  docs, invalid vector replacement leaves vectors untouched, stale cache entries
+  are evicted on get/vacuum, and ingest's deactivation guard is honored;
+- `StoreSut` conforms the model to the real pure `qmd.store_state` transitions;
+- `BrokenStoreSut` variants (cleanup removes referenced content, cache get keeps
+  stale, ingest ignores the guard) prove conformance catches real defects;
+- ten planted-bug mutation checks (`verify.breaks`) prove the model catches each
+  bug, and an honest `Survives` check proves the mutation gate is not vacuous.
+
+`src/verify/chunk_model_tests.blood` contains 11 model tests and
+`src/verify/store_model_tests.blood` contains 15. Input-shaped logic (parsers,
+heuristics, formatting, tokenizers) uses property tests and fixtures in the
+sibling test files. `src/store_tests.blood` includes a BM25 fixture whose scores
+are checked against SQLite FTS5's `bm25()` reference values.
 
 ## GGUF inference plan (summary)
 
@@ -137,16 +159,67 @@ llama.cpp with pure Blood on the three qmd models:
   `std.os.args()` omits the program name; `parse_f64` fails only on
   `std.Malformed`.
 
+## Store notes and differences from the Rust reference
+
+`qmd.store` persists the same schema and behavior as `qmd/src/store.rs` on
+`pkg/bsqlite`, with these documented differences:
+
+- **FTS5/BM25.** bsqlite's FTS5 supports content-bearing tables with
+  `tokenize='porter unicode61'`, `MATCH` with quoted phrases, optional `*`
+  prefix, bare words, and `AND`, but not `bm25()`, `OR`/`NOT`/`NEAR`,
+  parentheses, or column filters. `qmd.store_fts` ports the unicode61+porter
+  tokenizer and computes BM25 in Blood from `documents_fts_docsize` varints and
+  per-column token counts; negative clauses are post-filtered with separate
+  `MATCH` queries. The BM25 fixture in `store_tests.blood` matches SQLite
+  FTS5's `bm25()` output (including weight-in-tf semantics and IDF clamp).
+  bsqlite also lacks FTS5 special commands (`'integrity-check'`, `'rebuild'`,
+  `'merge'`); `Store.verify_snapshot` uses `PRAGMA integrity_check` instead.
+- **Triggers.** The FTS triggers use `INSERT ... SELECT ... FROM content c
+  WHERE c.hash = new.hash` instead of a scalar subquery (bsqlite rejects the
+  correlated subquery in trigger bodies). The resulting FTS rows are identical.
+- **Pragmas.** `PRAGMA temp_store = MEMORY` is omitted (bsqlite refuses it);
+  `mmap_size` is accepted but effective 0. `journal_mode=WAL`,
+  `foreign_keys=ON`, `synchronous=NORMAL`, `cache_size=-16384`, and
+  `busy_timeout` are applied.
+- **Vectors.** bsqlite has no sqlite-vec; embeddings live in the regular
+  `vectors_vec(hash_seq, embedding)` table plus `content_vectors` metadata, and
+  `search_vec` computes cosine similarity in Blood with the same dedup,
+  tie-break, and sort semantics as Rust. This is brute-force O(rows) per query;
+  suitable for local indexes, not large corpora.
+- **Snapshots/backups.** `snapshot` runs `PRAGMA wal_checkpoint(TRUNCATE)` and
+  copies the database file (no SQLite backup API); `verify_snapshot` opens
+  read-only and runs `PRAGMA integrity_check`. `backup_database` copies to
+  `{name}.bak-{YYYYMMDDTHHMMSSZ}` and prunes to five by sorted name.
+- **Cache/vacuum.** `cache_set` uses a deterministic SHA-256-based ~1% eviction
+  trigger instead of `fastrand`; `vacuum` evicts cache older than one day using
+  an RFC 3339 cutoff (Rust's SQL `datetime('now','-1 day')` uses a space
+  separator, which compares differently on the cutoff day).
+- **Fuzzy/glob.** `find_similar_files` uses `pkg/fuzzy` (`Matcher.score_only`)
+  instead of `SkimMatcherV2`; `match_files_by_glob` and `scan_directory` use the
+  pure glob matcher in `qmd.store_state` (`*`, `?`, `[...]`, `\` escape).
+- **Ingest.** `scan_directory` walks with `std.fs_ops.walk_dir` and filters
+  `EXCLUDE_DIRS` and the glob; `.gitignore` awareness is not implemented yet
+  (gap for the CLI/ingest thread). `ingest_collection` takes
+  `IngestOptions { prune, force }` instead of two positional booleans.
+- **Raw SQL.** `execute_sql` returns `Vec<Map<str, str>>` with stringified cells
+  (`null`, decimal, text, `blob:N bytes`) because Blood has no `serde_json`.
+- **Seams.** `Store.open_with` / `open_with_home` take an explicit `Config` and
+  `Fs` only (tests); `Store.open` / `open_path` / `with_index` load config and
+  home via `Env`. Config is cached at open; `refresh_contexts_with` applies a
+  new config. Explicit-timestamp variants (`deactivate_document_at`,
+  `cache_get_at`, `cache_set_at`, `vacuum_at`, `stats_with_now`,
+  `backup_database_at`) keep tests deterministic; the Clock wrappers call
+  `now_rfc3339()`.
+- **Not yet ported.** `structured_search`, `search_with_queries`,
+  `expand_queries`, and reranking depend on the embedding/generation/rerank
+  engines and belong to the Search phase.
+
 ## Seams for next threads
 
-- **Store** (SQLite schema, documents/chunks/vectors, FTS5/BM25, vector
-  search): consume `qmd.document.Document`/`SearchResult`/`SearchSource`,
-  `qmd.chunk.Chunk`/`PreparedChunk`, `qmd.chunker.SmartChunker`,
-  `qmd.collections.Config`/`ConfigManager`, `qmd.config.*`, `qmd.path.*`,
-  `qmd.ingest.*`, and `qmd.search.*` (FTS5 sanitization/query building, BM25
-  normalization, RRF, score normalization, snippets).
 - **Search** (BM25/vector/hybrid/query expansion/rerank): consume
-  `qmd.search.Query`/`QueryType`, `qmd.generate.QueryExpander`/`TextGenerator`,
+  `qmd.store.Store` (`search_fts`, `search_vec`, `has_vectors`, `stats`,
+  `unembedded_docs`, `replace_embeddings_for_hash`), `qmd.search.Query`/
+  `QueryType`, `qmd.generate.QueryExpander`/`TextGenerator`,
   `qmd.formatter.*`, and `qmd.model.*`.
 - **GGUF engine**: `docs/gguf-inference-plan.md`; implement `Tokenizer` for
   `qmd.chunk.Tokenizer`, and `TextGenerator` for `qmd.generate.TextGenerator`.
