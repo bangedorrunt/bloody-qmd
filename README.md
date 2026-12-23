@@ -4,20 +4,22 @@ A pure-Blood port of [qmd](https://github.com/bangedorrunt/qmd) v1.3.0 — a
 local-first knowledge-base search engine. No Rust, no C, no FFI: the library,
 CLI, verification harness, and GGUF inference engine core are all Blood.
 
-**Status: Phase 3d — Qwen3 generation graph + KV cache/sampler + GGUF
-generation engine.** The pure core, the SQLite-backed store, the remote LLM
-drivers (Ollama and OpenAI-compatible embed/chat, plus a llama.cpp-style
-`/rerank` client), the embedding/rerank/generation engine interfaces, the
-hybrid search pipeline, the GGUF engine core (loader, dequantization, compute
-kernels, tokenizers, fixtures, property tests, and benchmarks), the pure-Blood
-EmbeddingGemma inference graph with its GGUF-backed `EmbeddingEngine` service
-layer, the pure-Blood BERT cross-encoder reranker graph with its GGUF-backed
-`RerankEngine` service layer, and the pure-Blood Qwen3 generation graph with
-its KV cache, sampler chain, detokenizer, and GGUF-backed `GenerationEngine`
-service layer are ported and tested. The CLI is still a version/usage stub;
-the engine facade, the full CLI command surface, and the MCP server land in
-later phases. The offline gates (`blood check`, `blood test`, `blood lint`,
-`blood build`) are green.
+**Status: Phase 4 — engine facade, full CLI command surface, and MCP server.**
+The pure core, the SQLite-backed store, the remote LLM drivers (Ollama and
+OpenAI-compatible embed/chat, plus a llama.cpp-style `/rerank` client), the
+embedding/rerank/generation engine interfaces, the hybrid search pipeline, the
+GGUF engine core (loader, dequantization, compute kernels, tokenizers,
+fixtures, property tests, and benchmarks), the pure-Blood EmbeddingGemma
+inference graph with its GGUF-backed `EmbeddingEngine` service layer, the
+pure-Blood BERT cross-encoder reranker graph with its GGUF-backed
+`RerankEngine` service layer, the pure-Blood Qwen3 generation graph with its
+KV cache, sampler chain, detokenizer, and GGUF-backed `GenerationEngine`
+service layer, the engine facade (`qmd.engine`), the full `qmd` CLI (clap-
+compatible flags, help fixtures, errors, output formats, and exit codes), and
+the MCP stdio/HTTP server (`qmd mcp`, `qmd serve`) are ported and tested. The
+offline gates (`blood check`, `blood test`, `blood lint`, `blood build`) are
+green; the differential CLI test against the Rust `qmd` binary and the gated
+real-model CLI test pass.
 
 ## Requirements
 
@@ -37,8 +39,8 @@ later phases. The offline gates (`blood check`, `blood test`, `blood lint`,
 export PATH="$HOME/.blood/bin:$PATH"
 
 blood check          # type/ownership/effect check
-blood test           # 355 tests (unit, property, fixture, model conformance, mutation)
-blood lint src cli/src   # 0 findings
+blood test           # 407 tests (unit, property, fixture, model conformance, mutation, CLI/MCP)
+blood lint src cli/src   # 0 warnings (advice only)
 blood build          # builds ./qmd
 ./qmd --version      # qmd 1.3.0
 blood bench          # -O3 microbenchmarks (dot, matvec, quant matvec, batch matmul)
@@ -50,6 +52,8 @@ QMD_PARITY_FULL=1 blood test --release src/embed_graph_tests.blood -k 'embed_gra
 QMD_PARITY_FULL=1 blood test --release src/rerank_graph_tests.blood -k 'rerank_graph parity: full' # full rerank parity
 QMD_PARITY_REAL=1 blood test --release src/generate_graph_tests.blood -k 'parity: real' --timeout=120  # generation parity subset
 QMD_PARITY_FULL=1 blood test --release src/generate_graph_tests.blood -k 'parity: full' --timeout=1200 # full generation parity
+QMD_DIFF=1 blood test src/cli/differential_tests.blood   # differential CLI vs Rust qmd (needs ./qmd and qmd on PATH)
+QMD_PARITY_REAL=1 blood test src/cli/real_model_tests.blood --timeout=300  # gated end-to-end CLI with cached models
 ```
 
 `blood test` exits 2 when no test matches a filter; use `blood test --list` to
@@ -75,7 +79,15 @@ do not invent new behavior.
 | `workspace.blood` | Workspace members: root library package and `cli`. |
 | `package.blood` | Root package `qmd` (library): deps `yaml`, `verify`, `bsqlite`, `fuzzy`; batches `qmd` and `tests`. |
 | `cli/package.blood` | Binary package `qmd_cli`, entry `qmd.main`, depends on root `qmd` via `.Path { path: ".." }`. |
-| `cli/src/main.blood` | Thin `qmd.main` version/usage stub; later phases wire the full CLI here. |
+| `cli/src/main.blood` | `qmd.main` entry: provides host/HTTP layers, parses args, runs phase 1, and wires engine layers per command branch. |
+| `src/engine.blood` | Engine facade: `EmbedChoice`/`GenerateChoice`/`RerankChoice`, `EnginePlan`, model-name env overrides, availability checks, pure `plan`, remote drivers, `EmbedSource`/`GenerateSource`/`RerankSource`, `build_*_source`, `NoopTransport`, and `FacadeEmbedding`/`FacadeRerank`/`FacadeGeneration` layers. |
+| `src/cli/help.blood` | Generated clap-compatible help/usage/version text for all 41 command paths (`help_text`, `usage_line`, `usage_required`, `version_text`). |
+| `src/cli/args.blood` | Clap-compatible argument parser: flags, positionals, aliases, `--index`, numeric validation, help/version paths, usage errors, and Jaro did-you-mean suggestions for subcommands and long flags. |
+| `src/cli/commands.blood` | Store-backed CLI commands and output helpers: add, collections, remove, rename, context, reindex, get, multi-get, ls, cleanup, snapshot, status, doctor, sql. |
+| `src/cli/search_cmds.blood` | Search/vsearch/query/embed CLI flows: format/limit selection, request building, result printing, engine-free FTS phases, semantic/vector/query commands, deep notes, embed precheck/run. |
+| `src/cli/models_cmds.blood` | `pull` and `models setup/list/clean/pull` commands over `ModelManager`. |
+| `src/cli/mcp.blood` | MCP JSON-RPC parsing, pretty payloads, stdio handler/loop, HTTP handler, `McpHttpApp` layer (`GET /health`, `POST /`), `run_http`, and `mcp stop`. |
+| `src/cli/main.blood` | Phase-1 command dispatch, engine build helpers, engine-work enum, search/vsearch/query/embed runners, and error/note reporting. |
 | `src/lib.blood` | Facade: `VERSION`, `version`, `default_chunker`, virtual paths, `chunk_markdown`, `prepare_chunks`, `gist`, `title`, `format_search_results`, `model_specs`. |
 | `src/sha256.blood` | Pure SHA-256 (FIPS 180-4 vectors, streaming). |
 | `src/error.blood` | `Error` enum and `config_error`; user-facing messages. |
@@ -120,6 +132,15 @@ do not invent new behavior.
 | `src/bench_rerank_tests.blood` | Gated (`QMD_BENCH=1`) 20-candidate rerank latency benchmark (sequential vs row-parallel). |
 | `src/generate_graph_tests.blood` | Qwen3 graph component tests (KV cache, causal attention, per-head RMSNorm, RoPE, context limit, EOG stop), tiny-model fixture parity, gated real-model parity vs Rust llama.cpp (`QMD_PARITY_REAL=1` subset, `QMD_PARITY_FULL=1` full corpus), loader/env tests, and GGUF generation service tests. |
 | `src/bench_generate_tests.blood` | Gated (`QMD_BENCH=1`) 300-token generation latency benchmark (sequential vs row-parallel) and end-to-end query expansion timing. |
+| `src/engine_tests.blood` | Engine facade tests: model-name overrides, availability, pure plan selection, remote drivers, source builders, noop transport, and facade layers. |
+| `src/cli/help_tests.blood` | Fixture test: every `fixtures/cli/help/*.txt` path matches `help_text`, `usage_line`, `usage_required`, and version text. |
+| `src/cli/args_tests.blood` | Parser tests: help/version paths, aliases, flags, numeric validation, errors, and clap did-you-mean suggestions. |
+| `src/cli/commands_tests.blood` | Store-backed CLI command tests over MemFs/Stdio.Capture: add, collections, ls, status, get, multi-get, context, rename/remove, cleanup, snapshot, sql, reindex, doctor, and errors. |
+| `src/cli/search_cmds_tests.blood` | Search/vsearch/query/embed command tests with fake engines: formats, min-score, FTS phases, fallbacks, deep notes, embed precheck/run, and warnings. |
+| `src/cli/models_cmds_tests.blood` | Model command tests with `http.Client.Stub`: list/clean, existing skip, unknown model, streaming download, mirror fallback, all-mirror failure, pull/setup. |
+| `src/cli/mcp_tests.blood` | MCP tests: parse_call, stdio handler/loop, HTTP handler tool surface, and `McpHttpApp` health/JSON-RPC/parse errors/404/405. |
+| `src/cli/differential_tests.blood` | Gated (`QMD_DIFF=1`) differential CLI test: 50 command cases compared against the Rust `qmd` binary with normalized XDG paths. |
+| `src/cli/real_model_tests.blood` | Gated (`QMD_PARITY_REAL=1`) end-to-end CLI test with cached GGUF models: add, embed, status, vsearch, search, deep, query, embed --force. |
 | `fixtures/` | Dequant reference blocks, `tiny.gguf`, tokenizer-only GGUFs and `llama-tokenize` corpora, `fixtures/embed/` (tiny EmbeddingGemma GGUF + reference vectors, real-model parity corpus), `fixtures/rerank/` (tiny BERT GGUF + reference logits, HF/llama.cpp parity corpus), and `fixtures/generate/` (tiny Qwen3 GGUFs + reference logits/greedy tokens, Rust llama.cpp query-expansion parity corpus). |
 | `src/verify/chunk_model.blood` | `pkg/verify` model of `SmartChunker` line chunking: state invariants, conformance SUT, broken SUTs. |
 | `src/verify/store_model.blood` | `pkg/verify` model of the store protocol: document/content/vector/cache/FTS invariants, conformance SUT over `qmd.store_state`, broken SUTs. |
@@ -476,6 +497,68 @@ Blood on top of the Phase 3a kernels:
   activations are not quantized to Q8_K, so logits are not bit-identical to
   llama.cpp's quantized path; attention is not parallelized (only matvecs).
 
+## Engine facade, CLI, and MCP server (Phase 4)
+
+The engine facade, full CLI command surface, and MCP server are implemented
+and tested in pure Blood:
+
+- **Engine facade** (`src/engine.blood`): `EnginePlan` selects local, remote,
+  or no-op embedding/generation/rerank layers from `LlmConfig` plus model
+  availability; model filenames honor `QMD_EMBED_MODEL`,
+  `QMD_RERANK_MODEL`, and `QMD_GENERATE_MODEL`. `build_*_source` constructs
+  local GGUF or remote drivers, `NoopTransport` keeps offline tests network-
+  free, and `FacadeEmbedding`/`FacadeRerank`/`FacadeGeneration` adapt the
+  selected source to the engine services. A missing embedding model fails
+  with `model: embedding model not found`.
+- **CLI** (`src/cli/*.blood`, `cli/src/main.blood`): all root commands
+  (`add`, `collection`, `collections`, `remove`, `index`, `update`, `context`,
+  `search`, `vsearch`, `query`, `embed`, `get`, `multi-get`, `ls`, `cleanup`,
+  `status`, `doctor`, `mcp`, `serve`, `pull`, `models`, `sql`, `snapshot`,
+  `help`) with clap-compatible flags, aliases, help/version text, exit codes,
+  and did-you-mean suggestions. Help text is generated from the Rust fixtures
+  by `scripts/gen_cli_help.py` into `src/cli/help.blood` and checked by
+  `src/cli/help_tests.blood`. Search/vsearch/query run an engine-free FTS
+  phase first; GGUF models load only for semantic/deep/embed paths.
+- **MCP** (`src/cli/mcp.blood`): stdio JSON-RPC (`qmd mcp`, `qmd serve`) and
+  HTTP (`qmd mcp --http [--port N] [--daemon]`, `GET /health`, `POST /`).
+  Stdio exposes `qmd_search`, `qmd_get_file`, `qmd_collections`, `qmd_status`;
+  HTTP adds `qmd_vsearch`, `qmd_multi_get`, and `qmd_query`. Response key
+  order matches serde_json's sorted maps (HTTP) and struct field order
+  (stdio).
+- **Models** (`src/cli/models_cmds.blood`, `src/models/manager.blood`):
+  `pull`/`models setup` stream downloads over `http.Client` to a `.tmp`
+  sibling and rename into place, trying `hf-mirror.com` then
+  `huggingface.co`; `models list`/`clean` report and remove cached files.
+- **Tests**: 407 tests pass (`blood check`, `blood test`, `blood lint`,
+  `blood build` green). Phase 4 adds 50 offline tests (engine facade, help
+  fixtures, parser, commands, search commands, models commands, MCP) plus two
+  gated tests: `QMD_DIFF=1` compares 50 CLI cases against the Rust `qmd`
+  binary, and `QMD_PARITY_REAL=1` runs add/embed/status/vsearch/search/deep/
+  query/embed --force with the cached GGUF models.
+- **Differential results**: the 50-case differential test matches Rust `qmd`
+  for help/version, command output, errors, exit codes, and stateful
+  collection/context/search/sql/models/doctor flows. Known divergences:
+  - SQL error detail: bsqlite exposes no SQLite error message, so
+    `database: not found` replaces Rust's `database: no such table: ...`.
+  - Snapshot size differs (bsqlite snapshot layout: 80.0 KB vs 72.0 KB).
+  - Last-digit float score formatting can differ (e.g.
+    `1.6923048284072134e-6` vs `...37e-6`).
+  - MCP JSON parse errors report `Parse error: invalid JSON` instead of
+    serde_json's line/column detail.
+  - `multi-get` glob result order follows the directory walk order; Blood's
+    `std.fs_ops.walk_dir` sorts entries while Rust's `ignore` walker uses OS
+    readdir order. CSV list order matches.
+  - Rerank scores use the pure BERT cls-head path (Phase 3c) rather than
+    Rust's llama.cpp yes/no softmax, so `query`/`--deep` scores and ranking
+    can differ on the cached model; `vsearch` scores differ by at most
+    ~6.5e-5.
+  - `qmd embed` does not draw a progress bar; `qmd pull` HTTP error text
+    differs from reqwest (`http: HTTP status N for URL`).
+- **Gated commands**: `QMD_DIFF=1 blood test src/cli/differential_tests.blood`
+  (needs `./qmd` built and `qmd` on `PATH`, or `QMD_REF_BIN`/`QMD_BLOOD_BIN`);
+  `QMD_PARITY_REAL=1 blood test src/cli/real_model_tests.blood --timeout=300`
+  (returns early when the three cached models are absent).
+
 ## Conventions
 
 - Namespaces match paths (`qmd.*`, `qmd.verify.*`); no imports, qualified
@@ -489,8 +572,9 @@ Blood on top of the Phase 3a kernels:
   `std.sys.Env` via `*_with` / `*_in` helpers or a service.
 - Tests live in sibling `*_tests.blood` files; names use
   `"<area>: <behavior>"` or `"<fn> property: <invariant>"`; tests omit `fails`.
-- `blood-lint.json` allows `unwired_export` until the CLI wires the library;
-  remove it when the command surface is complete.
+- `blood-lint.json` allows `unwired_export` for library exports that are
+  tested but not reached by the CLI (store_state reference helpers, tokenizer
+  helpers, and facade functions); keep it while those exports remain.
 - Blood traps: `@derive` not `#[...]`; no `/* */`; `///` must attach;
   `blood test` exits 2 on zero matches; `blood lint` exits 1 on warnings;
   `std.os.args()` omits the program name; `parse_f64` fails only on
@@ -576,8 +660,8 @@ Blood on top of the Phase 3a kernels:
   stay explicit.
 - **Search flows.** `qmd.search_flows` ports `cmd_search`, `cmd_vsearch`,
   `cmd_query`, and `cmd_embed` as result/note/report-returning functions so the
-  Phase 4 CLI only parses flags and formats output. An empty query fails with
-  `qmd.error.Error.Config("query is empty")`. `embed_flow` honors the timeout
+  CLI only parses flags and formats output. An empty query fails with
+  `qmd.error.Error.Context("query is empty")`. `embed_flow` honors the timeout
   deadline and reports cleared/total/embedded/skipped counts and warnings.
 - **HTTP dependency.** `package.blood` adds `http` with `.Clock`, `.Fs`,
   `.Net`, `.Process`, `.Random`, `.Scheduler` caps plus grants for
@@ -644,13 +728,13 @@ Blood on top of the Phase 3a kernels:
   and `qmd.rerank.load_default_gguf` are the pattern for the generation
   service layer. Fused quantized dot and f16 KV cache are the next performance
   steps.
-- **CLI + MCP (Phase 4)**: `cli/src/main.blood` is the `qmd.main` entry; wire
-  flags to `qmd.search_flows.*`, `qmd.store.Store`, `qmd.formatter.*`, and the
-  engine layers. The root `qmd` package is a library; `verify` is a regular
-  dependency so `src/verify/` stays loadable. The MCP server maps the compact
-  tools to the same flows.
-- **Parity audit**: differential harness against the Rust qmd binary and live
-  tests with the cached models.
+- **Parity audit (Phase 5)**: the 50-case differential CLI test and gated
+  real-model CLI test are in place. Remaining audit work is resolving the
+  documented divergences (SQL error detail, snapshot size, float last digit,
+  MCP parse detail, glob order, rerank score path) and expanding differential
+  coverage to MCP stdio/HTTP and model download flows. The root `qmd` package
+  is a library; `verify` is a regular dependency so `src/verify/` stays
+  loadable.
 
 ## License
 

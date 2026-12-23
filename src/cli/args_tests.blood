@@ -1,0 +1,212 @@
+namespace qmd.cli.args_tests
+
+priv fn run_parsed(args: Vec<str>) -> qmd.cli.args.Parsed {
+    match qmd.cli.args.parse(args) {
+        .Run(p) => p,
+        .Help(_) => { assert false; qmd.cli.args.Parsed {} },
+        .Version(_) => { assert false; qmd.cli.args.Parsed {} },
+        .UsageError(_) => { assert false; qmd.cli.args.Parsed {} },
+    }
+}
+
+priv fn usage_error(args: Vec<str>) -> str {
+    match qmd.cli.args.parse(args) {
+        .UsageError(t) => t,
+        .Run(_) => { assert false; "".clone() },
+        .Help(_) => { assert false; "".clone() },
+        .Version(_) => { assert false; "".clone() },
+    }
+}
+
+test "args: root help, version, and no-args usage" {
+    match qmd.cli.args.parse(["--help"]) {
+        .Help(t) => assert t == qmd.cli.help.help_text("root"),
+        _ => assert false,
+    }
+    match qmd.cli.args.parse(["-h"]) {
+        .Help(t) => assert t == qmd.cli.help.help_text("root"),
+        _ => assert false,
+    }
+    match qmd.cli.args.parse(["--version"]) {
+        .Version(t) => assert t == "qmd 1.3.0\n",
+        _ => assert false,
+    }
+    match qmd.cli.args.parse(["-V"]) {
+        .Version(t) => assert t == "qmd 1.3.0\n",
+        _ => assert false,
+    }
+    match qmd.cli.args.parse([]) {
+        .UsageError(t) => assert t == qmd.cli.help.help_text("root"),
+        _ => assert false,
+    }
+}
+
+test "args: subcommand help and version paths" {
+    match qmd.cli.args.parse(["search", "--help"]) {
+        .Help(t) => assert t == qmd.cli.help.help_text("search"),
+        _ => assert false,
+    }
+    match qmd.cli.args.parse(["search", "--version"]) {
+        .Version(t) => assert t == "qmd-search 1.3.0\n",
+        _ => assert false,
+    }
+    match qmd.cli.args.parse(["collection", "add", "--version"]) {
+        .Version(t) => assert t == "qmd-collection-add 1.3.0\n",
+        _ => assert false,
+    }
+    match qmd.cli.args.parse(["collection", "add", "--help"]) {
+        .Help(t) => assert t == qmd.cli.help.help_text("collection add"),
+        _ => assert false,
+    }
+    match qmd.cli.args.parse(["help", "collection", "rename"]) {
+        .Help(t) => assert t == qmd.cli.help.help_text("collection rename"),
+        _ => assert false,
+    }
+    match qmd.cli.args.parse(["help", "help"]) {
+        .Help(t) => assert t == qmd.cli.help.help_text("help"),
+        _ => assert false,
+    }
+    match qmd.cli.args.parse(["help", "--help"]) {
+        .UsageError(t) => assert t.starts_with("error: unrecognized subcommand '--help'"),
+        _ => assert false,
+    }
+}
+
+test "args: nested subcommands without a subcommand print parent help" {
+    for cmd in ["collection", "context", "models"] {
+        let t: str = usage_error([cmd.clone()])
+        assert t == qmd.cli.help.help_text(cmd)
+    }
+}
+
+test "args: search flags, repeated collections, and numeric values" {
+    let p: qmd.cli.args.Parsed = run_parsed([
+        "search", "alpha", "-c", "notes", "-c", "docs", "-n", "3", "--full", "--json",
+        "--min-score", "0.5", "--deep", "--explain", "--index", "work",
+    ])
+    assert p.path == "search"
+    assert qmd.cli.args.positional(p, 0u64) == .Some("alpha")
+    assert qmd.cli.args.all_values(p, "collection") == ["notes", "docs"]
+    assert qmd.cli.args.value(p, "n") == .Some("3")
+    assert qmd.cli.args.has(p, "full")
+    assert qmd.cli.args.has(p, "json")
+    assert qmd.cli.args.value(p, "min-score") == .Some("0.5")
+    assert qmd.cli.args.has(p, "deep")
+    assert qmd.cli.args.has(p, "explain")
+    assert p.index == .Some("work")
+}
+
+test "args: attached short values, equals form, and -- terminator" {
+    let p: qmd.cli.args.Parsed = run_parsed(["search", "alpha", "-n5", "-cnotes", "--min-score=0.25"])
+    assert qmd.cli.args.value(p, "n") == .Some("5")
+    assert qmd.cli.args.all_values(p, "collection") == ["notes"]
+    assert qmd.cli.args.value(p, "min-score") == .Some("0.25")
+    let p2: qmd.cli.args.Parsed = run_parsed(["search", "--", "--weird"])
+    assert qmd.cli.args.positional(p2, 0u64) == .Some("--weird")
+    let p3: qmd.cli.args.Parsed = run_parsed(["search", "alpha", "--n=7"])
+    assert qmd.cli.args.value(p3, "n") == .Some("7")
+}
+
+test "args: global index before and after the command" {
+    let p1: qmd.cli.args.Parsed = run_parsed(["--index", "a", "status"])
+    assert p1.index == .Some("a")
+    assert p1.path == "status"
+    let p2: qmd.cli.args.Parsed = run_parsed(["--index=b", "status"])
+    assert p2.index == .Some("b")
+    let p3: qmd.cli.args.Parsed = run_parsed(["status", "--index", "c"])
+    assert p3.index == .Some("c")
+}
+
+test "args: nested commands and aliases" {
+    let p1: qmd.cli.args.Parsed = run_parsed(["remove", "notes", "-y"])
+    assert p1.path == "remove"
+    assert qmd.cli.args.positional(p1, 0u64) == .Some("notes")
+    assert qmd.cli.args.has(p1, "yes")
+    let e1: str = usage_error(["collection", "rm", "notes", "-y"])
+    assert e1.contains("unexpected argument '-y' found")
+    assert e1.contains("Usage: qmd collection rm [OPTIONS] <NAME>")
+    let p2: qmd.cli.args.Parsed = run_parsed(["collection", "mv", "a", "b"])
+    assert p2.path == "collection mv"
+    assert qmd.cli.args.positional(p2, 1u64) == .Some("b")
+    let p3: qmd.cli.args.Parsed = run_parsed(["context", "add", "c", "Docs context"])
+    assert p3.path == "context add"
+    assert qmd.cli.args.positional(p3, 1u64) == .Some("Docs context")
+    let p4: qmd.cli.args.Parsed = run_parsed(["models", "pull", "x.gguf"])
+    assert p4.path == "models pull"
+    assert qmd.cli.args.positional(p4, 0u64) == .Some("x.gguf")
+    let p5: qmd.cli.args.Parsed = run_parsed(["mcp", "stop"])
+    assert p5.path == "mcp stop"
+    let p6: qmd.cli.args.Parsed = run_parsed(["mcp", "--http", "--port", "9000", "--daemon"])
+    assert p6.path == "mcp"
+    assert qmd.cli.args.has(p6, "http")
+    assert qmd.cli.args.has(p6, "daemon")
+    assert qmd.cli.args.value(p6, "port") == .Some("9000")
+}
+
+test "args: missing required and extra positionals" {
+    let e1: str = usage_error(["search"])
+    assert e1 == "error: the following required arguments were not provided:\n  <QUERY>\n\nUsage: qmd search <QUERY>\n\nFor more information, try '--help'.\n"
+    let e2: str = usage_error(["search", "a", "b"])
+    assert e2 == "error: unexpected argument 'b' found\n\nUsage: qmd search [OPTIONS] <QUERY>\n\nFor more information, try '--help'.\n"
+    let e3: str = usage_error(["collection", "rename", "a"])
+    assert e3 == "error: the following required arguments were not provided:\n  <NEW_NAME>\n\nUsage: qmd collection rename <OLD_NAME> <NEW_NAME>\n\nFor more information, try '--help'.\n"
+}
+
+test "args: unknown flags, tips, and usage lines" {
+    let e1: str = usage_error(["--bogus"])
+    assert e1 == "error: unexpected argument '--bogus' found\n\nUsage: qmd [OPTIONS] <COMMAND>\n\nFor more information, try '--help'.\n"
+    let e2: str = usage_error(["search", "alpha", "--bogus"])
+    assert e2 == "error: unexpected argument '--bogus' found\n\n  tip: to pass '--bogus' as a value, use '-- --bogus'\n\nUsage: qmd search <QUERY>\n\nFor more information, try '--help'.\n"
+    let e3: str = usage_error(["embed", "--bogus"])
+    assert e3 == "error: unexpected argument '--bogus' found\n\nUsage: qmd embed [OPTIONS]\n\nFor more information, try '--help'.\n"
+    let e4: str = usage_error(["search", "alpha", "--bogus=1"])
+    assert e4 == "error: unexpected argument '--bogus' found\n\n  tip: to pass '--bogus' as a value, use '-- --bogus'\n\nUsage: qmd search <QUERY>\n\nFor more information, try '--help'.\n"
+}
+
+test "args: bool inline values and numeric validation" {
+    let e1: str = usage_error(["search", "alpha", "--all=true"])
+    assert e1 == "error: unexpected value 'true' for '--all' found; no more were expected\n\nUsage: qmd search --all <QUERY>\n\nFor more information, try '--help'.\n"
+    let e2: str = usage_error(["embed", "--force=true"])
+    assert e2 == "error: unexpected value 'true' for '--force' found; no more were expected\n\nUsage: qmd embed --force\n\nFor more information, try '--help'.\n"
+    let e3: str = usage_error(["search", "alpha", "-n", "abc"])
+    assert e3 == "error: invalid value 'abc' for '--n <N>': invalid digit found in string\n\nFor more information, try '--help'.\n"
+    let e4: str = usage_error(["search", "alpha", "--min-score", "abc"])
+    assert e4 == "error: invalid value 'abc' for '--min-score <MIN_SCORE>': invalid float literal\n\nFor more information, try '--help'.\n"
+    let e5: str = usage_error(["mcp", "--port", "99999"])
+    assert e5 == "error: invalid value '99999' for '--port <PORT>': 99999 is not in 0..=65535\n\nFor more information, try '--help'.\n"
+    let e6: str = usage_error(["search", "alpha", "--n"])
+    assert e6 == "error: a value is required for '--n <N>' but none was supplied\n\nFor more information, try '--help'.\n"
+}
+
+test "args: unrecognized subcommands" {
+    let e1: str = usage_error(["bogus"])
+    assert e1 == "error: unrecognized subcommand 'bogus'\n\nUsage: qmd [OPTIONS] <COMMAND>\n\nFor more information, try '--help'.\n"
+    let e2: str = usage_error(["collection", "bogus"])
+    assert e2 == "error: unrecognized subcommand 'bogus'\n\nUsage: qmd collection [OPTIONS] <COMMAND>\n\nFor more information, try '--help'.\n"
+    let e3: str = usage_error(["mcp", "bogus"])
+    assert e3 == "error: unrecognized subcommand 'bogus'\n\nUsage: qmd mcp [OPTIONS] [COMMAND]\n\nFor more information, try '--help'.\n"
+}
+
+test "args: clap did-you-mean suggestions for subcommands and flags" {
+    let e1: str = usage_error(["reindex"])
+    assert e1 == "error: unrecognized subcommand 'reindex'\n\n  tip: a similar subcommand exists: 'index'\n\nUsage: qmd [OPTIONS] <COMMAND>\n\nFor more information, try '--help'.\n"
+    let e2: str = usage_error(["serch"])
+    assert e2.contains("tip: some similar subcommands exist: 'serve', 'vsearch', 'search'")
+    let e3: str = usage_error(["collection", "rmv"])
+    assert e3.contains("tip: some similar subcommands exist: 'remove', 'rm'")
+    let e4: str = usage_error(["mcp", "stp"])
+    assert e4.contains("tip: a similar subcommand exists: 'stop'")
+    let e5: str = usage_error(["mcp", "--htp"])
+    assert e5 == "error: unexpected argument '--htp' found\n\n  tip: a similar argument exists: '--http'\n\nUsage: qmd mcp --http\n\nFor more information, try '--help'.\n"
+    let e6: str = usage_error(["search", "--collecion", "c"])
+    assert e6.contains("tip: a similar argument exists: '--collection'")
+    assert e6.contains("Usage: qmd search --collection <COLLECTION> <QUERY>")
+    let e7: str = usage_error(["search", "alpha", "--jsn"])
+    assert e7.contains("Usage: qmd search --json <QUERY>")
+    let e8: str = usage_error(["add", "x", "--nam", "y"])
+    assert e8.contains("Usage: qmd add --name <NAME> <PATH>")
+    let e9: str = usage_error(["--indx", "x", "search", "a"])
+    assert e9.contains("Usage: qmd --index <INDEX> <COMMAND>")
+    let e10: str = usage_error(["help", "reindex"])
+    assert !e10.contains("tip:")
+}

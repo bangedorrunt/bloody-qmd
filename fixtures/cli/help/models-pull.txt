@@ -1,0 +1,11 @@
+Download a single model by name
+
+Usage: qmd models pull [OPTIONS] <NAME>
+
+Arguments:
+  <NAME>  Model filename (e.g. `all-MiniLM-L6-v2.Q8_0.gguf`)
+
+Options:
+      --index <INDEX>  Index name (maps to ~/.cache/qmd/<index>.sqlite)
+  -h, --help           Print help
+  -V, --version        Print version

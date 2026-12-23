@@ -319,8 +319,21 @@ priv fn file_name(path: str) -> str {
     out.to_owned()
 }
 
+pub fn format_rfc3339_seconds(ts: std.time.Timestamp) -> str {
+    let s: str = std.time.format_rfc3339(ts)
+    let i: u64 = 0u64
+    while i < s.len() {
+        if s.byte(i) == 0x2eu8 {
+            let head: str = s[0..i].clone()
+            return "${head}Z"
+        }
+        i += 1u64
+    }
+    s
+}
+
 pub fn now_rfc3339() -> str needs { std.sys.Clock } {
-    std.time.format_rfc3339(std.sys.Clock.wall())
+    format_rfc3339_seconds(std.sys.Clock.wall())
 }
 
 // ─── Schema ─────────────────────────────────────────────────────────────────
@@ -592,6 +605,10 @@ pub fn Store.db_path(store: Store) -> str { store.db_path.clone() }
 pub fn Store.config(store: Store) -> qmd.collections.ConfigManager { store.config.clone() }
 pub fn Store.config_snapshot(store: Store) -> qmd.collections.Config { store.cfg.clone() }
 pub fn Store.set_config(mut store: Store, cfg: qmd.collections.Config) { store.cfg = cfg.clone() }
+pub fn Store.reload_config(mut store: Store) -> () needs { std.sys.Env, std.sys.Fs } fails { qmd.error.Error } {
+    let cfg: qmd.collections.Config = store.config.load()?
+    store.cfg = cfg
+}
 
 // ─── Content / document CRUD ────────────────────────────────────────────────
 
@@ -711,7 +728,9 @@ pub fn Store.update_document_with_context(
     )?
 }
 
-pub fn Store.refresh_contexts(mut store: Store) -> u64 needs { std.sys.Fs } fails { qmd.error.Error } {
+pub fn Store.refresh_contexts(mut store: Store) -> u64 needs { std.sys.Env, std.sys.Fs } fails { qmd.error.Error } {
+    let cfg: qmd.collections.Config = store.config.load()?
+    store.cfg = cfg.clone()
     sync_document_contexts(mut store.db, store.cfg)?
 }
 
@@ -1286,7 +1305,7 @@ pub fn Store.clear_cache(mut store: Store) -> u64 needs { std.sys.Fs } fails { q
 pub fn Store.vacuum_at(mut store: Store, now: str) -> u64 needs { std.sys.Fs } fails { qmd.error.Error } {
     let now_ts: std.time.Timestamp = try { std.time.parse_rfc3339(now)? } catch { std.Malformed { .. } => return 0u64 }
     let cutoff_ts: std.time.Timestamp = try { std.time.add(now_ts, std.time.seconds(-86_400))? } catch { std.Overflow { .. } => return 0u64 }
-    let cutoff: str = std.time.format_rfc3339(cutoff_ts)
+    let cutoff: str = format_rfc3339_seconds(cutoff_ts)
     let evicted: i64 = exec_params(mut store.db, "DELETE FROM llm_cache WHERE created_at < ?1", [text_param(cutoff)])?
     exec_sql(mut store.db, "VACUUM MAIN")?
     if evicted < 0i64 { 0u64 } else { evicted.to_u64() }
@@ -1599,6 +1618,91 @@ pub fn Store.execute_sql(mut store: Store, sql: str) -> Vec<Map<str, str>> needs
     out
 }
 
+priv fn json_sql_value(v: bsqlite.OwnedVal) -> str {
+    match v {
+        .Null => "null",
+        .Int(n) => "${n}",
+        .Real(f) => qmd.formatter.json_f64(f),
+        .Text(b) => "\"${qmd.formatter.json_escape(std.sys.decode_utf8_lossy(b))}\"",
+        .Blob(b) => "\"blob:${b.len()} bytes\"",
+    }
+}
+
+/// Execute a raw SQL query and render the rows as pretty JSON with serde_json's
+/// sorted-key object layout and typed values (numbers, null, strings, blobs).
+pub fn Store.execute_sql_pretty(mut store: Store, sql: str) -> str needs { std.sys.Fs } fails { qmd.error.Error } {
+    let st = try { store.db.prepare(sql)? } catch { e => fail db_err(e) }
+    let col_count: u32 = st.column_count()
+    let names: Vec<str> = []
+    let loop_err: Option<qmd.error.Error> = .None
+    let c: u32 = 0u32
+    while c < col_count {
+        let ok: bool = true
+        let raw: [u8] = try { st.column_name(c)? } catch { e => { loop_err = .Some(db_err(e)); ok = false; [] } }
+        if !ok { break }
+        let ok2: bool = true
+        let name: str = try { std.text.from_utf8_slice(raw)? } catch { std.Malformed { .. } => { ok2 = false; "" } }
+        names.push(if ok2 { name } else { "" })
+        c += 1u32
+    }
+    let rows: Vec<Vec<str>> = []
+    let done: bool = false
+    while !done {
+        let sr = try { st.step(mut store.db)? } catch { e => { loop_err = .Some(db_err(e)); break } }
+        match sr {
+            .Row => {
+                let vals: Vec<str> = []
+                let ci: u32 = 0u32
+                let row_err: bool = false
+                while ci < col_count {
+                    let v = try { st.column(ci)?.to_owned() } catch { e => { loop_err = .Some(db_err(e)); row_err = true; break } }
+                    vals.push(json_sql_value(v))
+                    ci += 1u32
+                }
+                if row_err { break }
+                rows.push(vals)
+            },
+            .Done => done = true,
+        }
+    }
+    let fin = try checked_finish(move st, mut store.db)
+    match fin {
+        .Ok(_) => (),
+        .Err(e) => fail e,
+    }
+    match loop_err {
+        .Some(e) => fail e,
+        .None => (),
+    }
+    if rows.len() == 0u64 {
+        return "[]"
+    }
+    let order: Vec<u64> = []
+    for i in 0..names.len() {
+        order.push(i)
+    }
+    order.sort_by({ (a: u64, b: u64) -> Ordering => names[a].cmp(names[b]) })
+    let out: str = "[\n"
+    for r in 0..rows.len() {
+        out.push("  {\n")
+        for k in 0..order.len() {
+            let idx: u64 = order[k]
+            out.push("    \"${qmd.formatter.json_escape(names[idx])}\": ${rows[r][idx]}")
+            if k + 1u64 < order.len() {
+                out.push(",")
+            }
+            out.push("\n")
+        }
+        out.push("  }")
+        if r + 1u64 < rows.len() {
+            out.push(",")
+        }
+        out.push("\n")
+    }
+    out.push("]")
+    out
+}
+
 // ─── Snapshot / backup ──────────────────────────────────────────────────────
 
 pub fn Store.snapshot(mut store: Store, target_path: str) -> () needs { std.sys.Fs } fails { qmd.error.Error } {
@@ -1812,7 +1916,7 @@ pub fn Store.ingest_collection(
     root: str,
     glob_pattern: str,
     opts: IngestOptions,
-) -> (u64, u64, u64) needs { std.sys.Clock, std.sys.Fs } fails { qmd.error.Error } {
+) -> (u64, u64, u64) needs { std.sys.Clock, std.sys.Env, std.sys.Fs } fails { qmd.error.Error } {
     let now: str = now_rfc3339()
     let scanned: Vec<ScannedFile> = Store.scan_directory(root, glob_pattern)?
     let active_paths: Vec<str> = Store.get_active_document_paths(mut store, collection)?
@@ -1971,7 +2075,7 @@ pub fn Store.apply_reranking(
     limit: u64,
 ) -> Vec<qmd.document.SearchResult>
 needs { std.sys.Fs, qmd.rerank.RerankEngine } {
-    let top_n: u64 = if results.len() < limit * 2u64 { results.len() } else { limit * 2u64 }
+    let top_n: u64 = if results.len() < std.u64.saturating_mul(limit, 2u64) { results.len() } else { std.u64.saturating_mul(limit, 2u64) }
     let candidates: Vec<qmd.rerank.RerankCandidate> = []
     for i in 0..top_n {
         let r: qmd.document.SearchResult = results[i].clone()
@@ -2037,7 +2141,7 @@ pub fn Store.execute_search_pipeline(
     opts: SearchOptions,
 ) -> Vec<qmd.document.SearchResult>
 needs { std.sys.Fs, qmd.embed.EmbeddingEngine, qmd.rerank.RerankEngine } {
-    let fetch_limit: u64 = limit * 3u64
+    let fetch_limit: u64 = std.u64.saturating_mul(limit, 3u64)
     let all_lists: Vec<Vec<str>> = []
     let all_weights: Vec<f64> = []
     let result_map: Map<str, qmd.document.SearchResult> = Map.new<str, qmd.document.SearchResult>()
@@ -2112,7 +2216,7 @@ pub fn Store.structured_search(
     opts: SearchOptions,
 ) -> Vec<qmd.document.SearchResult>
 needs { std.sys.Fs, std.sys.Clock, qmd.embed.EmbeddingEngine, qmd.generate.GenerationEngine, qmd.rerank.RerankEngine } {
-    let fetch_limit: u64 = limit * 3u64
+    let fetch_limit: u64 = std.u64.saturating_mul(limit, 3u64)
     let initial_fts: Vec<qmd.document.SearchResult> = match try {
         Store.search_fts(mut store, query, fetch_limit, collection)?
     } {
@@ -2137,7 +2241,7 @@ pub fn Store.search_with_queries(
     opts: SearchOptions,
 ) -> Vec<qmd.document.SearchResult>
 needs { std.sys.Fs, qmd.embed.EmbeddingEngine, qmd.rerank.RerankEngine } {
-    let fetch_limit: u64 = limit * 3u64
+    let fetch_limit: u64 = std.u64.saturating_mul(limit, 3u64)
     let initial_fts: Vec<qmd.document.SearchResult> = match try {
         Store.search_fts(mut store, query, fetch_limit, collection)?
     } {

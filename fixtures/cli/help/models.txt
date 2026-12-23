@@ -1,0 +1,15 @@
+Manage local AI model files
+
+Usage: qmd models [OPTIONS] <COMMAND>
+
+Commands:
+  setup  Check and download all preset models (embedding, reranker, LLM)
+  list   List known models and their download status
+  clean  Remove all downloaded model files from the cache
+  pull   Download a single model by name
+  help   Print this message or the help of the given subcommand(s)
+
+Options:
+      --index <INDEX>  Index name (maps to ~/.cache/qmd/<index>.sqlite)
+  -h, --help           Print help
+  -V, --version        Print version

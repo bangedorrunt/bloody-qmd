@@ -1,0 +1,8 @@
+Remove orphaned content and inactive documents, then vacuum the DB
+
+Usage: qmd cleanup [OPTIONS]
+
+Options:
+      --index <INDEX>  Index name (maps to ~/.cache/qmd/<index>.sqlite)
+  -h, --help           Print help
+  -V, --version        Print version

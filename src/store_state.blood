@@ -795,7 +795,7 @@ pub fn clear_cache(mut s: StoreState) -> u64 {
 pub fn vacuum_at(mut s: StoreState, now: str) -> u64 {
     let now_ts: std.time.Timestamp = try { std.time.parse_rfc3339(now)? } catch { std.Malformed { .. } => return 0u64 }
     let cutoff_ts: std.time.Timestamp = try { std.time.add(now_ts, std.time.seconds(-86_400))? } catch { std.Overflow { .. } => return 0u64 }
-    let cutoff: str = std.time.format_rfc3339(cutoff_ts)
+    let cutoff: str = qmd.store.format_rfc3339_seconds(cutoff_ts)
     let kept: Vec<CacheRow> = []
     let removed: u64 = 0
     let i: u64 = 0

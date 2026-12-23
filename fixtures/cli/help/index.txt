@@ -1,0 +1,13 @@
+Incrementally re-index one or all collections
+
+Usage: qmd index [OPTIONS] [NAME]
+
+Arguments:
+  [NAME]  Collection to re-index (omit for all)
+
+Options:
+      --index <INDEX>  Index name (maps to ~/.cache/qmd/<index>.sqlite)
+      --prune          Force deactivation of removed files (bypass the cliff guard) and immediately purge ALL inactive docs (ignore the 30-day buffer)
+      --force          Re-insert every document even when its content hash is unchanged, regenerating derived fields (e.g. the gist). Needed after ingest logic changes; incremental scans otherwise skip every doc
+  -h, --help           Print help
+  -V, --version        Print version

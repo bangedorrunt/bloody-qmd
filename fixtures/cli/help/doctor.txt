@@ -1,0 +1,8 @@
+Validate index health: collection paths, model pin, DB, vectors
+
+Usage: qmd doctor [OPTIONS]
+
+Options:
+      --index <INDEX>  Index name (maps to ~/.cache/qmd/<index>.sqlite)
+  -h, --help           Print help
+  -V, --version        Print version

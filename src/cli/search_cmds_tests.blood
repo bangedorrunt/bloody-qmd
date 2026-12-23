@@ -1,0 +1,323 @@
+namespace qmd.cli.search_cmds_tests
+
+priv fn env_map() -> std.sys.EnvMap fails { std.Malformed } {
+    std.sys.EnvMap.empty()
+        .set("HOME", "/home/u")?
+        .set("XDG_CONFIG_HOME", "/home/u/.config")?
+        .set("XDG_CACHE_HOME", "/home/u/.cache")?
+        .set("NO_COLOR", "1")?
+}
+
+priv fn config_all() -> qmd.collections.Config {
+    let colls: Map<str, qmd.collections.Collection> = Map.new<str, qmd.collections.Collection>()
+    colls.insert("c", qmd.collections.Collection { path: "/notes", pattern: "**/*.md", context: .None })
+    qmd.collections.Config { collections: colls }
+}
+
+priv fn open_mem() -> qmd.store.Store needs { std.sys.Fs } fails { qmd.error.Error } {
+    qmd.store.Store.open_path_with("/t.sqlite", config_all(), 0u64)?
+}
+
+priv fn insert_doc(
+    mut store: qmd.store.Store,
+    collection: str,
+    path: str,
+    title: str,
+    body: str,
+    embedding: Option<Vec<f32>>,
+) -> () needs { std.sys.Fs } fails { qmd.error.Error } {
+    let hash: str = qmd.ingest.hash_content(body)
+    qmd.store.Store.insert_content(mut store, hash, body, .None, "2026-01-01T00:00:00Z")?
+    qmd.store.Store.insert_document(mut store, qmd.store.NewDocument {
+        collection: collection.clone(),
+        path: path.clone(),
+        title: title.clone(),
+        hash: hash.clone(),
+        created_at: "2026-01-01T00:00:00Z",
+        modified_at: "2026-01-01T00:00:00Z",
+    })?
+    match embedding {
+        .Some(emb) => {
+            let chunks: Vec<qmd.store.ChunkEmbedding> = [qmd.store.ChunkEmbedding.new(0u64, emb)]
+            qmd.store.Store.replace_embeddings_for_hash(mut store, hash, chunks, "test-model", "2026-01-01T00:00:00Z")?
+        },
+        .None => (),
+    }
+}
+
+priv layer TestEmbedding(reply: Vec<f32>): qmd.embed.EmbeddingEngine {
+    fn embed_document(_text: str, _title: Option<str>) -> Vec<f32> fails { qmd.error.Error } { reply.clone() }
+    fn embed_query(_query: str) -> Vec<f32> fails { qmd.error.Error } { reply.clone() }
+}
+
+priv layer FailingEmbedding: qmd.embed.EmbeddingEngine {
+    fn embed_document(_text: str, _title: Option<str>) -> Vec<f32> fails { qmd.error.Error } {
+        fail qmd.error.Error.Model("embed failed")
+    }
+    fn embed_query(_query: str) -> Vec<f32> fails { qmd.error.Error } {
+        fail qmd.error.Error.Model("embed failed")
+    }
+}
+
+priv fn run_parsed(args: Vec<str>) -> qmd.cli.args.Parsed {
+    match qmd.cli.args.parse(args) {
+        .Run(p) => p,
+        _ => { assert false; qmd.cli.args.Parsed {} },
+    }
+}
+
+priv fn sample_result(score: f64) -> qmd.document.SearchResult {
+    qmd.document.SearchResult {
+        doc: qmd.document.Document {
+            collection: "c",
+            path: "a.md",
+            title: "Alpha",
+            hash: "abcdef123456",
+            modified_at: "2026-01-01T00:00:00Z",
+            body_len: 20u64,
+            body: .Some("# Alpha\n\nalpha beta gamma\n"),
+            gist: .None,
+            context: .None,
+        },
+        score,
+        source: .Fts,
+    }
+}
+
+test "search_cmds: pick_format precedence and pick_limit defaults" {
+    let p = run_parsed(["search", "alpha", "--json", "--md", "--csv", "--xml", "--files"])
+    assert qmd.cli.search_cmds.pick_format(p) == "json"
+    assert qmd.cli.search_cmds.pick_limit(p) == 20u64
+    let p2 = run_parsed(["search", "alpha", "--md", "--csv"])
+    assert qmd.cli.search_cmds.pick_format(p2) == "md"
+    let p3 = run_parsed(["search", "alpha", "--csv", "--xml"])
+    assert qmd.cli.search_cmds.pick_format(p3) == "csv"
+    let p4 = run_parsed(["search", "alpha", "--xml", "--files"])
+    assert qmd.cli.search_cmds.pick_format(p4) == "xml"
+    let p5 = run_parsed(["search", "alpha", "--files"])
+    assert qmd.cli.search_cmds.pick_format(p5) == "files"
+    let p6 = run_parsed(["search", "alpha"])
+    assert qmd.cli.search_cmds.pick_format(p6) == "cli"
+    assert qmd.cli.search_cmds.pick_limit(p6) == 5u64
+    let p7 = run_parsed(["search", "alpha", "-n", "3"])
+    assert qmd.cli.search_cmds.pick_limit(p7) == 3u64
+    match qmd.cli.args.parse(["search", "alpha", "-n", "nope"]) {
+        .UsageError(t) => assert t.contains("invalid value 'nope'"),
+        _ => assert false,
+    }
+    let p9 = run_parsed(["search", "alpha", "--all"])
+    assert qmd.cli.search_cmds.pick_limit(p9) == std.u64.MAX
+    let p10 = run_parsed(["search", "alpha", "--json", "-n", "7"])
+    assert qmd.cli.search_cmds.pick_limit(p10) == 7u64
+}
+
+test "search_cmds: request_from_parsed carries query, collections, limit, full, deep, min_score" {
+    let p = run_parsed(["search", "alpha beta", "--collection", "c", "--collection", "d", "-n", "4", "--full"])
+    let req = qmd.cli.search_cmds.request_from_parsed(p, true, .Some(0.5))
+    assert req.query == "alpha beta"
+    assert req.collections.len() == 2u64
+    assert req.collections[0] == "c"
+    assert req.collections[1] == "d"
+    assert req.limit == 4u64
+    assert req.full
+    assert req.deep
+    assert req.min_score == .Some(0.5)
+}
+
+test "search_cmds: print_results formats, min_score filter, and empty outputs" {
+    provide { std.sys.Stdio.Capture } {
+        let results: Vec<qmd.document.SearchResult> = [sample_result(0.9), sample_result(0.2)]
+        qmd.cli.search_cmds.print_results(results, "cli", "alpha", .None, false, false, false)?
+        let cli: str = std.sys.Stdio.Capture.stdout_text()?
+        assert cli.contains("Alpha")
+        assert cli.contains("c/a.md")
+        assert cli.contains("1.")
+        assert cli.contains("2.")
+        std.sys.Stdio.Capture.clear_stdout()
+        qmd.cli.search_cmds.print_results(results, "json", "alpha", .None, false, false, false)?
+        let json: str = std.sys.Stdio.Capture.stdout_text()?
+        assert json.starts_with("[")
+        assert json.contains("\"file\": \"c/a.md\"")
+        assert json.contains("\"title\": \"Alpha\"")
+        std.sys.Stdio.Capture.clear_stdout()
+        qmd.cli.search_cmds.print_results(results, "csv", "alpha", .None, false, false, false)?
+        let csv: str = std.sys.Stdio.Capture.stdout_text()?
+        assert csv.contains("docid,file,title,score")
+        assert csv.contains("c/a.md")
+        std.sys.Stdio.Capture.clear_stdout()
+        qmd.cli.search_cmds.print_results(results, "xml", "alpha", .None, false, false, false)?
+        let xml: str = std.sys.Stdio.Capture.stdout_text()?
+        assert xml.starts_with("<results>")
+        assert xml.contains("<file>c/a.md</file>")
+        std.sys.Stdio.Capture.clear_stdout()
+        qmd.cli.search_cmds.print_results(results, "md", "alpha", .None, false, false, false)?
+        let md: str = std.sys.Stdio.Capture.stdout_text()?
+        assert md.contains("| 1 | 90% | `c/a.md` | Alpha |")
+        std.sys.Stdio.Capture.clear_stdout()
+        qmd.cli.search_cmds.print_results(results, "files", "alpha", .None, false, false, false)?
+        let files: str = std.sys.Stdio.Capture.stdout_text()?
+        assert files == "c/a.md\nc/a.md"
+        std.sys.Stdio.Capture.clear_stdout()
+        qmd.cli.search_cmds.print_results(results, "cli", "alpha", .Some(0.5), false, false, false)?
+        let filtered: str = std.sys.Stdio.Capture.stdout_text()?
+        assert filtered.contains("1.")
+        assert !filtered.contains("2.")
+        std.sys.Stdio.Capture.clear_stdout()
+        qmd.cli.search_cmds.print_results(results, "cli", "alpha", .Some(2.0), false, false, false)?
+        let none: str = std.sys.Stdio.Capture.stdout_text()?
+        assert none == "No results.\n"
+        std.sys.Stdio.Capture.clear_stdout()
+        qmd.cli.search_cmds.print_results([], "json", "alpha", .None, false, false, false)?
+        let empty_json: str = std.sys.Stdio.Capture.stdout_text()?
+        assert empty_json == "[]\n"
+        std.sys.Stdio.Capture.clear_stdout()
+        qmd.cli.search_cmds.print_results([], "csv", "alpha", .None, false, false, false)?
+        let empty_csv: str = std.sys.Stdio.Capture.stdout_text()?
+        assert empty_csv == ""
+    }
+}
+
+test "search_cmds: search_phase FTS done, semantic fallback, and empty query" {
+    provide { std.sys.MemFs, std.sys.Stdio.Capture } {
+        let store = open_mem()?
+        defer qmd.store.Store.close(move store)
+        insert_doc(mut store, "c", "a.md", "Alpha", "alpha beta gamma", .None)?
+        let req = qmd.search_flows.SearchRequest { query: "alpha", collections: ["c"], limit: 5u64 }
+        let next = qmd.cli.search_cmds.search_phase(mut store, req, "cli", false, false)?
+        assert next is .None
+        let out: str = std.sys.Stdio.Capture.stdout_text()?
+        assert out.contains("Alpha")
+        assert out.contains("c/a.md")
+        std.sys.Stdio.Capture.clear_stdout()
+        std.sys.Stdio.Capture.clear_stderr()
+        let fallback = qmd.cli.search_cmds.search_phase(mut store, qmd.search_flows.SearchRequest { query: "zzzz", collections: ["c"], limit: 5u64 }, "cli", false, false)?
+        match fallback {
+            .Some(n) => {
+                assert n.deep
+                assert n.query == "zzzz"
+            },
+            .None => assert false,
+        }
+        let err: str = std.sys.Stdio.Capture.stderr_text()?
+        assert err.contains("note: FTS returned no results for \"zzzz\"; falling back to semantic search")
+        std.sys.Stdio.Capture.clear_stderr()
+        let invalid = qmd.cli.search_cmds.search_phase(mut store, qmd.search_flows.SearchRequest { query: "a", collections: ["c"], limit: 5u64 }, "cli", false, false)?
+        match invalid {
+            .Some(n) => assert n.deep,
+            .None => assert false,
+        }
+        let err2: str = std.sys.Stdio.Capture.stderr_text()?
+        assert err2.contains("note: query not suitable for keyword search; using semantic search")
+        let empty = try qmd.cli.search_cmds.search_phase(mut store, qmd.search_flows.SearchRequest { query: "   " }, "cli", false, false)
+        assert empty is .Err
+    }
+}
+
+test "search_cmds: search_semantic_cmd and query_cmd run with fake engines" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Stdio.Capture, qmd.cli.search_cmds_tests.TestEmbedding([1.0f32, 0.0f32]), qmd.generate.NoopGeneration, qmd.rerank.NoopRerank } {
+        let store = open_mem()?
+        defer qmd.store.Store.close(move store)
+        insert_doc(mut store, "c", "a.md", "Alpha", "alpha beta gamma", .Some([1.0f32, 0.0f32]))?
+        let req = qmd.search_flows.SearchRequest { query: "alpha", collections: ["c"], limit: 5u64, deep: true }
+        qmd.cli.search_cmds.search_semantic_cmd(mut store, req, "cli", false, false)?
+        let out: str = std.sys.Stdio.Capture.stdout_text()?
+        assert out.contains("Alpha")
+        assert out.contains("c/a.md")
+        std.sys.Stdio.Capture.clear_stdout()
+        std.sys.Stdio.Capture.clear_stderr()
+        let qreq = qmd.search_flows.SearchRequest { query: "alpha", collections: ["c"], limit: 5u64 }
+        qmd.cli.search_cmds.query_cmd(mut store, qreq, "json", false, false)?
+        let qout: str = std.sys.Stdio.Capture.stdout_text()?
+        assert qout.contains("\"file\": \"c/a.md\"")
+        assert qout.contains("\"title\": \"Alpha\"")
+    }
+}
+
+test "search_cmds: vsearch_phase validates, falls back, and vsearch_embed_cmd searches vectors" {
+    provide { std.sys.MemFs, std.sys.Stdio.Capture, qmd.cli.search_cmds_tests.TestEmbedding([1.0f32, 0.0f32]) } {
+        let store = open_mem()?
+        defer qmd.store.Store.close(move store)
+        insert_doc(mut store, "c", "a.md", "Alpha", "alpha beta gamma", .Some([1.0f32, 0.0f32]))?
+        insert_doc(mut store, "c", "b.md", "Beta", "beta delta", .Some([0.0f32, 1.0f32]))?
+        let empty = try qmd.cli.search_cmds.vsearch_phase(mut store, qmd.search_flows.SearchRequest { query: "  " }, "cli", false, false)
+        assert empty is .Err
+        let valid = qmd.cli.search_cmds.vsearch_phase(mut store, qmd.search_flows.SearchRequest { query: "alpha beta", collections: ["c"], limit: 5u64 }, "cli", false, false)?
+        match valid {
+            .Some(r) => assert r.query == "alpha beta",
+            .None => assert false,
+        }
+        let out0: str = std.sys.Stdio.Capture.stdout_text()?
+        assert out0 == ""
+        let fallback = qmd.cli.search_cmds.vsearch_phase(mut store, qmd.search_flows.SearchRequest { query: "a", collections: ["c"], limit: 5u64 }, "cli", false, false)?
+        assert fallback is .Some
+        let err: str = std.sys.Stdio.Capture.stderr_text()?
+        assert err.contains("note: query not suitable for semantic search; falling back to keyword/hybrid search")
+        std.sys.Stdio.Capture.clear_stdout()
+        std.sys.Stdio.Capture.clear_stderr()
+        qmd.cli.search_cmds.vsearch_embed_cmd(mut store, qmd.search_flows.SearchRequest { query: "alpha beta", collections: ["c"], limit: 5u64 }, "cli", false, false)?
+        let out: str = std.sys.Stdio.Capture.stdout_text()?
+        assert out.contains("Alpha")
+        assert out.contains("c/a.md")
+        std.sys.Stdio.Capture.clear_stdout()
+        qmd.cli.search_cmds.vsearch_embed_cmd(mut store, qmd.search_flows.SearchRequest { query: "alpha beta", collections: ["c"], limit: 5u64, min_score: .Some(2.0) }, "cli", false, false)?
+        let filtered: str = std.sys.Stdio.Capture.stdout_text()?
+        assert filtered == "No results.\n"
+    }
+}
+
+test "search_cmds: deep_notes covers local, missing, remote, and failures" {
+    let local = qmd.engine.EnginePlan { embed: .Local, generate: .Local, rerank: .Local }
+    let notes = qmd.cli.search_cmds.deep_notes(local, qmd.config.LlmConfig {}, .None, .None)
+    assert notes.len() == 1u64
+    assert notes[0] == "Deep search via local LLM…"
+    let failed = qmd.cli.search_cmds.deep_notes(local, qmd.config.LlmConfig {}, .Some("boom"), .Some("rerank boom"))
+    assert failed.len() == 2u64
+    assert failed[0] == "warning: could not load local LLM (boom), falling back to simple search"
+    assert failed[1] == "warning: could not load reranker (rerank boom), skipping rerank phase"
+    let missing = qmd.engine.EnginePlan { embed: .Local, generate: .None, rerank: .None }
+    let n2 = qmd.cli.search_cmds.deep_notes(missing, qmd.config.LlmConfig {}, .None, .None)
+    assert n2.len() == 1u64
+    assert n2[0] == "note: local LLM model not found (run `qmd pull` to enable deep search); falling back to simple hybrid search"
+    let remote = qmd.engine.EnginePlan { embed: .Remote, generate: .Remote, rerank: .None }
+    let n3 = qmd.cli.search_cmds.deep_notes(remote, qmd.config.LlmConfig { mode: .Remote }, .None, .None)
+    assert n3.len() == 0u64
+}
+
+test "search_cmds: embed_precheck and embed_run with fake embedding" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Env.Fixed(env_map()?), std.sys.Stdio.Capture, qmd.cli.search_cmds_tests.TestEmbedding([1.0f32, 0.0f32]) } {
+        let store = open_mem()?
+        defer qmd.store.Store.close(move store)
+        insert_doc(mut store, "c", "a.md", "Alpha", "alpha beta gamma", .None)?
+        insert_doc(mut store, "c", "b.md", "Beta", "beta delta", .None)?
+        let need = qmd.cli.search_cmds.embed_precheck(mut store, false)?
+        assert need
+        let err: str = std.sys.Stdio.Capture.stderr_text()?
+        assert err == "Loading embedding model…\n"
+        std.sys.Stdio.Capture.clear_stderr()
+        qmd.cli.search_cmds.embed_run(mut store, 0u64)?
+        let run_err: str = std.sys.Stdio.Capture.stderr_text()?
+        assert run_err == "\nEmbedded 2 documents.\n"
+        std.sys.Stdio.Capture.clear_stderr()
+        let need2 = qmd.cli.search_cmds.embed_precheck(mut store, false)?
+        assert !need2
+        let err2: str = std.sys.Stdio.Capture.stderr_text()?
+        assert err2 == "All documents already have embeddings.\n"
+        std.sys.Stdio.Capture.clear_stderr()
+        let need3 = qmd.cli.search_cmds.embed_precheck(mut store, true)?
+        assert need3
+        let err3: str = std.sys.Stdio.Capture.stderr_text()?
+        assert err3 == "Cleared 2 embeddings.\nLoading embedding model…\n"
+    }
+}
+
+test "search_cmds: embed_run reports warnings when embedding fails" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Env.Fixed(env_map()?), std.sys.Stdio.Capture, qmd.cli.search_cmds_tests.FailingEmbedding } {
+        let store = open_mem()?
+        defer qmd.store.Store.close(move store)
+        insert_doc(mut store, "c", "a.md", "Alpha", "alpha beta gamma", .None)?
+        qmd.cli.search_cmds.embed_run(mut store, 0u64)?
+        let err: str = std.sys.Stdio.Capture.stderr_text()?
+        assert err.contains("warning: embed failed for a.md: model: embed failed")
+        assert err.contains("Embedded 1 documents.")
+    }
+}

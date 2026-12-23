@@ -1,0 +1,10 @@
+Re-index all collections, optionally pulling from git first
+
+Usage: qmd update [OPTIONS]
+
+Options:
+      --index <INDEX>  Index name (maps to ~/.cache/qmd/<index>.sqlite)
+      --pull           Run `git pull` in each collection directory before re-indexing
+      --prune          Force deactivation of removed files (bypass the cliff guard) and immediately purge ALL inactive docs (ignore the 30-day buffer)
+  -h, --help           Print help
+  -V, --version        Print version

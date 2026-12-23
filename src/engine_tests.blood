@@ -1,0 +1,156 @@
+namespace qmd.engine_tests
+
+priv layer FakeTransport(reply: str): qmd.models.engine.Transport {
+    fn post_json(url: str, _bearer: Option<str>, _body: str) -> str fails { qmd.error.Error } {
+        if !url.ends_with("/embeddings") && !url.ends_with("/chat/completions") {
+            fail qmd.error.Error.Http("unexpected url: ${url}")
+        }
+        reply.clone()
+    }
+}
+
+priv layer CheckUrlTransport(expected: str, reply: str): qmd.models.engine.Transport {
+    fn post_json(url: str, _bearer: Option<str>, _body: str) -> str fails { qmd.error.Error } {
+        if url != expected {
+            fail qmd.error.Error.Http("expected ${expected}, got ${url}")
+        }
+        reply.clone()
+    }
+}
+
+test "engine: plan selects local, remote, and none" {
+    let local_cfg = qmd.config.LlmConfig { mode: .Local }
+    let remote_cfg = qmd.config.LlmConfig { mode: .Remote }
+    let embed_remote = qmd.config.LlmConfig { mode: .Local, embed_mode: .Some(.Remote) }
+    let p1 = qmd.engine.plan(local_cfg, true, true, true)
+    assert p1.embed == .Local
+    assert p1.generate == .Local
+    assert p1.rerank == .Local
+    let p2 = qmd.engine.plan(local_cfg, false, false, false)
+    assert p2.embed == .None
+    assert p2.generate == .None
+    assert p2.rerank == .None
+    let p3 = qmd.engine.plan(remote_cfg, true, true, true)
+    assert p3.embed == .Remote
+    assert p3.generate == .Remote
+    assert p3.rerank == .Local
+    let p4 = qmd.engine.plan(embed_remote, false, false, false)
+    assert p4.embed == .Remote
+    assert p4.generate == .None
+    assert p4.rerank == .None
+}
+
+test "engine: model names honor env overrides" {
+    provide { std.sys.Env.Test } {
+        assert qmd.engine.embed_model_name() == "embeddinggemma-300M-Q8_0.gguf"
+        assert qmd.engine.rerank_model_name() == "bge-reranker-v2-m3-Q4_K_M.gguf"
+        assert qmd.engine.generate_model_name() == "qmd-query-expansion-1.7B-q4_k_m.gguf"
+        std.sys.Env.Test.set("QMD_EMBED_MODEL", "custom-embed.gguf")
+        std.sys.Env.Test.set("QMD_RERANK_MODEL", "custom-rerank.gguf")
+        std.sys.Env.Test.set("QMD_GENERATE_MODEL", "custom-gen.gguf")
+        assert qmd.engine.embed_model_name() == "custom-embed.gguf"
+        assert qmd.engine.rerank_model_name() == "custom-rerank.gguf"
+        assert qmd.engine.generate_model_name() == "custom-gen.gguf"
+    }
+}
+
+test "engine: availability checks the model cache" {
+    provide { std.sys.Env.Test, std.sys.MemFs } {
+        std.sys.Env.Test.set("HOME", "/home/u")
+        std.sys.Env.Test.set("LLM_CACHE_DIR", "/models")
+        std.sys.Fs.make_dir_all("/models")?
+        assert !qmd.engine.embed_available()
+        assert !qmd.engine.rerank_available()
+        assert !qmd.engine.generate_available()
+        std.sys.Fs.write("/models/embeddinggemma-300M-Q8_0.gguf", std.bytes.of_str("x"))?
+        std.sys.Fs.write("/models/bge-reranker-v2-m3-Q4_K_M.gguf", std.bytes.of_str("x"))?
+        std.sys.Fs.write("/models/qmd-query-expansion-1.7B-q4_k_m.gguf", std.bytes.of_str("x"))?
+        assert qmd.engine.embed_available()
+        assert qmd.engine.rerank_available()
+        assert qmd.engine.generate_available()
+    }
+}
+
+test "engine: facade embedding remote uses transport and formats query/document" {
+    provide { std.tasks.Tasks.Deterministic, qmd.engine_tests.FakeTransport("{\"data\":[{\"embedding\":[0.25,0.75]}]}") } {
+        let src: qmd.engine.EmbedSource = qmd.engine.EmbedSource.Remote(qmd.models.engine.RemoteDriver.new("https://api.example/v1", .Some("k"), "m"))
+        provide { qmd.engine.FacadeEmbedding(src) } {
+            let v: Vec<f32> = qmd.embed.EmbeddingEngine.embed_query("hello")?
+            assert v.len() == 2u64
+            assert v[0] == 0.25f32
+            assert v[1] == 0.75f32
+            let d: Vec<f32> = qmd.embed.EmbeddingEngine.embed_document("body", .Some("Title"))?
+            assert d.len() == 2u64
+        }
+    }
+}
+
+test "engine: facade embedding none fails" {
+    provide { std.tasks.Tasks.Deterministic, qmd.engine.NoopTransport } {
+        provide { qmd.engine.FacadeEmbedding(qmd.engine.EmbedSource.None) } {
+            let r = try qmd.embed.EmbeddingEngine.embed_query("hello")
+            assert r is .Err
+            let r2 = try qmd.embed.EmbeddingEngine.embed_document("body", .None)
+            assert r2 is .Err
+        }
+    }
+}
+
+test "engine: facade generation remote and none" {
+    provide { std.tasks.Tasks.Deterministic, qmd.engine_tests.FakeTransport("{\"choices\":[{\"message\":{\"content\":\"lex: alpha\\nvec: alpha beta\"}}]}") } {
+        let src: qmd.engine.GenerateSource = qmd.engine.GenerateSource.Remote(qmd.models.engine.RemoteDriver.new("https://api.example/v1", .None, "m"))
+        provide { qmd.engine.FacadeGeneration(src) } {
+            let text: str = qmd.generate.GenerationEngine.generate("prompt", 16u64)?
+            assert text == "lex: alpha\nvec: alpha beta"
+            let qs: Vec<qmd.search.Query> = qmd.generate.GenerationEngine.expand_query("alpha", true)?
+            assert qs.len() == 2u64
+        }
+    }
+    provide { std.tasks.Tasks.Deterministic, qmd.engine.NoopTransport } {
+        provide { qmd.engine.FacadeGeneration(qmd.engine.GenerateSource.None) } {
+            let text: str = qmd.generate.GenerationEngine.generate("prompt", 16u64)?
+            assert text == ""
+            let qs: Vec<qmd.search.Query> = qmd.generate.GenerationEngine.expand_query("alpha", true)?
+            assert qs.len() >= 1u64
+        }
+    }
+}
+
+test "engine: facade rerank none returns empty" {
+    provide { std.tasks.Tasks.Deterministic } {
+        provide { qmd.engine.FacadeRerank(qmd.engine.RerankSource.None) } {
+            let out: Vec<qmd.rerank.Scored> = qmd.rerank.RerankEngine.rerank("q", [qmd.rerank.RerankCandidate { key: "a", text: "b" }])?
+            assert out.len() == 0u64
+        }
+    }
+}
+
+test "engine: noop transport fails" {
+    provide { qmd.engine.NoopTransport } {
+        let r = try qmd.models.engine.Transport.post_json("https://x", .None, "{}")
+        assert r is .Err
+    }
+}
+
+test "engine: build sources for none, remote, and missing local" {
+    provide { std.sys.Env.Test, std.sys.MemFs, std.sys.Process.Test } {
+        std.sys.Env.Test.set("HOME", "/home/u")
+        std.sys.Env.Test.set("LLM_CACHE_DIR", "/models")
+        let cfg = qmd.config.LlmConfig { mode: .Local }
+        let plan_none = qmd.engine.EnginePlan { embed: .None, generate: .None, rerank: .None }
+        let e0: qmd.engine.EmbedSource = qmd.engine.build_embed_source(plan_none, cfg)?
+        assert e0 is qmd.engine.EmbedSource.None
+        let g0: qmd.engine.GenerateSource = qmd.engine.build_generate_source(plan_none, cfg)?
+        assert g0 is qmd.engine.GenerateSource.None
+        let r0: qmd.engine.RerankSource = qmd.engine.build_rerank_source(plan_none)?
+        assert r0 is qmd.engine.RerankSource.None
+        let plan_remote = qmd.engine.EnginePlan { embed: .Remote, generate: .Remote, rerank: .None }
+        let e1: qmd.engine.EmbedSource = qmd.engine.build_embed_source(plan_remote, cfg)?
+        assert e1 is qmd.engine.EmbedSource.Remote(_)
+        let g1: qmd.engine.GenerateSource = qmd.engine.build_generate_source(plan_remote, cfg)?
+        assert g1 is qmd.engine.GenerateSource.Remote(_)
+        let plan_local = qmd.engine.EnginePlan { embed: .Local, generate: .None, rerank: .None }
+        let r = try qmd.engine.build_embed_source(plan_local, cfg)
+        assert r is .Err
+    }
+}

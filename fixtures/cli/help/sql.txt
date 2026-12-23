@@ -1,0 +1,11 @@
+Execute a raw SQL query against the index database
+
+Usage: qmd sql [OPTIONS] <QUERY>
+
+Arguments:
+  <QUERY>  SQL query to execute
+
+Options:
+      --index <INDEX>  Index name (maps to ~/.cache/qmd/<index>.sqlite)
+  -h, --help           Print help
+  -V, --version        Print version

@@ -1,0 +1,108 @@
+namespace qmd.cli.real_model_tests
+
+// Gated end-to-end CLI tests with the cached GGUF models (QMD_PARITY_REAL=1).
+// Build ./qmd first (`blood build`). The test returns early when the models are
+// not cached under LLM_CACHE_DIR or ~/.cache/qmd/models.
+
+priv fn exit_code(out: std.sys.Output) -> i32 {
+    match out.status {
+        .Code { code } => code.to_i32(),
+        .Signal { .. } => -1i32,
+        .Unknown => -1i32,
+    }
+}
+
+priv fn run_bin(
+    program: str,
+    args: Vec<str>,
+    env: Vec<str>,
+) -> std.sys.Output needs { std.sys.Process } fails { std.sys.IoError } {
+    let argv: Vec<str> = [program.clone()]
+    for a in args {
+        argv.push(a.clone())
+    }
+    let cmd = std.sys.argv_command(argv)
+    cmd.env = .Some(env.clone())
+    cmd.stdout = std.sys.Stream.Capture
+    cmd.stderr = std.sys.Stream.Capture
+    std.sys.Process.run_status(cmd)?
+}
+
+priv fn run_ok(
+    label: str,
+    program: str,
+    args: Vec<str>,
+    env: Vec<str>,
+) -> std.sys.Output needs { std.sys.Process } fails { std.sys.IoError, qmd.error.Error } {
+    let out: std.sys.Output = run_bin(program, args, env)?
+    let code: i32 = exit_code(out)
+    if code != 0i32 {
+        fail qmd.error.Error.Context("${label} exited ${code}\nstdout:\n${out.stdout}\nstderr:\n${out.stderr}")
+    }
+    out
+}
+
+test "cli real models: embed, status, vsearch, search, deep and query (QMD_PARITY_REAL=1)" {
+    provide { std.sys.Host } {
+        let gate: Option<str> = std.sys.Env.var("QMD_PARITY_REAL")
+        if gate == .Some("1") {
+            let home: str = std.sys.Env.var("HOME") ?? "/tmp"
+            let models: str = std.sys.Env.var("LLM_CACHE_DIR") ?? "${home}/.cache/qmd/models"
+            let embed_model: str = "${models}/embeddinggemma-300M-Q8_0.gguf"
+            let rerank_model: str = "${models}/bge-reranker-v2-m3-Q4_K_M.gguf"
+            let gen_model: str = "${models}/qmd-query-expansion-1.7B-q4_k_m.gguf"
+            let have_embed: bool = std.sys.Fs.exists(embed_model)?
+            let have_rerank: bool = std.sys.Fs.exists(rerank_model)?
+            let have_gen: bool = std.sys.Fs.exists(gen_model)?
+            if have_embed && have_rerank && have_gen {
+                let blood_bin: str = std.sys.Env.var("QMD_BLOOD_BIN") ?? "./qmd"
+                let tmp = std.r#test.TempDir.with_prefix("qmd-real")?
+                defer std.r#test.TempDir.close_quiet(move tmp)
+                let base: str = tmp.path()
+                let notes: str = "${base}/notes"
+                std.sys.Fs.make_dir_all("${notes}/sub")?
+                std.sys.write_text("${notes}/a.md", "# Alpha\n\nalpha beta gamma\n")?
+                std.sys.write_text("${notes}/sub/b.md", "# Beta\n\nbeta delta\n")?
+                let xdg: str = "${base}/xdg"
+                std.sys.Fs.make_dir_all("${xdg}/config")?
+                std.sys.Fs.make_dir_all("${xdg}/cache")?
+                let path_env: str = std.sys.Env.var("PATH") ?? "/usr/bin:/bin"
+                let tmpdir: str = std.sys.Env.var("TMPDIR") ?? "/tmp"
+                let env: Vec<str> = [
+                    "HOME=${base}/home",
+                    "XDG_CONFIG_HOME=${xdg}/config",
+                    "XDG_CACHE_HOME=${xdg}/cache",
+                    "LLM_CACHE_DIR=${models}",
+                    "NO_COLOR=1",
+                    "PATH=${path_env}",
+                    "TMPDIR=${tmpdir}",
+                ]
+                let added: std.sys.Output = run_ok("collection add", blood_bin, ["collection", "add", notes, "--name", "c", "--mask", "**/*.md"], env)?
+                assert added.stderr.contains("2 added")
+                let embedded: std.sys.Output = run_ok("embed", blood_bin, ["embed"], env)?
+                assert embedded.stderr.contains("Embedded 2 documents.")
+                let status: std.sys.Output = run_ok("status", blood_bin, ["status"], env)?
+                assert status.stdout.contains("Unembedded : 0")
+                assert status.stdout.contains("Vectors DB : yes")
+                let vsearch: std.sys.Output = run_ok("vsearch", blood_bin, ["vsearch", "alpha"], env)?
+                assert vsearch.stdout.contains("c/a.md")
+                assert vsearch.stdout.contains("Alpha")
+                let vjson: std.sys.Output = run_ok("vsearch json", blood_bin, ["vsearch", "alpha", "--json"], env)?
+                assert vjson.stdout.contains("\"file\": \"c/a.md\"")
+                let search: std.sys.Output = run_ok("search", blood_bin, ["search", "alpha", "--files"], env)?
+                assert search.stdout.contains("c/a.md")
+                let deep: std.sys.Output = run_ok("search deep", blood_bin, ["search", "alpha", "--deep", "--files"], env)?
+                assert deep.stdout.contains("c/a.md")
+                let query: std.sys.Output = run_ok("query", blood_bin, ["query", "alpha", "--files"], env)?
+                assert query.stdout.contains("c/a.md")
+                let forced: std.sys.Output = run_ok("embed force", blood_bin, ["embed", "--force"], env)?
+                assert forced.stderr.contains("Cleared 2 embeddings.")
+                assert forced.stderr.contains("Embedded 2 documents.")
+            } else {
+                assert !(have_embed && have_rerank && have_gen)
+            }
+        } else {
+            assert gate != .Some("1")
+        }
+    }
+}

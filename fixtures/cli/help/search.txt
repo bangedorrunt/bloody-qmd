@@ -1,0 +1,24 @@
+Full-text BM25 search
+
+Usage: qmd search [OPTIONS] <QUERY>
+
+Arguments:
+  <QUERY>  Search query
+
+Options:
+  -c, --collection <COLLECTION>  Limit to specific collections (can be repeated: -c notes -c docs)
+      --index <INDEX>            Index name (maps to ~/.cache/qmd/<index>.sqlite)
+  -n, --n <N>                    Number of results (default: 5, or 20 with --json/--files)
+      --all                      Return all results without a limit
+      --full                     Show full document content in results
+      --line-numbers             Add line numbers to output
+      --min-score <MIN_SCORE>    Minimum score threshold (0.0–1.0)
+      --deep                     Use LLM query expansion + vector search (hybrid deep search)
+      --json                     Output as JSON
+      --md                       Output as Markdown
+      --csv                      Output as CSV
+      --xml                      Output as XML
+      --files                    Output file paths only (docid,score,filepath,context)
+      --explain                  Show score traces (explain results)
+  -h, --help                     Print help
+  -V, --version                  Print version

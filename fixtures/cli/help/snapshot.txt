@@ -1,0 +1,11 @@
+Export a checkpointed SQLite snapshot for consumer hosts. See ADR-0004 §5 for the multi-host topology
+
+Usage: qmd snapshot [OPTIONS] [PATH]
+
+Arguments:
+  [PATH]  Target path (default: ~/.cache/qmd/index.shared.sqlite)
+
+Options:
+      --index <INDEX>  Index name (maps to ~/.cache/qmd/<index>.sqlite)
+  -h, --help           Print help
+  -V, --version        Print version

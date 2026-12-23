@@ -1,0 +1,13 @@
+Add a directory as a new collection
+
+Usage: qmd collection add [OPTIONS] [PATH]
+
+Arguments:
+  [PATH]  Path to directory or file (default: current directory)
+
+Options:
+      --index <INDEX>  Index name (maps to ~/.cache/qmd/<index>.sqlite)
+      --name <NAME>    Collection name (defaults to directory name)
+      --mask <MASK>    Glob pattern for files to include [default: **/*.md]
+  -h, --help           Print help
+  -V, --version        Print version

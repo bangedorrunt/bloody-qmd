@@ -1,8 +1,7 @@
 namespace qmd.models.manager
 
 // Local GGUF model file management, ported from `qmd/src/models/manager.rs`.
-// Downloading is left to the inference/CLI phase; the pure URL builder and
-// cache operations are here.
+// Downloads stream over `http.Client` to a `.tmp` sibling and rename into place.
 
 /// Known AI model files with their Hugging Face repositories.
 pub const MODEL_LIST: [(str, str); 3] = [
@@ -82,6 +81,105 @@ pub fn ModelManager.clean(m: ModelManager) -> u64 needs { std.sys.Fs } fails { q
         }
     }
     count
+}
+
+priv fn replace_extension(path: str, ext: str) -> str {
+    let slash: i64 = -1i64
+    let dot: i64 = -1i64
+    let i: u64 = 0u64
+    while i < path.len() {
+        let b: u8 = path.byte(i)
+        if b == 0x2fu8 {
+            slash = i.to_i64()
+            dot = -1i64
+        } else if b == 0x2eu8 && i.to_i64() > slash {
+            dot = i.to_i64()
+        }
+        i += 1u64
+    }
+    if dot >= 0i64 {
+        let base: str = path[0..dot.to_u64()].clone()
+        "${base}.${ext}"
+    } else {
+        "${path}.${ext}"
+    }
+}
+
+priv fn repo_for(model_name: str) -> Option<str> {
+    for i in 0..MODEL_LIST.len() {
+        if MODEL_LIST[i].0 == model_name {
+            return .Some(MODEL_LIST[i].1.clone())
+        }
+    }
+    .None
+}
+
+priv fn download_from_url(url: str, dest: str) -> () needs { std.sys.Fs, http.Client } fails { qmd.error.Error } {
+    let req: http.ClientRequest = http.ClientRequest.get(url)
+    let opened: http.OpenedResponse = try { http.Client.open(req)? } catch {
+        err => fail qmd.error.Error.Http(qmd.models.engine.client_error_text(err)),
+    }
+    let (status, _headers, body) = http.OpenedResponse.into_parts(opened)
+    defer http.Client.close_body_quiet(move body)
+    if status < 200u16 || status >= 300u16 {
+        fail qmd.error.Error.Http("HTTP status ${status} for ${url}")
+    }
+    let temp_path: str = replace_extension(dest, "tmp")
+    let fd: std.os.Fd = try { std.sys.Fs.open(temp_path, std.sys.OpenHow.Truncate)? } catch {
+        err => fail qmd.error.Error.Io("failed to create ${temp_path}"),
+    }
+    defer std.sys.Fs.close_quiet(move fd)
+    loop {
+        let chunk: http.ClientBodyChunk = try { http.Client.read_body(mut body, 65536u64)? } catch {
+            err => fail qmd.error.Error.Http(qmd.models.engine.client_error_text(err)),
+        }
+        if chunk.data.len() > 0u64 {
+            try { std.sys.Fs.write_all(fd, chunk.data)? } catch {
+                err => fail qmd.error.Error.Io("failed to write ${temp_path}"),
+            }
+        }
+        if chunk.done {
+            break
+        }
+    }
+    try { std.sys.Fs.rename(temp_path, dest)? } catch {
+        err => fail qmd.error.Error.Io("failed to rename ${temp_path} to ${dest}"),
+    }
+}
+
+/// Download a model file from the mirror list, streaming to a temp file.
+pub fn ModelManager.download_model(
+    m: ModelManager,
+    model_name: str,
+) -> str needs { std.sys.Fs, std.sys.Stdio, http.Client } fails { qmd.error.Error } {
+    let model_path: str = m.get_model_path(model_name)
+    if m.model_exists(model_name) {
+        return model_path
+    }
+    let repo: str = match repo_for(model_name) {
+        .Some(r) => r,
+        .None => fail qmd.error.Error.Context("unknown model: ${model_name}"),
+    }
+    try { std.sys.Fs.make_dir_all(m.cache_dir)? } catch {
+        err => fail qmd.error.Error.Io("failed to create ${m.cache_dir}"),
+    }
+    let last_error: Option<qmd.error.Error> = .None
+    for mirror in MIRROR_PRIORITY {
+        let url: str = download_url(mirror, repo, model_name)
+        match try { download_from_url(url, model_path)? } {
+            .Ok(_) => return model_path,
+            .Err(e) => {
+                let msg: str = qmd.error.Error.message(e)
+                let line: str = "  mirror ${mirror} failed: ${msg}\n"
+                let _ = std.sys.Stdio.write_err_bytes(std.bytes.of_str(line)) ?? ()
+                last_error = .Some(e)
+            },
+        }
+    }
+    match last_error {
+        .Some(e) => fail e,
+        .None => fail qmd.error.Error.Http("all mirrors failed"),
+    }
 }
 
 /// Default manager, falling back to `/tmp/qmd_models/models` when the cache path fails.

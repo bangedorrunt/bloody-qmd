@@ -1,0 +1,83 @@
+namespace qmd.cli.models_cmds
+
+// `qmd pull` and `qmd models` commands, ported from `qmd-cli/src/main.rs`.
+// They run before Store initialization and only need Env/Fs/Stdio/http.Client.
+
+pub fn cmd_pull(refresh: bool) -> () needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, http.Client } fails { qmd.error.Error } {
+    let manager: qmd.models.manager.ModelManager = qmd.models.manager.ModelManager.new()?
+    qmd.cli.commands.errln("Checking models in ${manager.models_dir()}…")?
+    let models: Vec<(str, str, bool)> = manager.list_models()
+    let any_downloaded: bool = false
+    for item in models {
+        let (name, repo, exists) = item
+        if exists && !refresh {
+            qmd.cli.commands.errln("  ok   ${name}")?
+        } else {
+            qmd.cli.commands.errln("  dl   ${name}  (${repo})")?
+            let _ = manager.download_model(name)?
+            any_downloaded = true
+            qmd.cli.commands.errln("  done ${name}")?
+        }
+    }
+    if any_downloaded {
+        qmd.cli.commands.errln("All models ready.")?
+    } else {
+        qmd.cli.commands.errln("All models already present.")?
+    }
+}
+
+pub fn cmd_models_setup() -> () needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, http.Client } fails { qmd.error.Error } {
+    let manager: qmd.models.manager.ModelManager = qmd.models.manager.ModelManager.new()?
+    qmd.cli.commands.errln("Checking models in ${manager.models_dir()}…")?
+    let models: Vec<(str, str, bool)> = manager.list_models()
+    let any_downloaded: bool = false
+    for item in models {
+        let (name, repo, exists) = item
+        if exists {
+            qmd.cli.commands.errln("  ok   ${name}")?
+        } else {
+            qmd.cli.commands.errln("  dl   ${name}  (${repo})")?
+            let _ = manager.download_model(name)?
+            any_downloaded = true
+            qmd.cli.commands.errln("  done ${name}")?
+        }
+    }
+    if any_downloaded {
+        qmd.cli.commands.errln("All models ready.")?
+    } else {
+        qmd.cli.commands.errln("All models already present.")?
+    }
+}
+
+pub fn cmd_models_list() -> () needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } fails { qmd.error.Error } {
+    let manager: qmd.models.manager.ModelManager = qmd.models.manager.ModelManager.new()?
+    let models: Vec<(str, str, bool)> = manager.list_models()
+    qmd.cli.commands.errln("${qmd.cli.commands.pad_right("FILE", 45u64)} ${qmd.cli.commands.pad_right("STATUS", 8u64)} REPO")?
+    let dashes: str = ""
+    for _ in 0..80u64 {
+        dashes.push("-")
+    }
+    qmd.cli.commands.errln(dashes)?
+    for item in models {
+        let (name, repo, exists) = item
+        let status: str = if exists { "ok" } else { "missing" }
+        qmd.cli.commands.errln("${qmd.cli.commands.pad_right(name, 45u64)} ${qmd.cli.commands.pad_right(status, 8u64)} ${repo}")?
+    }
+}
+
+pub fn cmd_models_clean() -> () needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } fails { qmd.error.Error } {
+    let manager: qmd.models.manager.ModelManager = qmd.models.manager.ModelManager.new()?
+    let count: u64 = manager.clean()?
+    if count == 0u64 {
+        qmd.cli.commands.errln("No models to remove.")?
+    } else {
+        qmd.cli.commands.errln("Removed ${count} model file(s).")?
+    }
+}
+
+pub fn cmd_models_pull(name: str) -> () needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, http.Client } fails { qmd.error.Error } {
+    let manager: qmd.models.manager.ModelManager = qmd.models.manager.ModelManager.new()?
+    qmd.cli.commands.errln("Downloading ${name}…")?
+    let path: str = manager.download_model(name)?
+    qmd.cli.commands.errln("Saved to ${path}")?
+}

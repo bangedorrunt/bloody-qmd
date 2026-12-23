@@ -1,0 +1,12 @@
+Add a context description for a path. Usage: `qmd context add [path] "description"` If path is omitted, the current directory is used
+
+Usage: qmd context add [OPTIONS] <ARG1> [ARG2]
+
+Arguments:
+  <ARG1>  Path or description text (if only one arg given, treated as description for cwd)
+  [ARG2]  Description text (if arg1 is a path)
+
+Options:
+      --index <INDEX>  Index name (maps to ~/.cache/qmd/<index>.sqlite)
+  -h, --help           Print help
+  -V, --version        Print version

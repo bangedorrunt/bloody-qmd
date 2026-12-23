@@ -1,0 +1,17 @@
+Manage collections (add / list / remove / rename)
+
+Usage: qmd collection [OPTIONS] <COMMAND>
+
+Commands:
+  add     Add a directory as a new collection
+  list    List all indexed collections
+  remove  Remove a collection (alias: rm)
+  rm      Remove a collection (alias for remove)
+  rename  Rename a collection (alias: mv)
+  mv      Rename a collection (alias for rename)
+  help    Print this message or the help of the given subcommand(s)
+
+Options:
+      --index <INDEX>  Index name (maps to ~/.cache/qmd/<index>.sqlite)
+  -h, --help           Print help
+  -V, --version        Print version

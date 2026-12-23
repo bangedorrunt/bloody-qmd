@@ -1,0 +1,8 @@
+Start the MCP server (alias for `mcp`)
+
+Usage: qmd serve [OPTIONS]
+
+Options:
+      --index <INDEX>  Index name (maps to ~/.cache/qmd/<index>.sqlite)
+  -h, --help           Print help
+  -V, --version        Print version

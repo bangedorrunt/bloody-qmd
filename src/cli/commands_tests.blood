@@ -1,0 +1,232 @@
+namespace qmd.cli.commands_tests
+
+priv fn env_map() -> std.sys.EnvMap fails { std.Malformed } {
+    std.sys.EnvMap.empty()
+        .set("HOME", "/home/u")?
+        .set("XDG_CONFIG_HOME", "/home/u/.config")?
+        .set("XDG_CACHE_HOME", "/home/u/.cache")?
+        .set("LLM_CACHE_DIR", "/home/u/.cache/qmd/models")?
+        .set("NO_COLOR", "1")?
+}
+
+priv fn open_store() -> qmd.store.Store needs { std.sys.Env, std.sys.Fs } fails { qmd.error.Error } {
+    qmd.store.Store.with_index("index")?
+}
+
+priv fn seed_notes() -> () needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.make_dir_all("/notes/sub")?
+    std.sys.Fs.write("/notes/a.md", std.bytes.of_str("# Alpha\n\nalpha beta gamma\n"))?
+    std.sys.Fs.write("/notes/sub/b.md", std.bytes.of_str("# Beta\n\nbeta delta\n"))?
+}
+
+test "commands: add, collections, ls, status, and get" {
+    provide { std.sys.MemFs, std.sys.Env.Fixed(env_map()?), std.sys.Stdio.Capture, std.sys.Clock.Fixed } {
+        seed_notes()?
+        let store = open_store()?
+        defer qmd.store.Store.close(move store)
+        qmd.cli.commands.cmd_add(mut store, .Some("/notes"), .Some("c"), "**/*.md")?
+        let out1: str = std.sys.Stdio.Capture.stdout_text()?
+        let err1: str = std.sys.Stdio.Capture.stderr_text()?
+        assert out1 == ""
+        assert err1 == "Adding 'c' → /notes  (**/*.md)\nDone. 2 added  0 updated  0 removed\n"
+        std.sys.Stdio.Capture.clear_stdout()
+        std.sys.Stdio.Capture.clear_stderr()
+        qmd.cli.commands.cmd_collections(mut store)?
+        let cols: str = std.sys.Stdio.Capture.stdout_text()?
+        assert cols.contains("Collections (1):")
+        assert cols.contains("c (qmd://c/)")
+        assert cols.contains("Files:    2")
+        std.sys.Stdio.Capture.clear_stdout()
+        qmd.cli.commands.cmd_ls(mut store, .Some("c"))?
+        let ls: str = std.sys.Stdio.Capture.stdout_text()?
+        assert ls.contains("qmd://c//a.md")
+        assert ls.contains("qmd://c//sub/b.md")
+        std.sys.Stdio.Capture.clear_stdout()
+        qmd.cli.commands.cmd_status(mut store)?
+        let status: str = std.sys.Stdio.Capture.stdout_text()?
+        assert status.contains("Status: needs attention")
+        assert status.contains("Documents  : 2")
+        assert status.contains("Unembedded : 2")
+        assert status.contains("Vectors DB : no")
+        std.sys.Stdio.Capture.clear_stdout()
+        qmd.cli.commands.cmd_get(mut store, "c/a.md", false, .None, .None, false, "cli")?
+        let got: str = std.sys.Stdio.Capture.stdout_text()?
+        assert got.contains("Alpha")
+        assert got.contains("alpha beta gamma")
+        std.sys.Stdio.Capture.clear_stdout()
+        qmd.cli.commands.cmd_get(mut store, "c/a.md", true, .None, .None, true, "cli")?
+        let numbered: str = std.sys.Stdio.Capture.stdout_text()?
+        assert numbered.contains("     1  # Alpha")
+        assert numbered.contains("     3  alpha beta gamma")
+    }
+}
+
+test "commands: get line ranges and fuzzy docid" {
+    provide { std.sys.MemFs, std.sys.Env.Fixed(env_map()?), std.sys.Stdio.Capture, std.sys.Clock.Fixed } {
+        seed_notes()?
+        let store = open_store()?
+        defer qmd.store.Store.close(move store)
+        qmd.cli.commands.cmd_add(mut store, .Some("/notes"), .Some("c"), "**/*.md")?
+        std.sys.Stdio.Capture.clear_stdout()
+        std.sys.Stdio.Capture.clear_stderr()
+        qmd.cli.commands.cmd_get(mut store, "c/a.md:2", false, .Some(2u64), .None, false, "cli")?
+        let sliced: str = std.sys.Stdio.Capture.stdout_text()?
+        assert sliced.contains("alpha beta gamma")
+        assert !sliced.contains("# Alpha")
+        std.sys.Stdio.Capture.clear_stdout()
+        qmd.cli.commands.cmd_get(mut store, "c/a.md", false, .Some(1u64), .Some(1u64), false, "cli")?
+        let first: str = std.sys.Stdio.Capture.stdout_text()?
+        assert first.contains("# Alpha")
+        assert !first.contains("alpha beta gamma")
+        std.sys.Stdio.Capture.clear_stdout()
+        qmd.cli.commands.cmd_get(mut store, "a.md", false, .None, .None, false, "cli")?
+        let fuzzy: str = std.sys.Stdio.Capture.stdout_text()?
+        assert fuzzy.contains("Alpha")
+    }
+}
+
+test "commands: multi-get glob and comma list" {
+    provide { std.sys.MemFs, std.sys.Env.Fixed(env_map()?), std.sys.Stdio.Capture, std.sys.Clock.Fixed } {
+        seed_notes()?
+        let store = open_store()?
+        defer qmd.store.Store.close(move store)
+        qmd.cli.commands.cmd_add(mut store, .Some("/notes"), .Some("c"), "**/*.md")?
+        std.sys.Stdio.Capture.clear_stdout()
+        std.sys.Stdio.Capture.clear_stderr()
+        qmd.cli.commands.cmd_multi_get(mut store, "*.md", 10240u64, .None, "cli")?
+        let globbed: str = std.sys.Stdio.Capture.stdout_text()?
+        assert globbed.contains("Alpha")
+        assert globbed.contains("Beta")
+        std.sys.Stdio.Capture.clear_stdout()
+        qmd.cli.commands.cmd_multi_get(mut store, "a.md,b.md", 10240u64, .Some(1u64), "cli")?
+        let listed: str = std.sys.Stdio.Capture.stdout_text()?
+        assert listed.contains("# Alpha")
+        assert listed.contains("# Beta")
+        assert !listed.contains("alpha beta gamma")
+        std.sys.Stdio.Capture.clear_stdout()
+        qmd.cli.commands.cmd_multi_get(mut store, "c/nope*.md", 10240u64, .None, "cli")?
+        let none: str = std.sys.Stdio.Capture.stdout_text()?
+        assert none == "No documents matched 'c/nope*.md'.\n"
+    }
+}
+
+test "commands: context add, list, check, and remove" {
+    provide { std.sys.MemFs, std.sys.Env.Fixed(env_map()?), std.sys.Stdio.Capture, std.sys.Clock.Fixed } {
+        seed_notes()?
+        let store = open_store()?
+        defer qmd.store.Store.close(move store)
+        qmd.cli.commands.cmd_add(mut store, .Some("/notes"), .Some("c"), "**/*.md")?
+        std.sys.Stdio.Capture.clear_stdout()
+        std.sys.Stdio.Capture.clear_stderr()
+        qmd.cli.commands.cmd_context_check(mut store)?
+        let check1: str = std.sys.Stdio.Capture.stdout_text()?
+        assert check1.contains("Warning: Collections without any context:")
+        assert check1.contains("Suggestion: qmd context add qmd://c/ \"Description of c\"")
+        std.sys.Stdio.Capture.clear_stdout()
+        qmd.cli.commands.cmd_context_add(mut store, "c", .Some("Docs context"))?
+        let added: str = std.sys.Stdio.Capture.stdout_text()?
+        assert added == "Context added for 'c/'.\n"
+        std.sys.Stdio.Capture.clear_stdout()
+        qmd.cli.commands.cmd_context_list(mut store)?
+        let listed: str = std.sys.Stdio.Capture.stdout_text()?
+        assert listed.contains("c\n/\n    Docs context")
+        std.sys.Stdio.Capture.clear_stdout()
+        qmd.cli.commands.cmd_context_check(mut store)?
+        let check2: str = std.sys.Stdio.Capture.stdout_text()?
+        assert check2 == "All collections have context configured.\n"
+        std.sys.Stdio.Capture.clear_stdout()
+        qmd.cli.commands.cmd_context_remove(mut store, "c")?
+        let removed: str = std.sys.Stdio.Capture.stdout_text()?
+        assert removed == "Context removed.\n"
+    }
+}
+
+test "commands: rename, remove prompt, cleanup, and snapshot" {
+    provide { std.sys.MemFs, std.sys.Env.Fixed(env_map()?), std.sys.Stdio.Capture, std.sys.Clock.Fixed } {
+        seed_notes()?
+        let store = open_store()?
+        defer qmd.store.Store.close(move store)
+        qmd.cli.commands.cmd_add(mut store, .Some("/notes"), .Some("c"), "**/*.md")?
+        std.sys.Stdio.Capture.clear_stdout()
+        std.sys.Stdio.Capture.clear_stderr()
+        qmd.cli.commands.cmd_rename(mut store, "c", "d")?
+        let renamed: str = std.sys.Stdio.Capture.stdout_text()?
+        assert renamed == "Renamed 'c' → 'd'.\n"
+        std.sys.Stdio.Capture.clear_stdout()
+        std.sys.Stdio.Capture.feed_text("n\n")
+        qmd.cli.commands.cmd_remove(mut store, "d", false)?
+        let aborted: str = std.sys.Stdio.Capture.stdout_text()?
+        assert aborted == "Aborted.\n"
+        let prompt: str = std.sys.Stdio.Capture.stderr_text()?
+        assert prompt == "Remove collection 'd'? This cannot be undone. [y/N] "
+        std.sys.Stdio.Capture.clear_stdout()
+        std.sys.Stdio.Capture.clear_stderr()
+        qmd.cli.commands.cmd_remove(mut store, "d", true)?
+        let removed: str = std.sys.Stdio.Capture.stdout_text()?
+        assert removed == "Removed collection 'd': 2 documents, 2 content entries.\n"
+        std.sys.Stdio.Capture.clear_stdout()
+        qmd.cli.commands.cmd_cleanup(mut store)?
+        let cleaned: str = std.sys.Stdio.Capture.stdout_text()?
+        assert cleaned.contains("Cleanup: cleaned 0 content, 0 vectors, 0 inactive docs.")
+        std.sys.Stdio.Capture.clear_stdout()
+        std.sys.Stdio.Capture.clear_stderr()
+        qmd.cli.commands.cmd_snapshot(mut store, .Some("/snap.sqlite"))?
+        let snap_err: str = std.sys.Stdio.Capture.stderr_text()?
+        assert snap_err.contains("Snapshot written: /snap.sqlite")
+        assert snap_err.contains("integrity check passed.")
+        assert std.sys.Fs.exists("/snap.sqlite")?
+    }
+}
+
+test "commands: sql pretty JSON and empty result" {
+    provide { std.sys.MemFs, std.sys.Env.Fixed(env_map()?), std.sys.Stdio.Capture, std.sys.Clock.Fixed } {
+        seed_notes()?
+        let store = open_store()?
+        defer qmd.store.Store.close(move store)
+        qmd.cli.commands.cmd_add(mut store, .Some("/notes"), .Some("c"), "**/*.md")?
+        std.sys.Stdio.Capture.clear_stdout()
+        std.sys.Stdio.Capture.clear_stderr()
+        qmd.cli.commands.cmd_sql(mut store, "SELECT 1 AS x, 'hi' AS y")?
+        let out: str = std.sys.Stdio.Capture.stdout_text()?
+        assert out == "[\n  {\n    \"x\": 1,\n    \"y\": \"hi\"\n  }\n]\n"
+        std.sys.Stdio.Capture.clear_stdout()
+        qmd.cli.commands.cmd_sql(mut store, "SELECT 1 AS x WHERE 0")?
+        let empty: str = std.sys.Stdio.Capture.stdout_text()?
+        assert empty == "No results.\n"
+    }
+}
+
+test "commands: reindex reports totals and doctor reports missing model" {
+    provide { std.sys.MemFs, std.sys.Env.Fixed(env_map()?), std.sys.Stdio.Capture, std.sys.Clock.Fixed, std.sys.Process.Test } {
+        seed_notes()?
+        let store = open_store()?
+        defer qmd.store.Store.close(move store)
+        qmd.cli.commands.cmd_add(mut store, .Some("/notes"), .Some("c"), "**/*.md")?
+        std.sys.Stdio.Capture.clear_stdout()
+        std.sys.Stdio.Capture.clear_stderr()
+        qmd.cli.commands.cmd_reindex(mut store, .None, false, false, false)?
+        let err: str = std.sys.Stdio.Capture.stderr_text()?
+        assert err.contains("Indexing 'c'… +0 ~0 -0")
+        assert err.contains("Total: +0 ~0 -0")
+        std.sys.Stdio.Capture.clear_stdout()
+        std.sys.Stdio.Capture.clear_stderr()
+        let r = try qmd.cli.commands.cmd_doctor(mut store)
+        assert r is .Err
+        let doc_out: str = std.sys.Stdio.Capture.stdout_text()?
+        assert doc_out.contains("qmd doctor")
+        assert doc_out.contains("embed   : embeddinggemma-300M-Q8_0.gguf [FAIL missing]")
+        assert doc_out.contains("[warn] model pin: not declared")
+    }
+}
+
+test "commands: add rejects missing path and invalid name" {
+    provide { std.sys.MemFs, std.sys.Env.Fixed(env_map()?), std.sys.Stdio.Capture, std.sys.Clock.Fixed } {
+        let store = open_store()?
+        defer qmd.store.Store.close(move store)
+        let r1 = try qmd.cli.commands.cmd_add(mut store, .Some("/nope"), .Some("c"), "**/*.md")
+        assert r1 is .Err
+        seed_notes()?
+        let r2 = try qmd.cli.commands.cmd_add(mut store, .Some("/notes"), .Some("bad name"), "**/*.md")
+        assert r2 is .Err
+    }
+}

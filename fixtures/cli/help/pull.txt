@@ -1,0 +1,9 @@
+Download AI models for embed/rerank/generation
+
+Usage: qmd pull [OPTIONS]
+
+Options:
+      --index <INDEX>  Index name (maps to ~/.cache/qmd/<index>.sqlite)
+      --refresh        Refresh already-cached models
+  -h, --help           Print help
+  -V, --version        Print version

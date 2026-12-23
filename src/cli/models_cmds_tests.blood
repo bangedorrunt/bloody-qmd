@@ -1,0 +1,144 @@
+namespace qmd.cli.models_cmds_tests
+
+priv fn env_map() -> std.sys.EnvMap fails { std.Malformed } {
+    std.sys.EnvMap.empty()
+        .set("HOME", "/home/u")?
+        .set("XDG_CONFIG_HOME", "/home/u/.config")?
+        .set("XDG_CACHE_HOME", "/home/u/.cache")?
+        .set("NO_COLOR", "1")?
+}
+
+priv fn model_path(name: str) -> str {
+    "/home/u/.cache/qmd/models/${name}"
+}
+
+priv fn seed_model(name: str, body: str) -> () needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.make_dir_all("/home/u/.cache/qmd/models")?
+    std.sys.Fs.write(model_path(name), std.bytes.of_str(body))?
+}
+
+priv fn route_path(repo: str, name: str) -> str {
+    "/${repo}/resolve/main/${name}"
+}
+
+test "models_cmds: list and clean report missing and present models" {
+    provide { std.sys.MemFs, std.sys.Env.Fixed(env_map()?), std.sys.Stdio.Capture } {
+        qmd.cli.models_cmds.cmd_models_list()?
+        let out: str = std.sys.Stdio.Capture.stderr_text()?
+        assert out.starts_with("FILE                                          STATUS   REPO\n")
+        assert out.contains("embeddinggemma-300M-Q8_0.gguf                 missing  ggml-org/embeddinggemma-300M-GGUF")
+        assert out.contains("bge-reranker-v2-m3-Q4_K_M.gguf                missing  gpustack/bge-reranker-v2-m3-GGUF")
+        assert out.contains("qmd-query-expansion-1.7B-q4_k_m.gguf          missing  tobil/qmd-query-expansion-1.7B-gguf")
+        std.sys.Stdio.Capture.clear_stderr()
+        qmd.cli.models_cmds.cmd_models_clean()?
+        let clean0: str = std.sys.Stdio.Capture.stderr_text()?
+        assert clean0 == "No models to remove.\n"
+        std.sys.Stdio.Capture.clear_stderr()
+        seed_model("embeddinggemma-300M-Q8_0.gguf", "abc")?
+        seed_model("bge-reranker-v2-m3-Q4_K_M.gguf", "def")?
+        qmd.cli.models_cmds.cmd_models_list()?
+        let out2: str = std.sys.Stdio.Capture.stderr_text()?
+        assert out2.contains("embeddinggemma-300M-Q8_0.gguf                 ok       ggml-org/embeddinggemma-300M-GGUF")
+        assert out2.contains("bge-reranker-v2-m3-Q4_K_M.gguf                ok       gpustack/bge-reranker-v2-m3-GGUF")
+        assert out2.contains("qmd-query-expansion-1.7B-q4_k_m.gguf          missing  tobil/qmd-query-expansion-1.7B-gguf")
+        std.sys.Stdio.Capture.clear_stderr()
+        qmd.cli.models_cmds.cmd_models_clean()?
+        let clean2: str = std.sys.Stdio.Capture.stderr_text()?
+        assert clean2 == "Removed 2 model file(s).\n"
+        assert !std.sys.Fs.exists(model_path("embeddinggemma-300M-Q8_0.gguf"))?
+        assert !std.sys.Fs.exists(model_path("bge-reranker-v2-m3-Q4_K_M.gguf"))?
+    }
+}
+
+test "models_cmds: pull existing model skips network and unknown model fails" {
+    provide { std.sys.MemFs, std.sys.Env.Fixed(env_map()?), std.sys.Stdio.Capture, http.Client.Stub(http.ClientStubConfig.empty()) } {
+        seed_model("embeddinggemma-300M-Q8_0.gguf", "cached")?
+        qmd.cli.models_cmds.cmd_models_pull("embeddinggemma-300M-Q8_0.gguf")?
+        let out: str = std.sys.Stdio.Capture.stderr_text()?
+        assert out == "Downloading embeddinggemma-300M-Q8_0.gguf…\nSaved to /home/u/.cache/qmd/models/embeddinggemma-300M-Q8_0.gguf\n"
+        assert http.ClientStubCtrl.request_count() == 0u64
+        std.sys.Stdio.Capture.clear_stderr()
+        let r = try qmd.cli.models_cmds.cmd_models_pull("nope.gguf")
+        match r {
+            .Err(e) => assert qmd.error.Error.message(e) == "unknown model: nope.gguf",
+            .Ok(_) => assert false,
+        }
+        let err: str = std.sys.Stdio.Capture.stderr_text()?
+        assert err == "Downloading nope.gguf…\n"
+    }
+}
+
+test "models_cmds: download_model streams chunks and falls back across mirrors" {
+    provide { std.sys.MemFs, std.sys.Env.Fixed(env_map()?), std.sys.Stdio.Capture, http.Client.Stub(http.ClientStubConfig.empty().with_chunk_size(2u64)) } {
+        let name: str = "embeddinggemma-300M-Q8_0.gguf"
+        let repo: str = "ggml-org/embeddinggemma-300M-GGUF"
+        http.ClientStubCtrl.on(http.Method.Get, http.StubMatch.Url { url: "https://hf-mirror.com${route_path(repo, name)}" }, 500u16, "mirror down")
+        http.ClientStubCtrl.on(http.Method.Get, http.StubMatch.Url { url: "https://huggingface.co${route_path(repo, name)}" }, 200u16, "abcdef")
+        let manager = qmd.models.manager.ModelManager.new()?
+        let path: str = manager.download_model(name)?
+        assert path == model_path(name)
+        let body: str = std.sys.Fs.read_text(path)?
+        assert body == "abcdef"
+        assert !std.sys.Fs.exists("/home/u/.cache/qmd/models/embeddinggemma-300M-Q8_0.tmp")?
+        let err: str = std.sys.Stdio.Capture.stderr_text()?
+        assert err.contains("  mirror https://hf-mirror.com failed: http: HTTP status 500 for https://hf-mirror.com/${repo}/resolve/main/${name}\n")
+        assert http.ClientStubCtrl.request_count() == 2u64
+        let sent = http.ClientStubCtrl.requests()
+        assert sent[0].url == "https://hf-mirror.com/${repo}/resolve/main/${name}"
+        assert sent[1].url == "https://huggingface.co/${repo}/resolve/main/${name}"
+    }
+}
+
+test "models_cmds: download_model fails when every mirror fails" {
+    provide { std.sys.MemFs, std.sys.Env.Fixed(env_map()?), std.sys.Stdio.Capture, http.Client.Stub(http.ClientStubConfig.empty()) } {
+        let name: str = "bge-reranker-v2-m3-Q4_K_M.gguf"
+        let repo: str = "gpustack/bge-reranker-v2-m3-GGUF"
+        http.ClientStubCtrl.on_get(route_path(repo, name), 404u16, "no")
+        http.ClientStubCtrl.on_get(route_path(repo, name), 404u16, "no")
+        let manager = qmd.models.manager.ModelManager.new()?
+        let r = try manager.download_model(name)
+        match r {
+            .Err(e) => assert qmd.error.Error.message(e) == "http: HTTP status 404 for https://huggingface.co/${repo}/resolve/main/${name}",
+            .Ok(_) => assert false,
+        }
+        let err: str = std.sys.Stdio.Capture.stderr_text()?
+        assert err.contains("  mirror https://hf-mirror.com failed: http: HTTP status 404")
+        assert err.contains("  mirror https://huggingface.co failed: http: HTTP status 404")
+        assert !std.sys.Fs.exists(model_path(name))?
+    }
+}
+
+test "models_cmds: cmd_pull and cmd_models_setup download missing models" {
+    provide { std.sys.MemFs, std.sys.Env.Fixed(env_map()?), std.sys.Stdio.Capture, http.Client.Stub(http.ClientStubConfig.empty()) } {
+        for i in 0..qmd.models.manager.MODEL_LIST.len() {
+            let name: str = qmd.models.manager.MODEL_LIST[i].0
+            let repo: str = qmd.models.manager.MODEL_LIST[i].1
+            http.ClientStubCtrl.on_get(route_path(repo, name), 200u16, "data-${i}")
+        }
+        qmd.cli.models_cmds.cmd_pull(false)?
+        let out: str = std.sys.Stdio.Capture.stderr_text()?
+        assert out.starts_with("Checking models in /home/u/.cache/qmd/models…\n")
+        assert out.contains("  dl   embeddinggemma-300M-Q8_0.gguf  (ggml-org/embeddinggemma-300M-GGUF)\n")
+        assert out.contains("  done embeddinggemma-300M-Q8_0.gguf\n")
+        assert out.contains("All models ready.\n")
+        assert std.sys.Fs.read_text(model_path("embeddinggemma-300M-Q8_0.gguf"))? == "data-0"
+        assert std.sys.Fs.read_text(model_path("qmd-query-expansion-1.7B-q4_k_m.gguf"))? == "data-2"
+        std.sys.Stdio.Capture.clear_stderr()
+        qmd.cli.models_cmds.cmd_pull(false)?
+        let out2: str = std.sys.Stdio.Capture.stderr_text()?
+        assert out2.contains("  ok   embeddinggemma-300M-Q8_0.gguf\n")
+        assert out2.contains("All models already present.\n")
+        std.sys.Stdio.Capture.clear_stderr()
+        qmd.cli.models_cmds.cmd_models_setup()?
+        let out3: str = std.sys.Stdio.Capture.stderr_text()?
+        assert out3.contains("All models already present.\n")
+        std.sys.Stdio.Capture.clear_stderr()
+        std.sys.Fs.remove(model_path("bge-reranker-v2-m3-Q4_K_M.gguf"))?
+        qmd.cli.models_cmds.cmd_models_setup()?
+        let out4: str = std.sys.Stdio.Capture.stderr_text()?
+        assert out4.contains("  ok   embeddinggemma-300M-Q8_0.gguf\n")
+        assert out4.contains("  dl   bge-reranker-v2-m3-Q4_K_M.gguf  (gpustack/bge-reranker-v2-m3-GGUF)\n")
+        assert out4.contains("  done bge-reranker-v2-m3-Q4_K_M.gguf\n")
+        assert out4.contains("All models ready.\n")
+    }
+}

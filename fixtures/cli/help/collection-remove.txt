@@ -1,0 +1,11 @@
+Remove a collection (alias: rm)
+
+Usage: qmd collection remove [OPTIONS] <NAME>
+
+Arguments:
+  <NAME>  Collection name
+
+Options:
+      --index <INDEX>  Index name (maps to ~/.cache/qmd/<index>.sqlite)
+  -h, --help           Print help
+  -V, --version        Print version

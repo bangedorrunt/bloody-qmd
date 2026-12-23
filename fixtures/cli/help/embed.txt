@@ -1,0 +1,10 @@
+Generate embeddings for un-embedded documents
+
+Usage: qmd embed [OPTIONS]
+
+Options:
+  -f, --force              Re-embed all (even already embedded) documents
+      --index <INDEX>      Index name (maps to ~/.cache/qmd/<index>.sqlite)
+      --timeout <TIMEOUT>  Max total duration in minutes (0 = no cap). Also configurable via QMD_EMBED_MAX_DURATION_MS env var [default: 30]
+  -h, --help               Print help
+  -V, --version            Print version
