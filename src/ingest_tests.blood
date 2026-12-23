@@ -1,5 +1,31 @@
 namespace qmd.ingest_tests
 
+priv fn env_map() -> std.sys.EnvMap fails { std.Malformed } {
+    std.sys.EnvMap.empty()
+        .set("HOME", "/home/u")?
+        .set("XDG_CONFIG_HOME", "/home/u/.config")?
+        .set("XDG_CACHE_HOME", "/home/u/.cache")?
+}
+
+test "ingest: collection ingest skips non-UTF8 and ignored files" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Env.Fixed(env_map()?) } {
+        std.sys.Fs.make_dir_all("/notes/.git")?
+        std.sys.write_text("/notes/.gitignore", "ignored.md\n")?
+        std.sys.write_text("/notes/keep.md", "# Keep\n\nkeep body")?
+        std.sys.write_text("/notes/ignored.md", "# Ignored\n\nignored body")?
+        std.sys.Fs.write("/notes/bad.md", [0xffu8, 0xfeu8])?
+        let store = qmd.store.Store.open_path_with("/t.sqlite", qmd.collections.Config {}, 0u64)?
+        defer qmd.store.Store.close(move store)
+        let (added, updated, removed) = qmd.store.Store.ingest_collection(mut store, "c", "/notes", "**/*.md", qmd.store.IngestOptions { prune: false, force: false })?
+        assert added == 1u64
+        assert updated == 0u64
+        assert removed == 0u64
+        let paths = qmd.store.Store.get_active_document_paths(mut store, "c")?
+        assert paths.len() == 1u64
+        assert paths[0] == "keep.md"
+    }
+}
+
 test "ingest: gist prefers description frontmatter" {
     let doc = "---\ntype: concept\ndescription: \"A task-agnostic paradigm\"\n---\n\n# Title\nbody paragraph"
     assert qmd.ingest.generate_gist(doc) == "A task-agnostic paradigm"

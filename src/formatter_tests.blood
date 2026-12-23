@@ -87,6 +87,28 @@ test "formatter: CSV results" {
     assert out == "docid,file,title,score,context,gist,snippet\n#abcdef,notes/a.md,A,0.5000,ctx,g,hello world\n"
 }
 
+test "formatter: CSV quoting matches Rust escape_csv for commas, quotes, newlines and CR" {
+    let rows: Vec<qmd.formatter.ResultRow> = [
+        qmd.formatter.ResultRow {
+            docid: "#a,b",
+            file: "dir/a\"b.md",
+            title: "line1\nline2",
+            score: 0.5,
+            context: .Some("cr\rhere"),
+            gist: .None,
+            snippet: "a,b\r\"c\"\n",
+        },
+    ]
+    let out: str = qmd.formatter.format_csv(rows)
+    let expected: str = "docid,file,title,score,context,gist,snippet\n\"#a,b\",\"dir/a\"\"b.md\",\"line1\nline2\",0.5000,cr\rhere,,\"a,b\r\"\"c\"\"\n\"\n"
+    assert out == expected
+    assert qmd.formatter.escape_csv("") == ""
+    assert qmd.formatter.escape_csv("cr\ronly") == "cr\ronly"
+    assert qmd.formatter.escape_csv("cr\r,comma") == "\"cr\r,comma\""
+    assert qmd.formatter.escape_csv("cr\r\"quote\"") == "\"cr\r\"\"quote\"\"\""
+    assert qmd.formatter.escape_csv("cr\r\nnewline") == "\"cr\r\nnewline\""
+}
+
 test "formatter: XML results" {
     let results = one_result(0.5)
     let out = qmd.formatter.format_results(results, .Xml, qmd.formatter.FormatOptions { query: "hello" })
@@ -201,20 +223,18 @@ test "formatter property: escape_csv quotes when needed" {
         let n: u64 = t.uint_span(0u64, 12u64)
         let s: str = ""
         for _ in 0..n {
-            let pick: u64 = t.uint_span(0u64, 4u64)
+            let pick: u64 = t.uint_span(0u64, 5u64)
             if pick == 0u64 { s.push("a") }
             else if pick == 1u64 { s.push(",") }
             else if pick == 2u64 { s.push("\"") }
             else if pick == 3u64 { s.push("\n") }
+            else if pick == 4u64 { s.push("\r") }
             else { s.push("b") }
         }
         let out: str = qmd.formatter.escape_csv(s)
         let needs: bool = s.contains(",") || s.contains("\"") || s.contains("\n")
-        if needs {
-            out.starts_with("\"") && out.ends_with("\"")
-        } else {
-            out == s
-        }
+        let expected: str = if needs { "\"${s.replace("\"", "\"\"")}\"" } else { s.clone() }
+        out == expected
     }
 }
 

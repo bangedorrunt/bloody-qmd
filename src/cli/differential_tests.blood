@@ -251,6 +251,181 @@ test "cli differential: commands match Rust qmd (QMD_DIFF=1)" {
     }
 }
 
+priv fn expect_case(
+    label: str,
+    args: Vec<str>,
+    ref_bin: str,
+    blood_bin: str,
+    ref_env: Vec<str>,
+    blood_env: Vec<str>,
+    ref_xdg: str,
+    blood_xdg: str,
+) -> () needs { std.sys.Process, std.test.Asserts } fails { std.sys.IoError } {
+    let res: Result<(), str> = check_case(label, args, ref_bin, blood_bin, ref_env, blood_env, ref_xdg, blood_xdg)?
+    match res {
+        .Ok(_) => (),
+        .Err(msg) => { dbg(msg); assert false },
+    }
+}
+
+test "cli differential: scan ignore rules match Rust qmd (QMD_DIFF=1)" {
+    provide { std.sys.Host } {
+        let gate: Option<str> = std.sys.Env.var("QMD_DIFF")
+        if gate == .Some("1") {
+            let ref_bin: str = std.sys.Env.var("QMD_REF_BIN") ?? "qmd"
+            let blood_bin: str = std.sys.Env.var("QMD_BLOOD_BIN") ?? "./qmd"
+            let tmp = std.r#test.TempDir.with_prefix("qmd-diff-scan")?
+            defer std.r#test.TempDir.close_quiet(move tmp)
+            let base: str = tmp.path()
+            let home_xdg: str = "${base}/home-xdg"
+            let home_gitcfg: str = "${base}/home-gitcfg"
+            let home_plain: str = "${base}/home-plain"
+            std.sys.Fs.make_dir_all(home_xdg)?
+            std.sys.Fs.make_dir_all(home_gitcfg)?
+            std.sys.Fs.make_dir_all("${home_plain}/.config/git")?
+            let ref_xdg: str = "${base}/rust"
+            let blood_xdg: str = "${base}/blood"
+            let models: str = "${base}/models"
+            std.sys.Fs.make_dir_all("${ref_xdg}/config/git")?
+            std.sys.Fs.make_dir_all("${ref_xdg}/cache")?
+            std.sys.Fs.make_dir_all("${blood_xdg}/config/git")?
+            std.sys.Fs.make_dir_all("${blood_xdg}/cache")?
+            std.sys.Fs.make_dir_all(models)?
+            std.sys.write_text("${ref_xdg}/config/git/ignore", "global.md\n")?
+            std.sys.write_text("${blood_xdg}/config/git/ignore", "global.md\n")?
+            std.sys.write_text("${base}/custom-ignore", "custom.md\n")?
+            std.sys.write_text("${home_gitcfg}/.gitconfig", "[core]\n\texcludesFile = ${base}/custom-ignore\n")?
+            std.sys.write_text("${home_plain}/.config/git/ignore", "plain-global.md\n")?
+            let path_env: str = std.sys.Env.var("PATH") ?? "/usr/bin:/bin"
+            let tmpdir: str = std.sys.Env.var("TMPDIR") ?? "/tmp"
+            let ref_env_xdg: Vec<str> = [
+                "HOME=${home_xdg}", "XDG_CONFIG_HOME=${ref_xdg}/config", "XDG_CACHE_HOME=${ref_xdg}/cache",
+                "LLM_CACHE_DIR=${models}", "NO_COLOR=1", "PATH=${path_env}", "TMPDIR=${tmpdir}",
+            ]
+            let blood_env_xdg: Vec<str> = [
+                "HOME=${home_xdg}", "XDG_CONFIG_HOME=${blood_xdg}/config", "XDG_CACHE_HOME=${blood_xdg}/cache",
+                "LLM_CACHE_DIR=${models}", "NO_COLOR=1", "PATH=${path_env}", "TMPDIR=${tmpdir}",
+            ]
+            let ref_env_gitcfg: Vec<str> = [
+                "HOME=${home_gitcfg}", "XDG_CONFIG_HOME=${ref_xdg}/config", "XDG_CACHE_HOME=${ref_xdg}/cache",
+                "LLM_CACHE_DIR=${models}", "NO_COLOR=1", "PATH=${path_env}", "TMPDIR=${tmpdir}",
+            ]
+            let blood_env_gitcfg: Vec<str> = [
+                "HOME=${home_gitcfg}", "XDG_CONFIG_HOME=${blood_xdg}/config", "XDG_CACHE_HOME=${blood_xdg}/cache",
+                "LLM_CACHE_DIR=${models}", "NO_COLOR=1", "PATH=${path_env}", "TMPDIR=${tmpdir}",
+            ]
+            let ref_env_plain: Vec<str> = [
+                "HOME=${home_plain}", "XDG_CACHE_HOME=${ref_xdg}/cache",
+                "LLM_CACHE_DIR=${models}", "NO_COLOR=1", "PATH=${path_env}", "TMPDIR=${tmpdir}",
+            ]
+            let blood_env_plain: Vec<str> = [
+                "HOME=${home_plain}", "XDG_CACHE_HOME=${blood_xdg}/cache",
+                "LLM_CACHE_DIR=${models}", "NO_COLOR=1", "PATH=${path_env}", "TMPDIR=${tmpdir}",
+            ]
+
+            let repo: str = "${base}/repo"
+            std.sys.Fs.make_dir_all("${repo}/.git/info")?
+            std.sys.Fs.make_dir_all("${repo}/sub/deep")?
+            std.sys.Fs.make_dir_all("${repo}/build")?
+            std.sys.Fs.make_dir_all("${repo}/node_modules")?
+            std.sys.Fs.make_dir_all("${repo}/target")?
+            std.sys.Fs.make_dir_all("${repo}/vendor")?
+            std.sys.Fs.make_dir_all("${repo}/dist")?
+            std.sys.Fs.make_dir_all("${repo}/.cache")?
+            std.sys.Fs.make_dir_all("${repo}/.hidden")?
+            std.sys.write_text("${repo}/.git/info/exclude", "excluded.md\n")?
+            std.sys.write_text("${repo}/.gitignore", "build/\n*.log\n!keep.log\nignored.md\n")?
+            std.sys.write_text("${repo}/.ignore", "from-ignore.md\n")?
+            std.sys.write_text("${repo}/a.md", "# A\n\na\n")?
+            std.sys.write_text("${repo}/global.md", "# G\n\ng\n")?
+            std.sys.write_text("${repo}/custom.md", "# C\n\nc\n")?
+            std.sys.write_text("${repo}/.hidden.md", "# H\n\nh\n")?
+            std.sys.write_text("${repo}/.hidden/h.md", "# HH\n\nhh\n")?
+            std.sys.write_text("${repo}/ignored.md", "# I\n\ni\n")?
+            std.sys.write_text("${repo}/excluded.md", "# E\n\ne\n")?
+            std.sys.write_text("${repo}/from-ignore.md", "# F\n\nf\n")?
+            std.sys.write_text("${repo}/x.log", "# X\n\nx\n")?
+            std.sys.write_text("${repo}/keep.log", "# K\n\nk\n")?
+            std.sys.write_text("${repo}/build/out.md", "# B\n\nb\n")?
+            std.sys.write_text("${repo}/node_modules/skip.md", "# N\n\nn\n")?
+            std.sys.write_text("${repo}/target/skip.md", "# T\n\nt\n")?
+            std.sys.write_text("${repo}/vendor/skip.md", "# V\n\nv\n")?
+            std.sys.write_text("${repo}/dist/skip.md", "# D\n\nd\n")?
+            std.sys.write_text("${repo}/.cache/skip.md", "# C\n\nc\n")?
+            std.sys.write_text("${repo}/sub/s.md", "# S\n\ns\n")?
+            std.sys.write_text("${repo}/sub/nested.md", "# SN\n\nsn\n")?
+            std.sys.write_text("${repo}/sub/keep2.md", "# K2\n\nk2\n")?
+            std.sys.write_text("${repo}/sub/.gitignore", "nested.md\n")?
+            std.sys.write_text("${repo}/sub/deep/d.md", "# D\n\nd\n")?
+            std.sys.write_text("${repo}/sub/.ignore", "deep/\n")?
+            std.sys.Fs.symlink("${repo}/a.md", "${repo}/link.md")?
+            std.sys.Fs.symlink("${repo}/sub", "${repo}/linkdir")?
+            std.sys.Fs.symlink("${repo}/missing.md", "${repo}/broken.md")?
+            let add_repo: Vec<str> = ["collection", "add", repo.clone(), "--name", "c1", "--mask", "**/*.md"]
+            expect_case("scan add repo", add_repo, ref_bin, blood_bin, ref_env_xdg.clone(), blood_env_xdg.clone(), ref_xdg, blood_xdg)?
+            let sql_repo: Vec<str> = ["sql", "SELECT path FROM documents WHERE collection = 'c1' ORDER BY path"]
+            expect_case("scan sql repo", sql_repo, ref_bin, blood_bin, ref_env_xdg.clone(), blood_env_xdg.clone(), ref_xdg, blood_xdg)?
+
+            let plain: str = "${base}/plain"
+            std.sys.Fs.make_dir_all(plain)?
+            std.sys.write_text("${plain}/global.md", "# G\n\ng\n")?
+            std.sys.write_text("${plain}/a.md", "# A\n\na\n")?
+            let add_plain: Vec<str> = ["collection", "add", plain.clone(), "--name", "c2", "--mask", "**/*.md"]
+            expect_case("scan add non-repo", add_plain, ref_bin, blood_bin, ref_env_xdg.clone(), blood_env_xdg.clone(), ref_xdg, blood_xdg)?
+            let sql_plain: Vec<str> = ["sql", "SELECT path FROM documents WHERE collection = 'c2' ORDER BY path"]
+            expect_case("scan sql non-repo", sql_plain, ref_bin, blood_bin, ref_env_xdg.clone(), blood_env_xdg.clone(), ref_xdg, blood_xdg)?
+
+            let add_gitcfg: Vec<str> = ["collection", "add", repo.clone(), "--name", "c3", "--mask", "**/*.md"]
+            expect_case("scan add gitconfig", add_gitcfg, ref_bin, blood_bin, ref_env_gitcfg.clone(), blood_env_gitcfg.clone(), ref_xdg, blood_xdg)?
+            let sql_gitcfg: Vec<str> = ["sql", "SELECT path FROM documents WHERE collection = 'c3' ORDER BY path"]
+            expect_case("scan sql gitconfig", sql_gitcfg, ref_bin, blood_bin, ref_env_gitcfg.clone(), blood_env_gitcfg.clone(), ref_xdg, blood_xdg)?
+
+            let plainhome: str = "${base}/plainhome"
+            std.sys.Fs.make_dir_all("${plainhome}/.git")?
+            std.sys.write_text("${plainhome}/plain-global.md", "# P\n\np\n")?
+            std.sys.write_text("${plainhome}/a.md", "# A\n\na\n")?
+            let add_plainhome: Vec<str> = ["collection", "add", plainhome.clone(), "--name", "c4", "--mask", "**/*.md"]
+            expect_case("scan add home config", add_plainhome, ref_bin, blood_bin, ref_env_plain.clone(), blood_env_plain.clone(), ref_xdg, blood_xdg)?
+            let sql_plainhome: Vec<str> = ["sql", "SELECT path FROM documents WHERE collection = 'c4' ORDER BY path"]
+            expect_case("scan sql home config", sql_plainhome, ref_bin, blood_bin, ref_env_plain.clone(), blood_env_plain.clone(), ref_xdg, blood_xdg)?
+
+            let anc: str = "${base}/anc"
+            std.sys.Fs.make_dir_all("${anc}/.git/info")?
+            std.sys.Fs.make_dir_all("${anc}/sub/deep")?
+            std.sys.write_text("${anc}/.gitignore", "ancestor.md\n")?
+            std.sys.write_text("${anc}/.git/info/exclude", "excl.md\n")?
+            std.sys.write_text("${anc}/sub/a.md", "# A\n\na\n")?
+            std.sys.write_text("${anc}/sub/ancestor.md", "# Anc\n\nanc\n")?
+            std.sys.write_text("${anc}/sub/excl.md", "# E\n\ne\n")?
+            std.sys.write_text("${anc}/sub/deep/d.md", "# D\n\nd\n")?
+            std.sys.write_text("${anc}/sub/.gitignore", "deep/\n")?
+            let add_anc: Vec<str> = ["collection", "add", "${anc}/sub", "--name", "c5", "--mask", "**/*.md"]
+            expect_case("scan add ancestor", add_anc, ref_bin, blood_bin, ref_env_xdg.clone(), blood_env_xdg.clone(), ref_xdg, blood_xdg)?
+            let sql_anc: Vec<str> = ["sql", "SELECT path FROM documents WHERE collection = 'c5' ORDER BY path"]
+            expect_case("scan sql ancestor", sql_anc, ref_bin, blood_bin, ref_env_xdg.clone(), blood_env_xdg.clone(), ref_xdg, blood_xdg)?
+
+            // Documented divergence: pkg/walk always reads `.rgignore`; Rust's
+            // ignore crate does not. Blood excludes rg.md, Rust includes it.
+            let rg: str = "${base}/rg"
+            std.sys.Fs.make_dir_all("${rg}/.git")?
+            std.sys.write_text("${rg}/.rgignore", "rg.md\n")?
+            std.sys.write_text("${rg}/rg.md", "# RG\n\nrg\n")?
+            std.sys.write_text("${rg}/a.md", "# A\n\na\n")?
+            let add_rg: Vec<str> = ["collection", "add", rg.clone(), "--name", "c6", "--mask", "**/*.md"]
+            let _ = run_bin(ref_bin, add_rg.clone(), ref_env_xdg.clone())?
+            let _ = run_bin(blood_bin, add_rg, blood_env_xdg.clone())?
+            let sql_rg: Vec<str> = ["sql", "SELECT path FROM documents WHERE collection = 'c6' ORDER BY path"]
+            let r_rg: std.sys.Output = run_bin(ref_bin, sql_rg.clone(), ref_env_xdg)?
+            let b_rg: std.sys.Output = run_bin(blood_bin, sql_rg, blood_env_xdg)?
+            assert r_rg.stdout.contains("rg.md")
+            assert !b_rg.stdout.contains("rg.md")
+            assert b_rg.stdout.contains("a.md")
+        } else {
+            assert gate != .Some("1")
+        }
+    }
+}
+
 // ─── JSON semantic comparison helpers ───────────────────────────────────────
 
 priv fn json_field(v: std.json.Value, key: str) -> std.json.Value {
