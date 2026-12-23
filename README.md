@@ -4,15 +4,17 @@ A pure-Blood port of [qmd](https://github.com/bangedorrunt/qmd) v1.3.0 — a
 local-first knowledge-base search engine. No Rust, no C, no FFI: the library,
 CLI, verification harness, and GGUF inference engine core are all Blood.
 
-**Status: Phase 3a — GGUF engine core.** The pure core, the SQLite-backed
-store, the remote LLM drivers (Ollama and OpenAI-compatible embed/chat, plus a
-llama.cpp-style `/rerank` client), the embedding/rerank/generation engine
-interfaces, the hybrid search pipeline, and the GGUF engine core (loader,
-dequantization, compute kernels, tokenizers, fixtures, property tests, and
-benchmarks) are ported and tested. The CLI is still a version/usage stub;
-embedding/rerank/generation graphs, the full CLI command surface, and the MCP
-server land in later phases. The offline gates (`blood check`, `blood test`,
-`blood lint`, `blood build`) are green.
+**Status: Phase 3b — EmbeddingGemma graph + GGUF embedding engine.** The pure
+core, the SQLite-backed store, the remote LLM drivers (Ollama and
+OpenAI-compatible embed/chat, plus a llama.cpp-style `/rerank` client), the
+embedding/rerank/generation engine interfaces, the hybrid search pipeline, the
+GGUF engine core (loader, dequantization, compute kernels, tokenizers,
+fixtures, property tests, and benchmarks), and the pure-Blood EmbeddingGemma
+inference graph with its GGUF-backed `EmbeddingEngine` service layer are
+ported and tested. The CLI is still a version/usage stub; the BERT reranker
+graph, Qwen3 generation graph (KV cache + sampler), the full CLI command
+surface, and the MCP server land in later phases. The offline gates (`blood
+check`, `blood test`, `blood lint`, `blood build`) are green.
 
 ## Requirements
 
@@ -23,7 +25,8 @@ server land in later phases. The offline gates (`blood check`, `blood test`,
   caps and grants declared in `package.blood`.
 - The engine-core tests run offline from committed fixtures under `fixtures/`.
   The cached GGUF models under `~/.cache/qmd/models/` are only needed to
-  regenerate fixtures or run manual parity probes; see `fixtures/README.md`.
+  regenerate fixtures or run the gated real-model parity and benchmark tests
+  (they return early when the model is absent); see `fixtures/README.md`.
 
 ## Build, test, lint
 
@@ -31,12 +34,14 @@ server land in later phases. The offline gates (`blood check`, `blood test`,
 export PATH="$HOME/.blood/bin:$PATH"
 
 blood check          # type/ownership/effect check
-blood test           # 276 tests (unit, property, fixture, model conformance, mutation)
+blood test           # 297 tests (unit, property, fixture, model conformance, mutation)
 blood lint src cli/src   # 0 findings
 blood build          # builds ./qmd
 ./qmd --version      # qmd 1.3.0
 blood bench          # -O3 microbenchmarks (dot, matvec, quant matvec, batch matmul)
 blood test --release src/bench_par_tests.blood   # threading benchmark/correctness
+QMD_BENCH=1 blood test --release src/bench_embed_tests.blood   # 512-token embedding benchmark
+QMD_PARITY_FULL=1 blood test --release src/embed_graph_tests.blood -k 'embed_graph parity: full'   # full real-model parity
 ```
 
 `blood test` exits 2 when no test matches a filter; use `blood test --list` to
@@ -80,7 +85,8 @@ do not invent new behavior.
 | `src/formatter.blood` | `Format` (JSON/CSV/XML/MD/Files/CLI/explain), `FormatOptions`, `ResultRow`, result/document formatting, escaping, hyperlinks, editor URIs, fixed float formatting. |
 | `src/generate.blood` | `QueryExpander`/`TextGenerator` traits, expansion prompt, LLM output parsing, `expand_query_with`, `GenerationEngine` service, `RemoteGeneration` and `NoopGeneration` layers. |
 | `src/models/engine.blood` | `RemoteDriver` (Ollama/OpenAI-compatible URLs, embed/chat request builders, response parsers, `embed`/`complete`/`expand_query`), `Transport` service + `HttpTransport` layer over `http.Client`, `InferenceEngine` enum, `LlmDriver` service + `RemoteLlm` layer. |
-| `src/embed.blood` | `cosine_similarity`, `fmt_document`/`fmt_query`, `EmbeddingEngine` service, `RemoteEmbedding` and `NoopEmbedding` layers. |
+| `src/embed.blood` | `cosine_similarity`, `fmt_document`/`fmt_query`, `EmbeddingEngine` service, `RemoteEmbedding` and `NoopEmbedding` layers, `load_default_gguf` (honors `QMD_EMBED_MODEL`/`QMD_MAX_TOKENS` and the model cache), and the `GgufEmbedding` (row-parallel) / `GgufEmbeddingSeq` (sequential) layers. |
+| `src/embed_graph.blood` | Pure-Blood EmbeddingGemma (`gemma-embedding`) graph: GGUF model loader (`GemmaModel`, `load_gemma_with`), token embedding lookup + `sqrt(n_embd)` scaling, per-layer SWA 5:1 pattern and RoPE bases (1e4/1e6), NEOX RoPE table, GQA bidirectional attention with symmetric SWA mask, RMSNorm, GEGLU FFN, mean pool, dense_2/dense_3 head, batched quantized matmul (sequential and row-parallel), document/query embedding helpers. |
 | `src/rerank.blood` | `Scored`/`RerankCandidate`, reranker prompt, `softmax_pair`, `candidate_document`, blend weights, `sort_scored`, `RerankEngine` service, `RemoteRerank` (`{base_url}/rerank`) and `NoopRerank` layers. |
 | `src/search_flows.blood` | CLI search/embed flows: `SearchRequest`, `SearchFlowResult`, `EmbedOptions`, `EmbedReport`, `search_flow`, `vsearch_flow`, `query_flow`, `embed_flow`. |
 | `src/model.blood` | `ModelSpec` (`EMBED`/`RERANK`/`GENERATE`), HF URI parse/URL, cache paths, `ModelCacheState` pin state machine. |
@@ -97,7 +103,9 @@ do not invent new behavior.
 | `src/tokenizer/bpe.blood` | BPE qwen2 pre-tokenizer + merges (Qwen3). |
 | `src/bench.blood` | `blood bench` microbenchmarks: dot, f32/Q8_0/Q4_K/Q6_K matvec, Q8_0 batch matmul. |
 | `src/bench_par_tests.blood` | Threading benchmark and correctness check for `qmd.compute_par`. |
-| `fixtures/` | Dequant reference blocks, `tiny.gguf`, tokenizer-only GGUFs and `llama-tokenize` corpora. |
+| `src/embed_graph_tests.blood` | Graph component/property tests, tiny-model fixture parity, gated real-model parity vs Rust qmd (subset by default, full corpus with `QMD_PARITY_FULL=1`), loader/env tests. |
+| `src/bench_embed_tests.blood` | Gated (`QMD_BENCH=1`) 512-token document and query latency benchmark (sequential vs row-parallel). |
+| `fixtures/` | Dequant reference blocks, `tiny.gguf`, tokenizer-only GGUFs and `llama-tokenize` corpora, plus `fixtures/embed/` (tiny EmbeddingGemma GGUF + reference vectors, real-model parity corpus). |
 | `src/verify/chunk_model.blood` | `pkg/verify` model of `SmartChunker` line chunking: state invariants, conformance SUT, broken SUTs. |
 | `src/verify/store_model.blood` | `pkg/verify` model of the store protocol: document/content/vector/cache/FTS invariants, conformance SUT over `qmd.store_state`, broken SUTs. |
 | `src/verify/search_model.blood` | `pkg/verify` model of the hybrid search pipeline: expansion, list fusion, normalization, rerank, limit, ordering invariants, conformance SUT over `qmd.search`/`qmd.rerank`, broken SUTs. |
@@ -177,6 +185,16 @@ Engine-core verification:
   row-range reads on `fixtures/tiny.gguf`, and clean failures on invalid input.
 - `src/compute_par_tests.blood` checks row-parallel matvec/matmul against the
   sequential kernels; `src/bench_par_tests.blood` is the threading benchmark.
+- `src/embed_graph_tests.blood` checks the SWA pattern/per-layer RoPE base/
+  attention mask, RoPE table vs `rope_neox_seq`, in-place RMSNorm, GEGLU,
+  batched quantized matmul vs `matmul_quant` (property over shapes), embedding
+  lookup, dense head, mean pool, token-limit resolution, and the GGUF service
+  layers. `fixtures/embed/tiny_embed.gguf` + `tiny_embed.json` give offline
+  end-to-end parity (9 cases, min cosine 0.9999998) for a 6-layer synthetic
+  `gemma-embedding` model exercising both SWA and global layers. The real-model
+  parity test compares against Rust qmd embeddings (cosine > 0.999, dim 768)
+  and `qmd vsearch` cosine scores; it runs a 2-doc/2-query subset by default
+  and the full 7-doc/9-chunk/5-query corpus with `QMD_PARITY_FULL=1`.
 
 ## GGUF engine core (Phase 3a)
 
@@ -211,6 +229,63 @@ implements its engine core in pure Blood:
   `cls.*` head. The pure-Blood rerank engine should implement the BERT
   cls-head path and use llama.cpp server `/v1/rerank` (or HF) as the parity
   target.
+
+## EmbeddingGemma graph + GGUF embedding engine (Phase 3b)
+
+`qmd.embed_graph` implements the `gemma-embedding` graph from llama.cpp
+(`src/models/gemma-embedding.cpp`, `src/llama-graph.cpp`) in pure Blood on top
+of the Phase 3a kernels:
+
+- **Model loading.** `load_gemma_with(path)` loads the GGUF whole-file, checks
+  `general.architecture == "gemma-embedding"`, loads the SPM vocabulary, and
+  precomputes tensor spans plus dequantized norm weights. `GemmaModel` holds
+  the file, vocab, config, token limit, and per-layer spans.
+- **Forward pass.** Token embedding lookup (Q8_0 row dequant) scaled by
+  `sqrt(n_embd)`; 24 layers of RMSNorm → QKV (3 query heads / 1 KV head, head
+  dim 256, GQA) → per-head Q/K RMSNorm → NEOX RoPE with per-layer base (SWA
+  layers `il % 6 < 5` use 1e4, the 6th layer uses 1e6) → bidirectional
+  attention with symmetric SWA window 512 on SWA layers (scale `1/sqrt(256)`) →
+  `attn_output` → post-attention RMSNorm → residual → FFN RMSNorm → GEGLU
+  (`gelu_tanh(gate) * up`) → `ffn_down` → post-FFN RMSNorm → residual; final
+  `output_norm`; mean pool over all tokens; `dense_2` (768→3072) then
+  `dense_3` (3072→768) with no activation; 768-dim raw output (no L2
+  normalization, matching Rust qmd).
+- **Kernels.** `matmul_quant_rows` dequantizes each weight row once and dots
+  it with every token; `matmul_quant_rows_par` splits tokens into chunks on
+  `std.tasks.par_for_chunks_mut`. `build_rope_table`/`apply_rope_table`
+  precompute cos/sin per position/base; `rms_norm_in_place` handles per-head
+  Q/K norms; `lookup_token_embedding` and `apply_dense_head` are reusable
+  component helpers.
+- **Service layer.** `qmd.embed.load_default_gguf` resolves the model through
+  `qmd.model.get_path` (honoring `QMD_EMBED_MODEL` and the model cache path
+  helpers), computes the token limit from `QMD_MAX_TOKENS` / model context /
+  hardware-safe context, and returns a `GemmaModel`. `GgufEmbedding` (row-
+  parallel, needs `std.tasks.Tasks`) and `GgufEmbeddingSeq` (sequential)
+  implement the Phase 2 `EmbeddingEngine` service (`embed_document` via
+  `fmt_document`, `embed_query` via `fmt_query`). `RemoteEmbedding` and
+  `NoopEmbedding` are unchanged.
+- **Parity.** Reference embeddings were generated with the Rust qmd v1.3.0
+  binary (`qmd embed` on a 7-doc corpus; `qmd vsearch --json` scores for 5
+  queries) and stored in `fixtures/embed/parity.json`. Results on Mikasa:
+  - tiny synthetic model: 9 cases, min cosine **0.9999998** (dim 32);
+  - real model full corpus: 9 chunks, min cosine **0.9999988** (dim 768);
+  - queries: 5 queries, max `vsearch` cosine score diff **6.48e-5**;
+  - sequential vs row-parallel: cosine **0.9999999**;
+  - default subset test: 2 docs min cosine **0.9999995**, 2 queries max score
+    diff **3.44e-5**.
+- **Benchmarks** (`QMD_BENCH=1 blood test --release src/bench_embed_tests.blood`,
+  Mikasa M4 Max, 14 threads, 512-token document): tokenize 121 ms; graph
+  single-thread **5.66 s** (90.5 tok/s); row-parallel **1.24 s** (414 tok/s),
+  total **1.36 s** including tokenization; cosine 1.0. Short query: 150 ms
+  sequential, 81 ms parallel. This meets the plan's ~1–2 s target for a
+  512-token document with threading.
+- **Gaps.** The real-model parity and benchmark tests are gated on the cached
+  model (they return early when absent); the full parity corpus is gated on
+  `QMD_PARITY_FULL=1` to stay under the default 30 s test timeout. The model is
+  loaded whole (333 MB) rather than mmap'd; `QMD_MAX_TOKENS` is resolved at
+  load time (not per call); `QMD_MAX_TOKENS=0` falls back to the default
+  limit; attention is not parallelized (only matmuls); quantized weights are
+  dequantized to f32 scratch before the SIMD dot (no fused quantized dot yet).
 
 ## Conventions
 
@@ -355,16 +430,29 @@ implements its engine core in pure Blood:
   (Q8_0/Q4_K/Q6_K dequantize to f32 scratch before the dot), and each row
   allocates no heap in the sequential path but the parallel path allocates one
   scratch buffer per chunk.
+- **Embedding graph.** `qmd.embed_graph` follows llama.cpp's
+  `gemma-embedding` graph: `load_swa_pattern(6)` with `dense_first=false`
+  (`il % 6 < 5` SWA, `il % 6 == 5` global), `causal_attn=false`, symmetric SWA
+  mask (`|p1 - p0| <= window/2`), per-layer RoPE base, per-head Q/K RMSNorm,
+  GEGLU, post-attention/post-FFN RMSNorm before the residual add, mean pool,
+  and `dense_2`/`dense_3` with no activation. The graph returns raw pooled
+  vectors (no L2 normalization), matching Rust qmd. `GgufEmbedding` uses
+  row-parallel matmuls; `GgufEmbeddingSeq` is the sequential path. The
+  sequential wrapper provides `std.tasks.Tasks.Deterministic` but never calls
+  the task pool (`par=false`).
 
 ## Seams for next threads
 
-- **GGUF graphs (Phase 3b–3d)**: the engine core is in place; build
-  EmbeddingGemma (mean pool + dense head), BGE BERT cls-head rerank, and Qwen3
-  generation (KV cache + sampler) as layers over `qmd.gguf_loader`,
-  `qmd.dequant`, `qmd.compute`, and `qmd.tokenizer`, then implement
-  `EmbeddingEngine`, `RerankEngine`, and `GenerationEngine`. The BERT cls-head
-  rerank path is the parity target (see the upstream finding above). Fused
-  quantized dot and f16 KV cache are the next performance steps.
+- **GGUF graphs (Phase 3c–3d)**: the EmbeddingGemma graph and GGUF
+  `EmbeddingEngine` layers are in place. Reuse `qmd.embed_graph`'s
+  `matmul_quant_rows`/`matmul_quant_rows_par`, `build_rope_table`/
+  `apply_rope_table`, `rms_norm_in_place`, `lookup_token_embedding`, and
+  `apply_dense_head` for the BGE BERT cls-head rerank graph (`qmd.rerank_graph`)
+  and the Qwen3 generation graph (`qmd.generate_graph`, KV cache + sampler).
+  The BERT cls-head rerank path is the parity target (see the upstream finding
+  above). Fused quantized dot and f16 KV cache are the next performance steps.
+  `qmd.embed.load_default_gguf` and the `GgufEmbedding`/`GgufEmbeddingSeq`
+  layers are the pattern for the rerank/generation service layers.
 - **CLI + MCP (Phase 4)**: `cli/src/main.blood` is the `qmd.main` entry; wire
   flags to `qmd.search_flows.*`, `qmd.store.Store`, `qmd.formatter.*`, and the
   engine layers. The root `qmd` package is a library; `verify` is a regular
