@@ -1,0 +1,547 @@
+namespace qmd.cli.mcp
+
+// MCP stdio and HTTP servers, ported from `qmd-cli/src/mcp.rs` and the
+// `cmd_serve` / `cmd_mcp_http` / `handle_mcp_request` sections of `main.rs`.
+// Responses are assembled as JSON text so key order matches serde_json's
+// sorted maps (HTTP) and struct field order (stdio).
+
+pub const VERSION: str = "1.3.0"
+
+const STDIO_TOOLS_RESULT: str = "{\"tools\":[{\"description\":\"Search documents using hybrid search (BM25 + Vector)\",\"inputSchema\":{\"properties\":{\"collection\":{\"description\":\"Collection name to search in\",\"type\":\"string\"},\"limit\":{\"default\":10,\"description\":\"Maximum results to return\",\"type\":\"number\"},\"query\":{\"description\":\"Search query text\",\"type\":\"string\"}},\"required\":[\"query\"],\"type\":\"object\"},\"name\":\"qmd_search\"},{\"description\":\"Get full document content by document ID or path\",\"inputSchema\":{\"properties\":{\"docid\":{\"description\":\"Document ID or path to retrieve\",\"type\":\"string\"},\"full\":{\"default\":false,\"description\":\"Return full content or preview\",\"type\":\"boolean\"}},\"required\":[\"docid\"],\"type\":\"object\"},\"name\":\"qmd_get_file\"},{\"description\":\"List all indexed collections\",\"inputSchema\":{\"properties\":{},\"type\":\"object\"},\"name\":\"qmd_collections\"},{\"description\":\"Index health and statistics\",\"inputSchema\":{\"properties\":{},\"type\":\"object\"},\"name\":\"qmd_status\"}]}"
+
+const HTTP_TOOLS_RESULT: str = "{\"tools\":[{\"description\":\"Full-text BM25 search\",\"inputSchema\":{\"properties\":{\"collection\":{\"type\":\"string\"},\"limit\":{\"type\":\"number\"},\"query\":{\"type\":\"string\"}},\"required\":[\"query\"],\"type\":\"object\"},\"name\":\"qmd_search\"},{\"description\":\"Semantic vector search\",\"inputSchema\":{\"properties\":{\"collection\":{\"type\":\"string\"},\"limit\":{\"type\":\"number\"},\"query\":{\"type\":\"string\"}},\"required\":[\"query\"],\"type\":\"object\"},\"name\":\"qmd_vsearch\"},{\"description\":\"Retrieve document content by path or docid\",\"inputSchema\":{\"properties\":{\"docid\":{\"type\":\"string\"},\"full\":{\"type\":\"boolean\"}},\"required\":[\"docid\"],\"type\":\"object\"},\"name\":\"qmd_get_file\"},{\"description\":\"List indexed collections\",\"inputSchema\":{\"properties\":{},\"type\":\"object\"},\"name\":\"qmd_collections\"},{\"description\":\"Retrieve multiple documents by glob or comma-separated list\",\"inputSchema\":{\"properties\":{\"max_bytes\":{\"type\":\"number\"},\"pattern\":{\"type\":\"string\"}},\"required\":[\"pattern\"],\"type\":\"object\"},\"name\":\"qmd_multi_get\"},{\"description\":\"Index health and statistics\",\"inputSchema\":{\"properties\":{},\"type\":\"object\"},\"name\":\"qmd_status\"},{\"description\":\"Hybrid search with LLM expansion\",\"inputSchema\":{\"properties\":{\"collection\":{\"type\":\"string\"},\"limit\":{\"type\":\"number\"},\"query\":{\"type\":\"string\"}},\"required\":[\"query\"],\"type\":\"object\"},\"name\":\"qmd_query\"}]}"
+
+const INIT_RESULT: str = "{\"capabilities\":{\"tools\":{}},\"protocolVersion\":\"2024-11-05\",\"serverInfo\":{\"name\":\"qmd\",\"version\":\"1.3.0\"}}"
+
+const HEALTH_JSON: str = "{\"service\":\"qmd-mcp\",\"status\":\"ok\",\"version\":\"1.3.0\"}"
+
+pub struct McpCall {
+    pub id_raw: str = "null"
+    pub method: str = ""
+    pub has_params: bool = false
+    pub tool_name: str = ""
+    pub query: str = ""
+    pub collection: Option<str> = .None
+    pub limit: u64 = 10u64
+    pub docid: str = ""
+    pub pattern: str = ""
+    pub max_bytes: u64 = 10240u64
+}
+
+pub fn json_str(s: str) -> str {
+    "\"${qmd.formatter.json_escape(s)}\""
+}
+
+pub fn json_opt_str(v: Option<str>) -> str {
+    match v {
+        .Some(s) => json_str(s),
+        .None => "null",
+    }
+}
+
+pub fn json_bool(b: bool) -> str {
+    if b { "true" } else { "false" }
+}
+
+pub fn json_u64(n: u64) -> str {
+    "${n}"
+}
+
+priv fn cursor_opt_str(c: std.json.Cursor, key: str) -> Option<str> {
+    try { c.opt_str(key)? } catch { std.json.Bad { .. } => .None }
+}
+
+priv fn cursor_opt_u64(c: std.json.Cursor, key: str) -> Option<u64> {
+    try { c.opt_u64(key)? } catch { std.json.Bad { .. } => .None }
+}
+
+priv fn cursor_opt_bool(c: std.json.Cursor, key: str) -> Option<bool> {
+    try { c.opt_bool(key)? } catch { std.json.Bad { .. } => .None }
+}
+
+priv fn cursor_kind(c: std.json.Cursor) -> Option<std.json.Kind> {
+    try { .Some(c.kind()?) } catch { std.json.Bad { .. } => .None }
+}
+
+priv fn cursor_field(c: std.json.Cursor, key: str) -> Option<std.json.Cursor> {
+    try { c.get_field(key)? } catch { std.json.Bad { .. } => .None }
+}
+
+priv fn cursor_raw(c: std.json.Cursor) -> Option<str> {
+    let raw: Option<[u8]> = try { .Some(c.raw()?) } catch { std.json.Bad { .. } => .None }
+    match raw {
+        .Some(b) => try { .Some(std.bytes.to_str(b)?) } catch { std.Malformed { .. } => .None },
+        .None => .None,
+    }
+}
+
+/// Parse one JSON-RPC request line into the fields the MCP handlers need.
+pub fn parse_call(line: str) -> Result<McpCall, str> {
+    let bytes: [u8] = line
+    let root: std.json.Cursor = std.json.Cursor.new(bytes)
+    let kind: std.json.Kind = match cursor_kind(root) {
+        .Some(k) => k,
+        .None => return .Err("invalid JSON"),
+    }
+    if kind != std.json.Kind.Object {
+        return .Err("invalid type: expected a JSON object")
+    }
+    let id_raw: str = match cursor_field(root, "id") {
+        .Some(c) => cursor_raw(c) ?? "null",
+        .None => "null",
+    }
+    let method: str = match cursor_opt_str(root, "method") {
+        .Some(m) => m,
+        .None => return .Err("missing field `method`"),
+    }
+    let call: McpCall = McpCall { id_raw, method, ..McpCall {} }
+    match cursor_field(root, "params") {
+        .Some(p) => {
+            let pkind: std.json.Kind = match cursor_kind(p) {
+                .Some(k) => k,
+                .None => return .Err("invalid JSON"),
+            }
+            if pkind != std.json.Kind.Null {
+                call.has_params = true
+                call.tool_name = cursor_opt_str(p, "name") ?? ""
+                match cursor_field(p, "arguments") {
+                    .Some(a) => {
+                        let akind: std.json.Kind = match cursor_kind(a) {
+                            .Some(k) => k,
+                            .None => return .Err("invalid JSON"),
+                        }
+                        if akind == std.json.Kind.Object {
+                            call.query = cursor_opt_str(a, "query") ?? ""
+                            call.collection = cursor_opt_str(a, "collection")
+                            call.limit = cursor_opt_u64(a, "limit") ?? 10u64
+                            call.docid = cursor_opt_str(a, "docid") ?? ""
+                            call.pattern = cursor_opt_str(a, "pattern") ?? ""
+                            call.max_bytes = cursor_opt_u64(a, "max_bytes") ?? 10240u64
+                        }
+                    },
+                    .None => (),
+                }
+            }
+        },
+        .None => (),
+    }
+    .Ok(call)
+}
+
+// ─── Pretty payloads ────────────────────────────────────────────────────────
+
+pub fn pretty_search_items(results: Vec<qmd.document.SearchResult>, include_context: bool) -> str {
+    if results.len() == 0u64 {
+        return "[]"
+    }
+    let out: str = "[\n"
+    for i in 0..results.len() {
+        let r: qmd.document.SearchResult = results[i].clone()
+        out.push("  {\n")
+        if include_context {
+            out.push("    \"context\": ${json_opt_str(r.doc.context)},\n")
+        }
+        out.push("    \"docid\": ${json_str(r.doc.docid())},\n")
+        out.push("    \"file\": ${json_str(r.doc.display_path())},\n")
+        out.push("    \"score\": ${qmd.formatter.json_f64(r.score)},\n")
+        out.push("    \"title\": ${json_str(r.doc.title)}\n")
+        out.push("  }")
+        if i + 1u64 < results.len() {
+            out.push(",")
+        }
+        out.push("\n")
+    }
+    out.push("]")
+    out
+}
+
+pub fn pretty_collections(cols: Vec<qmd.store.CollectionInfo>, include_last_modified: bool) -> str {
+    if cols.len() == 0u64 {
+        return "[]"
+    }
+    let out: str = "[\n"
+    for i in 0..cols.len() {
+        let c: qmd.store.CollectionInfo = cols[i].clone()
+        out.push("  {\n")
+        out.push("    \"docs\": ${c.active_count},\n")
+        if include_last_modified {
+            out.push("    \"last_modified\": ${json_opt_str(c.last_modified)},\n")
+        }
+        out.push("    \"name\": ${json_str(c.name)},\n")
+        out.push("    \"path\": ${json_str(c.pwd)}\n")
+        out.push("  }")
+        if i + 1u64 < cols.len() {
+            out.push(",")
+        }
+        out.push("\n")
+    }
+    out.push("]")
+    out
+}
+
+pub fn pretty_status(stats: qmd.store.IndexStats) -> str {
+    let out: str = "{\n"
+    out.push("  \"has_vectors\": ${json_bool(stats.has_vectors)},\n")
+    out.push("  \"is_healthy\": ${json_bool(qmd.store.IndexStats.is_healthy(stats))},\n")
+    out.push("  \"needs_embedding\": ${stats.needs_embedding},\n")
+    out.push("  \"total_docs\": ${stats.total_docs}\n")
+    out.push("}")
+    out
+}
+
+pub fn pretty_multi_get(docs: Vec<qmd.document.Document>) -> str {
+    if docs.len() == 0u64 {
+        return "[]"
+    }
+    let out: str = "[\n"
+    for i in 0..docs.len() {
+        let d: qmd.document.Document = docs[i].clone()
+        let body: str = match d.body {
+            .Some(b) => b.clone(),
+            .None => "",
+        }
+        out.push("  {\n")
+        out.push("    \"body\": ${json_str(body)},\n")
+        out.push("    \"file\": ${json_str(d.display_path())},\n")
+        out.push("    \"title\": ${json_str(d.title)}\n")
+        out.push("  }")
+        if i + 1u64 < docs.len() {
+            out.push(",")
+        }
+        out.push("\n")
+    }
+    out.push("]")
+    out
+}
+
+priv fn content_text(text: str) -> str {
+    "{\"content\":[{\"text\":${json_str(text)},\"type\":\"text\"}]}"
+}
+
+priv fn stdio_error(id_raw: str, code: i64, message: str) -> str {
+    "{\"jsonrpc\":\"2.0\",\"id\":${id_raw},\"error\":{\"code\":${code},\"message\":${json_str(message)}}}"
+}
+
+priv fn http_error(id_raw: str, code: i64, message: str) -> str {
+    "{\"error\":{\"code\":${code},\"message\":${json_str(message)}},\"id\":${id_raw},\"jsonrpc\":\"2.0\"}"
+}
+
+priv fn http_result(id_raw: str, result: str) -> str {
+    "{\"id\":${id_raw},\"jsonrpc\":\"2.0\",\"result\":${result}}"
+}
+
+priv fn stdio_result(id_raw: str, result: str) -> str {
+    "{\"jsonrpc\":\"2.0\",\"id\":${id_raw},\"result\":${result}}"
+}
+
+// ─── Stdio handler ──────────────────────────────────────────────────────────
+
+pub fn stdio_handle(call: McpCall, mut store: qmd.store.Store) -> str needs { std.sys.Fs, std.sys.Clock } {
+    let id: str = call.id_raw.clone()
+    if call.method == "initialize" {
+        return stdio_result(id, INIT_RESULT.clone())
+    }
+    if call.method == "notifications/initialized" {
+        return stdio_result(id, "{}")
+    }
+    if call.method == "tools/list" {
+        return stdio_result(id, STDIO_TOOLS_RESULT.clone())
+    }
+    if call.method != "tools/call" {
+        return stdio_error(id, -32601i64, "Unknown method: ${call.method}")
+    }
+    if !call.has_params {
+        return stdio_error(id, -32600i64, "Missing params")
+    }
+    if call.tool_name == "qmd_search" {
+        let coll: Option<str> = call.collection.clone()
+        match try { qmd.store.Store.search_fts(mut store, call.query, call.limit, coll)? } {
+            .Ok(results) => {
+                let text: str = pretty_search_items(results, true)
+                stdio_result(id, content_text(text))
+            },
+            .Err(e) => stdio_error(id, -32603i64, qmd.error.Error.message(e)),
+        }
+    } else if call.tool_name == "qmd_get" || call.tool_name == "qmd_get_file" {
+        let located: Option<(str, str)> = match try { qmd.store.Store.find_document_by_docid(mut store, call.docid)? } {
+            .Ok(v) => v,
+            .Err(_) => .None,
+        }
+        let doc_opt: Option<qmd.document.Document> = match located {
+            .Some((coll, path)) => match try { qmd.store.Store.get_document(mut store, coll, path)? } {
+                .Ok(v) => v,
+                .Err(_) => .None,
+            },
+            .None => .None,
+        }
+        match doc_opt {
+            .Some(doc) => {
+                let body: str = match doc.body {
+                    .Some(b) => b.clone(),
+                    .None => "",
+                }
+                let result: str = "{\"content\":[{\"text\":${json_str(body)},\"type\":\"text\"}],\"file\":${json_str(doc.display_path())},\"title\":${json_str(doc.title)}}"
+                stdio_result(id, result)
+            },
+            .None => stdio_error(id, -32602i64, "Document not found: ${call.docid}"),
+        }
+    } else if call.tool_name == "qmd_collections" {
+        match try { qmd.store.Store.list_collections(mut store)? } {
+            .Ok(cols) => {
+                let text: str = pretty_collections(cols, true)
+                stdio_result(id, content_text(text))
+            },
+            .Err(e) => stdio_error(id, -32603i64, qmd.error.Error.message(e)),
+        }
+    } else if call.tool_name == "qmd_status" {
+        match try { qmd.store.Store.stats(mut store)? } {
+            .Ok(stats) => {
+                let text: str = pretty_status(stats)
+                stdio_result(id, content_text(text))
+            },
+            .Err(e) => stdio_error(id, -32603i64, qmd.error.Error.message(e)),
+        }
+    } else {
+        stdio_error(id, -32601i64, "Unknown tool: ${call.tool_name}")
+    }
+}
+
+pub fn run_stdio(mut store: qmd.store.Store) -> () needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio } fails { qmd.error.Error } {
+    let pending: std.bytes.Bytes = std.bytes.Bytes.new()
+    let done: bool = false
+    while !done {
+        let n: u64 = try { std.sys.Stdio.read_in(mut pending)? } catch { std.sys.IoError { .. } => break }
+        if n == 0u64 {
+            break
+        }
+        let more: bool = true
+        while more {
+            let raw: [u8] = pending.view_of()
+            let nl: Option<u64> = qmd.cli.commands.find_byte(std.bytes.to_str(raw) ?? "", 0x0au8)
+            match nl {
+                .Some(pos) => {
+                    let line_bytes: [u8] = pending.view_range(0u64, pos)
+                    let line: str = std.bytes.to_str(line_bytes) ?? ""
+                    pending.consume(pos + 1u64)
+                    process_line(line, mut store)?
+                },
+                .None => more = false,
+            }
+        }
+    }
+    let raw: [u8] = pending.view_of()
+    if raw.len() > 0u64 {
+        let line: str = std.bytes.to_str(raw) ?? ""
+        process_line(line, mut store)?
+    }
+}
+
+priv fn process_line(line: str, mut store: qmd.store.Store) -> () needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio } fails { qmd.error.Error } {
+    let trimmed: str = line.trim().clone()
+    if trimmed.is_empty() {
+        return
+    }
+    let resp: str = match parse_call(trimmed) {
+        .Ok(call) => stdio_handle(call, mut store),
+        .Err(detail) => stdio_error("null", -32700i64, "Parse error: ${detail}"),
+    }
+    qmd.cli.commands.out("${resp}\n")?
+}
+
+// ─── HTTP handler ───────────────────────────────────────────────────────────
+
+pub fn http_handle(
+    call: McpCall,
+    mut store: qmd.store.Store,
+) -> str needs { std.sys.Fs, std.sys.Clock, qmd.embed.EmbeddingEngine, qmd.rerank.RerankEngine } {
+    let id: str = call.id_raw.clone()
+    if call.method == "initialize" {
+        return http_result(id, INIT_RESULT.clone())
+    }
+    if call.method == "notifications/initialized" {
+        return http_result(id, "{}")
+    }
+    if call.method == "tools/list" {
+        return http_result(id, HTTP_TOOLS_RESULT.clone())
+    }
+    if call.method != "tools/call" {
+        return http_error(id, -32601i64, "Unknown method: ${call.method}")
+    }
+    if !call.has_params {
+        return http_error(id, -32600i64, "Missing params")
+    }
+    if call.tool_name == "qmd_search" {
+        let coll: Option<str> = call.collection.clone()
+        match try { qmd.store.Store.search_fts(mut store, call.query, call.limit, coll)? } {
+            .Ok(results) => {
+                let text: str = pretty_search_items(results, false)
+                http_result(id, content_text(text))
+            },
+            .Err(e) => http_error(id, -32603i64, qmd.error.Error.message(e)),
+        }
+    } else if call.tool_name == "qmd_vsearch" {
+        let coll: Option<str> = call.collection.clone()
+        match try { qmd.embed.EmbeddingEngine.embed_query(call.query)? } {
+            .Ok(emb) => {
+                match try { qmd.store.Store.search_vec(mut store, emb, call.limit, coll)? } {
+                    .Ok(results) => {
+                        let text: str = pretty_search_items(results, false)
+                        http_result(id, content_text(text))
+                    },
+                    .Err(e) => http_error(id, -32603i64, qmd.error.Error.message(e)),
+                }
+            },
+            .Err(e) => http_error(id, -32603i64, qmd.error.Error.message(e)),
+        }
+    } else if call.tool_name == "qmd_get" || call.tool_name == "qmd_get_file" {
+        let located: Option<(str, str)> = match try { qmd.store.Store.find_document_by_docid(mut store, call.docid)? } {
+            .Ok(v) => v,
+            .Err(_) => .None,
+        }
+        let doc_opt: Option<qmd.document.Document> = match located {
+            .Some((coll, path)) => match try { qmd.store.Store.get_document(mut store, coll, path)? } {
+                .Ok(v) => v,
+                .Err(_) => .None,
+            },
+            .None => .None,
+        }
+        match doc_opt {
+            .Some(doc) => {
+                let body: str = match doc.body {
+                    .Some(b) => b.clone(),
+                    .None => "",
+                }
+                let result: str = "{\"content\":[{\"text\":${json_str(body)},\"type\":\"text\"}],\"file\":${json_str(doc.display_path())},\"title\":${json_str(doc.title)}}"
+                http_result(id, result)
+            },
+            .None => http_error(id, -32602i64, "Document not found: ${call.docid}"),
+        }
+    } else if call.tool_name == "qmd_collections" {
+        match try { qmd.store.Store.list_collections(mut store)? } {
+            .Ok(cols) => {
+                let items: str = ""
+                for i in 0..cols.len() {
+                    let c: qmd.store.CollectionInfo = cols[i].clone()
+                    if i > 0u64 {
+                        items.push(",")
+                    }
+                    items.push("{\"docs\":${c.active_count},\"name\":${json_str(c.name)},\"path\":${json_str(c.pwd)}}")
+                }
+                http_result(id, "{\"collections\":[${items}]}")
+            },
+            .Err(e) => http_error(id, -32603i64, qmd.error.Error.message(e)),
+        }
+    } else if call.tool_name == "qmd_multi_get" {
+        let matched: Vec<qmd.document.Document> = match try { qmd.store.Store.match_files_by_glob(mut store, call.pattern)? } {
+            .Ok(v) => v,
+            .Err(_) => [],
+        }
+        let docs: Vec<qmd.document.Document> = []
+        for d in matched {
+            match try { qmd.store.Store.get_document(mut store, d.collection, d.path)? } {
+                .Ok(.Some(full_doc)) => {
+                    let body_len: u64 = match full_doc.body {
+                        .Some(b) => b.len(),
+                        .None => 0u64,
+                    }
+                    if body_len <= call.max_bytes {
+                        docs.push(full_doc)
+                    }
+                },
+                .Ok(.None) => (),
+                .Err(_) => (),
+            }
+        }
+        let text: str = pretty_multi_get(docs)
+        http_result(id, content_text(text))
+    } else if call.tool_name == "qmd_status" {
+        match try { qmd.store.Store.stats(mut store)? } {
+            .Ok(stats) => {
+                let result: str = "{\"has_vectors\":${json_bool(stats.has_vectors)},\"is_healthy\":${json_bool(qmd.store.IndexStats.is_healthy(stats))},\"needs_embedding\":${stats.needs_embedding},\"total_docs\":${stats.total_docs}}"
+                http_result(id, result)
+            },
+            .Err(e) => http_error(id, -32603i64, qmd.error.Error.message(e)),
+        }
+    } else if call.tool_name == "qmd_query" {
+        let coll: Option<str> = call.collection.clone()
+        let queries: Vec<qmd.search.Query> = qmd.search.Query.expand_simple(call.query)
+        let opts: qmd.store.SearchOptions = qmd.store.SearchOptions { expand: false, rerank: false }
+        let results: Vec<qmd.document.SearchResult> = qmd.store.Store.search_with_queries(
+            mut store,
+            call.query,
+            queries,
+            call.limit,
+            coll,
+            opts,
+        )
+        let text: str = pretty_search_items(results, false)
+        http_result(id, content_text(text))
+    } else {
+        http_error(id, -32601i64, "Unknown tool: ${call.tool_name}")
+    }
+}
+
+/// HTTP MCP application layer: GET /health and POST / JSON-RPC.
+pub layer McpHttpApp(db_path: str, index: str, busy_ms: u64): http.App needs { std.sys.Env, std.sys.Fs, std.sys.Clock, qmd.embed.EmbeddingEngine, qmd.rerank.RerankEngine } {
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
+        b.add(http.Method.Get, "/health", 0u32)?
+        b.add(http.Method.Post, "/", 1u32)?
+    }
+
+    fn handle(mut req: http.Request) -> http.Response {
+        if http.unmatched_response(req) is .Some(res) {
+            return res
+        }
+        match req.route_id() {
+            0u32 => http.Response.text(200u16, HEALTH_JSON.clone()).with_content_type("application/json"),
+            1u32 => {
+                let body: str = std.bytes.to_str(req.body_bytes()) ?? ""
+                let call: McpCall = match parse_call(body) {
+                    .Ok(c) => c,
+                    .Err(detail) => return http.Response.text(400u16, "Failed to parse the request body as JSON: ${detail}"),
+                }
+                let opened: Result<qmd.store.Store, qmd.error.Error> = try {
+                    .Ok(qmd.store.Store.open(db_path, qmd.collections.ConfigManager.new(index), busy_ms)?)
+                } catch {
+                    e => .Err(e),
+                }
+                match opened {
+                    .Ok(store) => {
+                        let resp: str = http_handle(call, mut store)
+                        qmd.store.Store.close(move store)
+                        http.Response.text(200u16, resp).with_content_type("application/json")
+                    },
+                    .Err(e) => {
+                        let msg: str = qmd.error.Error.message(e)
+                        let resp: str = http_error("null", -32603i64, msg)
+                        http.Response.text(200u16, resp).with_content_type("application/json")
+                    },
+                }
+            },
+            _ => http.Response.status(404u16),
+        }
+    }
+}
+
+pub fn run_http(
+    port: u16,
+    daemon: bool,
+) -> () needs { std.sys.Stdio, http.App, std.sys.Net, std.sys.Poll, std.sys.Clock } fails { qmd.error.Error } {
+    if daemon {
+        qmd.cli.commands.errln("Starting qmd MCP daemon on http://127.0.0.1:${port}...")?
+    }
+    qmd.cli.commands.errln("MCP HTTP server listening on http://127.0.0.1:${port}")?
+    qmd.cli.commands.errln("  POST /  — JSON-RPC 2.0 MCP endpoint")?
+    qmd.cli.commands.errln("  GET  /health — health check")?
+    let served: Result<(), qmd.error.Error> = try { .Ok(http.serve(port)?) } catch {
+        _ => .Err(qmd.error.Error.Io("MCP HTTP server error")),
+    }
+    match served {
+        .Ok(_) => (),
+        .Err(e) => fail e,
+    }
+}
+
+pub fn cmd_mcp_stop() -> () needs { std.sys.Stdio } fails { qmd.error.Error } {
+    qmd.cli.commands.outln("No MCP daemon is running.")?
+}

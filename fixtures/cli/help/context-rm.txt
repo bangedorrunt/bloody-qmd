@@ -1,0 +1,11 @@
+Remove a context entry (alias for remove)
+
+Usage: qmd context rm [OPTIONS] <PATH>
+
+Arguments:
+  <PATH>  Path to remove context for
+
+Options:
+      --index <INDEX>  Index name (maps to ~/.cache/qmd/<index>.sqlite)
+  -h, --help           Print help
+  -V, --version        Print version

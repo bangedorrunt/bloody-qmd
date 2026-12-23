@@ -121,6 +121,101 @@ fails { qmd.error.Error } {
     }
 }
 
+/// Result of the engine-free FTS phase of `qmd search`.
+pub enum SearchPhase {
+    Done(SearchFlowResult)
+    NeedSemantic(SearchRequest, Vec<str>)
+}
+
+priv fn run_fts_plain(
+    mut store: qmd.store.Store,
+    query: str,
+    collections: Vec<str>,
+    limit: u64,
+) -> Vec<qmd.document.SearchResult> needs { std.sys.Fs } fails { qmd.error.Error } {
+    if collections.len() > 1u64 {
+        let all: Vec<qmd.document.SearchResult> = []
+        for coll in collections {
+            let r: Vec<qmd.document.SearchResult> = qmd.store.Store.search_fts(mut store, query, limit, .Some(coll.clone()))?
+            for item in move r {
+                all.push(item)
+            }
+        }
+        return dedupe_sort_truncate(all, limit)
+    }
+    let collection: Option<str> = if collections.len() == 1u64 {
+        .Some(collections[0].clone())
+    } else {
+        .None
+    }
+    qmd.store.Store.search_fts(mut store, query, limit, collection)?
+}
+
+/// Engine-free first phase of `qmd search`: runs plain FTS when it can, and
+/// returns `NeedSemantic` for `--deep`, non-FTS queries, or an empty FTS wall.
+pub fn search_fts_phase(
+    mut store: qmd.store.Store,
+    req: SearchRequest,
+) -> SearchPhase needs { std.sys.Fs } fails { qmd.error.Error } {
+    if req.query.trim().is_empty() {
+        fail qmd.error.Error.Context("query is empty")
+    }
+    if req.deep {
+        return .NeedSemantic(req.clone(), [])
+    }
+    let fts_valid: bool = qmd.search.validate_lex_query(req.query) is .None
+    if fts_valid {
+        let fts_results: Vec<qmd.document.SearchResult> = run_fts_plain(mut store, req.query, req.collections, req.limit)?
+        if fts_results.len() == 0u64 {
+            let notes: Vec<str> = ["note: FTS returned no results for \"${req.query}\"; falling back to semantic search"]
+            let next: SearchRequest = SearchRequest {
+                query: req.query.clone(),
+                collections: req.collections.clone(),
+                limit: req.limit,
+                min_score: req.min_score,
+                deep: true,
+                full: req.full,
+            }
+            return .NeedSemantic(next, notes)
+        }
+        let finalized: Vec<qmd.document.SearchResult> = finalize_results(mut store, fts_results, req.min_score, req.full)
+        return .Done(SearchFlowResult { results: finalized, notes: [] })
+    }
+    let notes: Vec<str> = ["note: query not suitable for keyword search; using semantic search"]
+    let next: SearchRequest = SearchRequest {
+        query: req.query.clone(),
+        collections: req.collections.clone(),
+        limit: req.limit,
+        min_score: req.min_score,
+        deep: true,
+        full: req.full,
+    }
+    .NeedSemantic(next, notes)
+}
+
+/// Deep/hybrid search phase of `qmd search` and `qmd query`.
+pub fn search_semantic_flow(
+    mut store: qmd.store.Store,
+    req: SearchRequest,
+) -> SearchFlowResult
+needs { std.sys.Fs, std.sys.Clock, qmd.embed.EmbeddingEngine, qmd.generate.GenerationEngine, qmd.rerank.RerankEngine }
+fails { qmd.error.Error } {
+    if req.query.trim().is_empty() {
+        fail qmd.error.Error.Context("query is empty")
+    }
+    let opts: qmd.store.SearchOptions = qmd.store.SearchOptions {}
+    let results: Vec<qmd.document.SearchResult> = run_fts(
+        mut store,
+        req.query,
+        req.collections,
+        req.limit,
+        true,
+        opts,
+    )?
+    let finalized: Vec<qmd.document.SearchResult> = finalize_results(mut store, results, req.min_score, req.full)
+    SearchFlowResult { results: finalized, notes: [] }
+}
+
 /// `qmd search`: FTS with semantic fallback, or deep hybrid search.
 pub fn search_flow(
     mut store: qmd.store.Store,
@@ -129,67 +224,33 @@ pub fn search_flow(
 needs { std.sys.Fs, std.sys.Clock, qmd.embed.EmbeddingEngine, qmd.generate.GenerationEngine, qmd.rerank.RerankEngine }
 fails { qmd.error.Error } {
     if req.query.trim().is_empty() {
-        fail qmd.error.Error.Config("query is empty")
+        fail qmd.error.Error.Context("query is empty")
     }
     let notes: Vec<str> = []
-    let fts_valid: bool = qmd.search.validate_lex_query(req.query) is .None
-    let opts: qmd.store.SearchOptions = qmd.store.SearchOptions {}
-    let results: Vec<qmd.document.SearchResult> = if req.deep {
-        run_fts(mut store, req.query, req.collections, req.limit, true, opts)?
-    } else if fts_valid {
-        let fts_results: Vec<qmd.document.SearchResult> = run_fts(
-            mut store,
-            req.query,
-            req.collections,
-            req.limit,
-            false,
-            opts,
-        )?
-        if fts_results.len() == 0u64 {
-            notes.push("note: FTS returned no results for \"${req.query}\"; falling back to semantic search")
-            match try { run_fts(mut store, req.query, req.collections, req.limit, true, opts)? } {
-                .Ok(v) => v,
-                .Err(_) => [],
+    match search_fts_phase(mut store, req)? {
+        .Done(res) => res,
+        .NeedSemantic(next, phase_notes) => {
+            for n in phase_notes {
+                notes.push(n.clone())
             }
-        } else {
-            fts_results
-        }
-    } else {
-        notes.push("note: query not suitable for keyword search; using semantic search")
-        match try { run_fts(mut store, req.query, req.collections, req.limit, true, opts)? } {
-            .Ok(v) => v,
-            .Err(_) => [],
-        }
+            let res: SearchFlowResult = search_semantic_flow(mut store, next)?
+            for n in res.notes {
+                notes.push(n.clone())
+            }
+            SearchFlowResult { results: res.results, notes }
+        },
     }
-    let finalized: Vec<qmd.document.SearchResult> = finalize_results(mut store, results, req.min_score, req.full)
-    SearchFlowResult { results: finalized, notes }
 }
 
-/// `qmd vsearch`: vector search with keyword/hybrid fallback for invalid queries.
-pub fn vsearch_flow(
+/// `qmd vsearch` valid-query path: embed the query and search vectors.
+pub fn vsearch_embed_flow(
     mut store: qmd.store.Store,
     req: SearchRequest,
 ) -> SearchFlowResult
-needs { std.sys.Fs, std.sys.Clock, qmd.embed.EmbeddingEngine, qmd.generate.GenerationEngine, qmd.rerank.RerankEngine }
+needs { std.sys.Fs, qmd.embed.EmbeddingEngine }
 fails { qmd.error.Error } {
     if req.query.trim().is_empty() {
-        fail qmd.error.Error.Config("query is empty")
-    }
-    if qmd.search.validate_vec_query(req.query) is .Some(_) {
-        let fallback_req: SearchRequest = SearchRequest {
-            query: req.query.clone(),
-            collections: req.collections.clone(),
-            limit: req.limit,
-            min_score: .None,
-            deep: false,
-            full: req.full,
-        }
-        let fallback: SearchFlowResult = search_flow(mut store, fallback_req)?
-        let combined_notes: Vec<str> = ["note: query not suitable for semantic search; falling back to keyword/hybrid search"]
-        for n in fallback.notes {
-            combined_notes.push(n.clone())
-        }
-        return SearchFlowResult { results: fallback.results, notes: combined_notes }
+        fail qmd.error.Error.Context("query is empty")
     }
     let emb: Vec<f32> = qmd.embed.EmbeddingEngine.embed_query(req.query)?
     let results: Vec<qmd.document.SearchResult> = if req.collections.len() > 1u64 {
@@ -214,6 +275,35 @@ fails { qmd.error.Error } {
     SearchFlowResult { results: finalized, notes: [] }
 }
 
+/// `qmd vsearch`: vector search with keyword/hybrid fallback for invalid queries.
+pub fn vsearch_flow(
+    mut store: qmd.store.Store,
+    req: SearchRequest,
+) -> SearchFlowResult
+needs { std.sys.Fs, std.sys.Clock, qmd.embed.EmbeddingEngine, qmd.generate.GenerationEngine, qmd.rerank.RerankEngine }
+fails { qmd.error.Error } {
+    if req.query.trim().is_empty() {
+        fail qmd.error.Error.Context("query is empty")
+    }
+    if qmd.search.validate_vec_query(req.query) is .Some(_) {
+        let fallback_req: SearchRequest = SearchRequest {
+            query: req.query.clone(),
+            collections: req.collections.clone(),
+            limit: req.limit,
+            min_score: .None,
+            deep: false,
+            full: req.full,
+        }
+        let fallback: SearchFlowResult = search_flow(mut store, fallback_req)?
+        let combined_notes: Vec<str> = ["note: query not suitable for semantic search; falling back to keyword/hybrid search"]
+        for n in fallback.notes {
+            combined_notes.push(n.clone())
+        }
+        return SearchFlowResult { results: fallback.results, notes: combined_notes }
+    }
+    vsearch_embed_flow(mut store, req)?
+}
+
 /// `qmd query`: full hybrid search (BM25 + vector + expansion + reranking).
 pub fn query_flow(
     mut store: qmd.store.Store,
@@ -221,17 +311,7 @@ pub fn query_flow(
 ) -> SearchFlowResult
 needs { std.sys.Fs, std.sys.Clock, qmd.embed.EmbeddingEngine, qmd.generate.GenerationEngine, qmd.rerank.RerankEngine }
 fails { qmd.error.Error } {
-    let opts: qmd.store.SearchOptions = qmd.store.SearchOptions {}
-    let results: Vec<qmd.document.SearchResult> = run_fts(
-        mut store,
-        req.query,
-        req.collections,
-        req.limit,
-        true,
-        opts,
-    )?
-    let finalized: Vec<qmd.document.SearchResult> = finalize_results(mut store, results, req.min_score, req.full)
-    SearchFlowResult { results: finalized, notes: [] }
+    search_semantic_flow(mut store, req)?
 }
 
 priv fn embed_deadline(timeout_minutes: u64) -> Option<u64> needs { std.sys.Clock, std.sys.Env } {

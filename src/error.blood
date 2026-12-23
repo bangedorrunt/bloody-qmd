@@ -12,6 +12,7 @@ pub enum Error {
     CollectionNotFound(str)
     DocumentNotFound(str)
     Model(str)
+    Context(str)
 }
 
 /// Render an error the way the Rust `Display` impl does.
@@ -26,6 +27,7 @@ pub fn Error.message(e: Error) -> str {
         Error.CollectionNotFound(m) => "collection not found: $m",
         Error.DocumentNotFound(m) => "document not found: $m",
         Error.Model(m) => "model: $m",
+        Error.Context(m) => "$m",
     }
 }
 

@@ -1,0 +1,8 @@
+Remove all downloaded model files from the cache
+
+Usage: qmd models clean [OPTIONS]
+
+Options:
+      --index <INDEX>  Index name (maps to ~/.cache/qmd/<index>.sqlite)
+  -h, --help           Print help
+  -V, --version        Print version

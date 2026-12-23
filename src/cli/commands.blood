@@ -1,0 +1,966 @@
+namespace qmd.cli.commands
+
+// Store-backed CLI commands ported from `qmd-cli/src/main.rs`: add, collection
+// management, context, reindex, get, multi-get, ls, cleanup, snapshot, status,
+// doctor, and sql. Search/embed/model/MCP commands live in sibling modules.
+
+// ─── Output helpers ─────────────────────────────────────────────────────────
+
+pub fn out(s: str) -> () needs { std.sys.Stdio } fails { qmd.error.Error } {
+    try { std.sys.Stdio.write_out(s)? } catch { std.sys.IoError { .. } => fail qmd.error.Error.Io("failed to write stdout") }
+}
+
+pub fn outln(s: str) -> () needs { std.sys.Stdio } fails { qmd.error.Error } {
+    out("${s}\n")?
+}
+
+pub fn err(s: str) -> () needs { std.sys.Stdio } fails { qmd.error.Error } {
+    try { std.sys.Stdio.write_err_bytes(std.bytes.of_str(s))? } catch { std.sys.IoError { .. } => fail qmd.error.Error.Io("failed to write stderr") }
+}
+
+pub fn errln(s: str) -> () needs { std.sys.Stdio } fails { qmd.error.Error } {
+    err("${s}\n")?
+}
+
+priv fn color_enabled(fd: i32) -> bool needs { std.sys.Env, std.sys.Stdio } {
+    if std.sys.Env.var("NO_COLOR").is_some() {
+        return false
+    }
+    std.sys.Stdio.is_tty(fd)
+}
+
+pub fn paint(s: str, code: str, fd: i32) -> str needs { std.sys.Env, std.sys.Stdio } {
+    if color_enabled(fd) {
+        "\x1b[${code}m${s}\x1b[0m"
+    } else {
+        s.clone()
+    }
+}
+
+pub fn bold(s: str, fd: i32) -> str needs { std.sys.Env, std.sys.Stdio } { paint(s, "1", fd) }
+pub fn dim(s: str, fd: i32) -> str needs { std.sys.Env, std.sys.Stdio } { paint(s, "2", fd) }
+pub fn green(s: str, fd: i32) -> str needs { std.sys.Env, std.sys.Stdio } { paint(s, "32", fd) }
+pub fn yellow(s: str, fd: i32) -> str needs { std.sys.Env, std.sys.Stdio } { paint(s, "33", fd) }
+pub fn red(s: str, fd: i32) -> str needs { std.sys.Env, std.sys.Stdio } { paint(s, "31", fd) }
+pub fn cyan(s: str, fd: i32) -> str needs { std.sys.Env, std.sys.Stdio } { paint(s, "36", fd) }
+pub fn green_bold(s: str, fd: i32) -> str needs { std.sys.Env, std.sys.Stdio } { paint(s, "1;32", fd) }
+pub fn cyan_bold(s: str, fd: i32) -> str needs { std.sys.Env, std.sys.Stdio } { paint(s, "1;36", fd) }
+pub fn red_bold(s: str, fd: i32) -> str needs { std.sys.Env, std.sys.Stdio } { paint(s, "1;31", fd) }
+
+pub fn char_count(s: str) -> u64 {
+    let n: u64 = 0u64
+    for _ in s.chars() {
+        n += 1u64
+    }
+    n
+}
+
+pub fn pad_right(s: str, width: u64) -> str {
+    let n: u64 = char_count(s)
+    if n >= width {
+        return s.clone()
+    }
+    let out: str = s.clone()
+    for _ in 0..(width - n) {
+        out.push(" ")
+    }
+    out
+}
+
+pub fn format_size(bytes: u64) -> str {
+    if bytes < 1024u64 {
+        "${bytes} B"
+    } else if bytes < 1_048_576u64 {
+        "${qmd.formatter.format_fixed(bytes.to_f64() / 1024.0, 1u64)} KB"
+    } else {
+        "${qmd.formatter.format_fixed(bytes.to_f64() / 1_048_576.0, 1u64)} MB"
+    }
+}
+
+pub fn add_line_numbers_cli(text: str, start: u64) -> str {
+    let lines: Vec<str> = text.lines()
+    let out: Vec<str> = []
+    for i in 0..lines.len() {
+        let n: u64 = start + i
+        let num: str = "${n}"
+        let pad: str = ""
+        let len: u64 = num.len()
+        if len < 6u64 {
+            for _ in 0..(6u64 - len) {
+                pad.push(" ")
+            }
+        }
+        out.push("${pad}${num}  ${lines[i]}")
+    }
+    std.text.join(out, "\n")
+}
+
+pub fn basename(path: str) -> str {
+    let end: u64 = path.len()
+    while end > 1u64 && path.byte(end - 1u64) == 0x2fu8 {
+        end -= 1u64
+    }
+    let start: u64 = 0u64
+    let i: u64 = 0u64
+    while i < end {
+        if path.byte(i) == 0x2fu8 {
+            start = i + 1u64
+        }
+        i += 1u64
+    }
+    let base: view str = path[start..end]
+    base.to_owned()
+}
+
+pub fn find_byte(s: str, needle: u8) -> Option<u64> {
+    let i: u64 = 0u64
+    while i < s.len() {
+        if s.byte(i) == needle {
+            return .Some(i)
+        }
+        i += 1u64
+    }
+    .None
+}
+
+pub fn rfind_byte(s: str, needle: u8) -> Option<u64> {
+    let i: u64 = s.len()
+    while i > 0u64 {
+        i -= 1u64
+        if s.byte(i) == needle {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+pub fn split_once_byte(s: str, sep: u8) -> Option<(str, str)> {
+    match find_byte(s, sep) {
+        .Some(i) => {
+            let a: str = s[0..i].clone()
+            let b: str = s[i + 1u64..].clone()
+            .Some((a, b))
+        },
+        .None => .None,
+    }
+}
+
+pub fn parse_virtual_path_or_cwd(input: str) -> (str, str) {
+    if input.starts_with("qmd://") {
+        let rest: str = input[6u64..].clone()
+        return match split_once_byte(rest, 0x2fu8) {
+            .Some((coll, prefix)) => (coll, prefix),
+            .None => (rest, ""),
+        }
+    }
+    if input == "." || input == "./" {
+        return ("", "")
+    }
+    match split_once_byte(input, 0x2fu8) {
+        .Some((coll, prefix)) => (coll, prefix),
+        .None => (input.clone(), ""),
+    }
+}
+
+pub fn read_line_stdin() -> str needs { std.sys.Stdio } {
+    let buf: std.bytes.Bytes = std.bytes.Bytes.new()
+    let done: bool = false
+    while !done {
+        let n: u64 = std.sys.Stdio.read_in(mut buf) ?? 0u64
+        if n == 0u64 {
+            break
+        }
+        let s: str = buf.to_str() ?? ""
+        match find_byte(s, 0x0au8) {
+            .Some(pos) => {
+                let line: str = s[0..pos].clone()
+                return line.trim().clone()
+            },
+            .None => (),
+        }
+    }
+    let s: str = buf.to_str() ?? ""
+    s.trim().clone()
+}
+
+priv fn rfc3339_30_days_ago() -> str needs { std.sys.Clock } {
+    let now: str = qmd.store.now_rfc3339()
+    let ts: std.time.Timestamp = try { std.time.parse_rfc3339(now)? } catch { std.Malformed { .. } => return now }
+    let cutoff: std.time.Timestamp = try { std.time.add(ts, std.time.seconds(-2_592_000i64))? } catch { std.Overflow { .. } => ts }
+    qmd.store.format_rfc3339_seconds(cutoff)
+}
+
+// ─── add / collection / collections / remove ────────────────────────────────
+
+pub fn cmd_add(
+    mut store: qmd.store.Store,
+    path: Option<str>,
+    name: Option<str>,
+    mask: str,
+) -> () needs { std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Stdio } fails { qmd.error.Error } {
+    let abs_path: str = match path {
+        .Some(p) => p,
+        .None => ".",
+    }
+    let exists: bool = try { std.sys.Fs.exists(abs_path)? } catch { std.sys.IoError { .. } => false }
+    if !exists {
+        fail qmd.error.Error.Context("path not found: ${abs_path}: No such file or directory (os error 2)")
+    }
+    let abs: str = try { std.sys.Fs.resolve(abs_path)? } catch { std.sys.IoError { .. } => fail qmd.error.Error.Context("path not found: ${abs_path}: No such file or directory (os error 2)") }
+    let collection: str = match name {
+        .Some(n) => n,
+        .None => {
+            let base: str = basename(abs)
+            if base.is_empty() { "default" } else { base }
+        },
+    }
+    if !qmd.collections.is_valid_name(collection) {
+        fail qmd.error.Error.Context("invalid collection name '${collection}' (use letters, digits, - or _)")
+    }
+    let stored_path: str = qmd.collections.tilde_path(abs, qmd.config.home_dir())
+    let cfg: qmd.collections.ConfigManager = qmd.store.Store.config(store)
+    cfg.add(collection, stored_path, mask)?
+    qmd.store.Store.reload_config(mut store)?
+    errln("${green_bold("Adding", 2)} '${collection}' → ${stored_path}  (${mask})")?
+    let res: (u64, u64, u64) = try {
+        qmd.store.Store.ingest_collection(mut store, collection, abs, mask, qmd.store.IngestOptions { prune: false, force: false })?
+    } catch {
+        e => fail qmd.error.Error.Context("ingestion failed for '${collection}': ${qmd.error.Error.message(e)}"),
+    }
+    let (added, updated, removed) = res
+    errln("${green_bold("Done.", 2)} ${added} added  ${updated} updated  ${removed} removed")?
+}
+
+pub fn cmd_collections(mut store: qmd.store.Store) -> () needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } fails { qmd.error.Error } {
+    qmd.store.Store.reload_config(mut store)?
+    let cols: Vec<qmd.store.CollectionInfo> = qmd.store.Store.list_collections(mut store)?
+    if cols.len() == 0u64 {
+        outln("No collections. Use `qmd collection add .` to add one.")?
+        return
+    }
+    outln("${bold("Collections", 1)} (${cols.len()}):\n")?
+    for c in cols {
+        outln("${cyan_bold(c.name, 1)} ${dim("(qmd://${c.name}/)", 1)}")?
+        outln("  ${dim("Pattern:", 1)}  ${c.glob_pattern}")?
+        outln("  ${dim("Files:  ", 1)}  ${c.active_count}")?
+        let updated: str = match c.last_modified {
+            .Some(v) => v,
+            .None => "never",
+        }
+        outln("  ${dim("Updated:", 1)}  ${updated}")?
+        outln("")?
+    }
+}
+
+pub fn cmd_remove(
+    mut store: qmd.store.Store,
+    name: str,
+    yes: bool,
+) -> () needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } fails { qmd.error.Error } {
+    if !yes {
+        err("Remove collection '${name}'? This cannot be undone. [y/N] ")?
+        let line: str = read_line_stdin()
+        let lower: str = std.text.ascii_lower_str(line)
+        if lower != "y" && lower != "yes" {
+            outln("Aborted.")?
+            return
+        }
+    }
+    let res: (u64, u64) = qmd.store.Store.remove_collection_documents(mut store, name)?
+    let (docs, content) = res
+    let cfg: qmd.collections.ConfigManager = qmd.store.Store.config(store)
+    let _ = cfg.remove(name)?
+    qmd.store.Store.reload_config(mut store)?
+    outln("Removed collection '${name}': ${docs} documents, ${content} content entries.")?
+}
+
+pub fn cmd_rename(
+    mut store: qmd.store.Store,
+    old_name: str,
+    new_name: str,
+) -> () needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } fails { qmd.error.Error } {
+    if !qmd.collections.is_valid_name(new_name) {
+        fail qmd.error.Error.Context("invalid collection name '${new_name}' (use letters, digits, - or _)")
+    }
+    let cfg: qmd.collections.ConfigManager = qmd.store.Store.config(store)
+    let renamed: bool = cfg.rename(old_name, new_name)?
+    if !renamed {
+        fail qmd.error.Error.Context("collection '${old_name}' not found")
+    }
+    qmd.store.Store.rename_collection_documents(mut store, old_name, new_name)?
+    qmd.store.Store.reload_config(mut store)?
+    outln("Renamed '${old_name}' → '${new_name}'.")?
+}
+
+// ─── context ────────────────────────────────────────────────────────────────
+
+pub fn cmd_context_add(
+    mut store: qmd.store.Store,
+    arg1: str,
+    arg2: Option<str>,
+) -> () needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } fails { qmd.error.Error } {
+    let path_raw: str = match arg2 {
+        .Some(desc) => {
+            let _ = desc
+            arg1.clone()
+        },
+        .None => ".",
+    }
+    let description: str = match arg2 {
+        .Some(desc) => desc,
+        .None => arg1.clone(),
+    }
+    let (coll, prefix) = parse_virtual_path_or_cwd(path_raw)
+    let cfg: qmd.collections.ConfigManager = qmd.store.Store.config(store)
+    let ok: bool = cfg.add_context(coll, prefix, description)?
+    if ok {
+        let _ = qmd.store.Store.refresh_contexts(mut store)?
+        outln("Context added for '${coll}/${prefix}'.")?
+    } else {
+        fail qmd.error.Error.Context("collection '${coll}' not found")
+    }
+}
+
+pub fn cmd_context_remove(
+    mut store: qmd.store.Store,
+    path: str,
+) -> () needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } fails { qmd.error.Error } {
+    let (coll, prefix) = parse_virtual_path_or_cwd(path)
+    let cfg: qmd.collections.ConfigManager = qmd.store.Store.config(store)
+    let ok: bool = cfg.remove_context(coll, prefix)?
+    if ok {
+        let _ = qmd.store.Store.refresh_contexts(mut store)?
+        outln("Context removed.")?
+    } else {
+        outln("No context entry found.")?
+    }
+}
+
+pub fn cmd_context_list(mut store: qmd.store.Store) -> () needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } fails { qmd.error.Error } {
+    let cfg: qmd.collections.ConfigManager = qmd.store.Store.config(store)
+    let collections: Map<str, qmd.collections.Collection> = cfg.list()?
+    let names: Vec<str> = qmd.collections.sorted_map_keys(collections)
+    let any: bool = false
+    for name in names {
+        let coll: qmd.collections.Collection = match collections.lookup(name) {
+            .Some(c) => c,
+            .None => continue,
+        }
+        match coll.context {
+            .Some(map) => {
+                if map.len() > 0u64 {
+                    outln(cyan_bold(name, 1))?
+                    let keys: Vec<str> = qmd.collections.sorted_map_keys(map)
+                    for prefix in keys {
+                        let display: str = if prefix.is_empty() || prefix == "/" {
+                            "/"
+                        } else {
+                            "  ${prefix}"
+                        }
+                        outln(display)?
+                        let text: str = map.lookup(prefix) ?? ""
+                        outln("    ${dim(text, 1)}")?
+                    }
+                    any = true
+                }
+            },
+            .None => (),
+        }
+    }
+    if !any {
+        outln("No contexts configured. Use 'qmd context add' to add one.")?
+    }
+}
+
+pub fn cmd_context_check(mut store: qmd.store.Store) -> () needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } fails { qmd.error.Error } {
+    let cfg: qmd.collections.ConfigManager = qmd.store.Store.config(store)
+    let collections: Map<str, qmd.collections.Collection> = cfg.list()?
+    let names: Vec<str> = qmd.collections.sorted_map_keys(collections)
+    let missing: Vec<str> = []
+    for name in names {
+        let coll: qmd.collections.Collection = match collections.lookup(name) {
+            .Some(c) => c,
+            .None => continue,
+        }
+        let has_ctx: bool = match coll.context {
+            .Some(m) => m.len() > 0u64,
+            .None => false,
+        }
+        if !has_ctx {
+            missing.push(name.clone())
+        }
+    }
+    if missing.len() == 0u64 {
+        outln("All collections have context configured.")?
+    } else {
+        outln("${yellow("Warning:", 1)} Collections without any context:\n")?
+        for name in missing {
+            outln("  ${cyan(name, 1)}  ${dim("(qmd://${name}/)", 1)}")?
+            outln("    ${dim("Suggestion: qmd context add qmd://${name}/ \"Description of ${name}\"", 1)}")?
+        }
+    }
+}
+
+// ─── index / update ─────────────────────────────────────────────────────────
+
+pub fn cmd_reindex(
+    mut store: qmd.store.Store,
+    name: Option<str>,
+    pull: bool,
+    prune: bool,
+    force: bool,
+) -> () needs { std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Stdio } fails { qmd.error.Error } {
+    let collections: Vec<(str, qmd.collections.Collection)> = []
+    let cfg: qmd.collections.ConfigManager = qmd.store.Store.config(store)
+    match name {
+        .Some(n) => {
+            match cfg.get(n)? {
+                .Some(c) => collections.push((n.clone(), c)),
+                .None => fail qmd.error.Error.Context("collection '${n}' not found"),
+            }
+        },
+        .None => {
+            let map: Map<str, qmd.collections.Collection> = cfg.list()?
+            let keys: Vec<str> = qmd.collections.sorted_map_keys(map)
+            for k in keys {
+                match map.lookup(k) {
+                    .Some(c) => collections.push((k.clone(), c)),
+                    .None => (),
+                }
+            }
+        },
+    }
+    if collections.len() == 0u64 {
+        outln("No collections to index.")?
+        return
+    }
+    let db_path: str = qmd.store.Store.db_path(store)
+    match try { qmd.store.Store.backup_database(db_path)? } {
+        .Ok(path) => errln("backup: ${path}")?,
+        .Err(e) => errln("warning: pre-reindex backup failed: ${qmd.error.Error.message(e)}")?,
+    }
+    let total_added: u64 = 0u64
+    let total_updated: u64 = 0u64
+    let total_removed: u64 = 0u64
+    let home: Option<str> = qmd.config.home_dir()
+    for pair in collections {
+        let (coll_name, coll_cfg) = pair
+        let root: str = qmd.collections.resolved_path(coll_cfg, home)
+        if pull {
+            let git_dir: str = std.path.join(root, ".git")
+            let has_git: bool = try { std.sys.Fs.exists(git_dir)? } catch { std.sys.IoError { .. } => false }
+            if has_git {
+                err("  git pull '${coll_name}'… ")?
+                let cmd = std.sys.argv_command(["git", "-C", root.clone(), "pull", "--ff-only", "--quiet"])
+                cmd.stdout = std.sys.Stream.Inherit
+                cmd.stderr = std.sys.Stream.Inherit
+                match try { std.sys.Process.run_status(cmd)? } {
+                    .Ok(out) => {
+                        match out.status {
+                            .Code { code } => {
+                                if code == 0u8 { errln("ok")? } else { errln("exit ${code}")? }
+                            },
+                            .Signal { .. } => errln("exit -1")?,
+                            .Unknown => errln("exit -1")?,
+                        }
+                    },
+                    .Err(_) => errln("error: git pull failed")?,
+                }
+            }
+        }
+        err("Indexing '${coll_name}'… ")?
+        match try {
+            qmd.store.Store.ingest_collection(
+                mut store,
+                coll_name,
+                root,
+                coll_cfg.pattern,
+                qmd.store.IngestOptions { prune, force },
+            )?
+        } {
+            .Ok(res) => {
+                let (a, u, r) = res
+                errln("+${a} ~${u} -${r}")?
+                total_added += a
+                total_updated += u
+                total_removed += r
+            },
+            .Err(e) => errln("${red("error:", 2)} ${qmd.error.Error.message(e)}")?,
+        }
+    }
+    let purged: u64 = if prune {
+        qmd.store.Store.delete_inactive_documents(mut store) ?? 0u64
+    } else {
+        let cutoff: str = rfc3339_30_days_ago()
+        qmd.store.Store.purge_inactive_older_than(mut store, cutoff) ?? 0u64
+    }
+    let content: u64 = qmd.store.Store.cleanup_orphaned_content(mut store) ?? 0u64
+    let vectors: u64 = qmd.store.Store.cleanup_orphaned_vectors(mut store) ?? 0u64
+    if purged > 0u64 || content > 0u64 || vectors > 0u64 {
+        errln("lifecycle: purged ${purged} inactive docs, reclaimed ${content} content, ${vectors} vectors")?
+    }
+    errln("${bold("Total:", 2)} +${total_added} ~${total_updated} -${total_removed}")?
+}
+
+// ─── get / multi-get / ls ───────────────────────────────────────────────────
+
+priv fn fall_through_fuzzy(
+    mut store: qmd.store.Store,
+    docid: str,
+) -> (str, str) needs { std.sys.Fs } fails { qmd.error.Error } {
+    let hits: Vec<qmd.store.FuzzyMatch> = qmd.store.Store.find_similar_files(mut store, docid, 1u64)?
+    if hits.len() == 0u64 {
+        fail qmd.error.Error.Context("no document matching '${docid}'")
+    }
+    let h: qmd.store.FuzzyMatch = hits[0]
+    let display: str = h.display.clone()
+    let virtual_path: str = if display.starts_with("qmd://") { display[6u64..].clone() } else { display.clone() }
+    match split_once_byte(virtual_path, 0x2fu8) {
+        .Some((coll, path)) => (coll, path),
+        .None => ("", h.path.clone()),
+    }
+}
+
+pub fn cmd_get(
+    mut store: qmd.store.Store,
+    docid: str,
+    full: bool,
+    lines: Option<u64>,
+    from: Option<u64>,
+    line_numbers: bool,
+    format: str,
+) -> () needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } fails { qmd.error.Error } {
+    let base_docid: str = docid.clone()
+    let start_line: Option<u64> = .None
+    match rfind_byte(docid, 0x3au8) {
+        .Some(pos) => {
+            let after: str = docid[pos + 1u64..].clone()
+            let parsed: Option<u64> = try { .Some(std.num.parse_u64(after)?) } catch { std.Overflow { .. } => .None, std.Malformed { .. } => .None }
+            match parsed {
+                .Some(n) => {
+                    let before: str = docid[0..pos].clone()
+                    base_docid = before
+                    start_line = .Some(n)
+                },
+                .None => (),
+            }
+        },
+        .None => (),
+    }
+    let effective_from: u64 = match start_line {
+        .Some(n) => n,
+        .None => match from {
+            .Some(n) => n,
+            .None => 1u64,
+        },
+    }
+    let located: Option<(str, str)> = qmd.store.Store.find_document_by_docid(mut store, base_docid)?
+    let collection: str = ""
+    let path: str = ""
+    match located {
+        .Some(pair) => {
+            let (c, p) = pair
+            collection = c
+            path = p
+        },
+        .None => {
+            match split_once_byte(base_docid, 0x2fu8) {
+                .Some((coll, p)) => {
+                    let direct: Option<qmd.document.Document> = qmd.store.Store.get_document(mut store, coll, p)?
+                    if direct is .Some(_) {
+                        collection = coll
+                        path = p
+                    } else {
+                        let (c2, p2) = fall_through_fuzzy(mut store, base_docid)?
+                        collection = c2
+                        path = p2
+                    }
+                },
+                .None => {
+                    let (c2, p2) = fall_through_fuzzy(mut store, base_docid)?
+                    collection = c2
+                    path = p2
+                },
+            }
+        },
+    }
+    let doc_opt: Option<qmd.document.Document> = qmd.store.Store.get_document(mut store, collection, path)?
+    let doc: qmd.document.Document = match doc_opt {
+        .Some(d) => d,
+        .None => fail qmd.error.Error.Context("document not found: ${collection}/${path}"),
+    }
+    if effective_from > 1u64 || lines is .Some(_) {
+        match doc.body {
+            .Some(body) => {
+                let all_lines: Vec<str> = body.lines()
+                let start: u64 = if effective_from > 0u64 { effective_from - 1u64 } else { 0u64 }
+                let start_c: u64 = if start > all_lines.len() { all_lines.len() } else { start }
+                let end: u64 = match lines {
+                    .Some(n) => {
+                        let e: u64 = start_c + n
+                        if e > all_lines.len() { all_lines.len() } else { e }
+                    },
+                    .None => all_lines.len(),
+                }
+                let slice_lines: Vec<str> = []
+                for i in start_c..end {
+                    slice_lines.push(all_lines[i].clone())
+                }
+                let slice: str = std.text.join(slice_lines, "\n")
+                doc.body = .Some(if line_numbers { add_line_numbers_cli(slice, effective_from) } else { slice })
+            },
+            .None => (),
+        }
+    } else if line_numbers {
+        match doc.body {
+            .Some(body) => doc.body = .Some(add_line_numbers_cli(body, 1u64)),
+            .None => (),
+        }
+    }
+    let fmt: qmd.formatter.Format = match qmd.formatter.Format.parse(format) {
+        .Some(f) => f,
+        .None => .Cli,
+    }
+    let opts: qmd.formatter.FormatOptions = qmd.formatter.FormatOptions {
+        full: full || lines is .Some(_) || effective_from > 1u64,
+        query: "",
+        line_numbers: false,
+        explain: false,
+    }
+    let rendered: str = qmd.formatter.format_document(doc, fmt, opts)
+    out(rendered)?
+}
+
+pub fn cmd_multi_get(
+    mut store: qmd.store.Store,
+    pattern: str,
+    max_bytes: u64,
+    lines: Option<u64>,
+    format: str,
+) -> () needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } fails { qmd.error.Error } {
+    let fmt: qmd.formatter.Format = match qmd.formatter.Format.parse(format) {
+        .Some(f) => f,
+        .None => .Cli,
+    }
+    let docs: Vec<qmd.document.Document> = []
+    if pattern.contains("*") || pattern.contains("?") {
+        let matched: Vec<qmd.document.Document> = qmd.store.Store.match_files_by_glob(mut store, pattern)?
+        for d in matched {
+            match qmd.store.Store.get_document(mut store, d.collection, d.path)? {
+                .Some(full_doc) => docs.push(full_doc),
+                .None => (),
+            }
+        }
+    } else {
+        let items: Vec<str> = pattern.split(",")
+        for item in items {
+            let trimmed: str = item.trim().clone()
+            if trimmed.is_empty() {
+                continue
+            }
+            let located: Option<(str, str)> = qmd.store.Store.find_document_by_docid(mut store, trimmed)?
+            let pair: Option<(str, str)> = match located {
+                .Some(p) => .Some(p),
+                .None => {
+                    let hits: Vec<qmd.store.FuzzyMatch> = qmd.store.Store.find_similar_files(mut store, trimmed, 1u64)?
+                    if hits.len() == 0u64 {
+                        .None
+                    } else {
+                        let h: qmd.store.FuzzyMatch = hits[0]
+                        let display: str = h.display.clone()
+                        let vp: str = if display.starts_with("qmd://") { display[6u64..].clone() } else { display.clone() }
+                        match split_once_byte(vp, 0x2fu8) {
+                            .Some((coll, path)) => .Some((coll, path)),
+                            .None => .Some(("", h.path.clone())),
+                        }
+                    }
+                },
+            }
+            match pair {
+                .Some((coll, path)) => {
+                    match qmd.store.Store.get_document(mut store, coll, path)? {
+                        .Some(doc) => docs.push(doc),
+                        .None => (),
+                    }
+                },
+                .None => (),
+            }
+        }
+    }
+    if docs.len() == 0u64 {
+        outln("No documents matched '${pattern}'.")?
+        return
+    }
+    let total_bytes: u64 = 0u64
+    let opts: qmd.formatter.FormatOptions = qmd.formatter.FormatOptions {
+        full: true,
+        query: "",
+        line_numbers: false,
+        explain: false,
+    }
+    for doc in mut docs {
+        let body_len: u64 = match doc.body {
+            .Some(b) => b.len(),
+            .None => 0u64,
+        }
+        if max_bytes > 0u64 && body_len > max_bytes {
+            errln("skipping ${doc.path} (${body_len / 1024u64}KB > ${max_bytes / 1024u64}KB)")?
+            continue
+        }
+        if lines is .Some(n) {
+            match doc.body {
+                .Some(body) => {
+                    let body_lines: Vec<str> = body.lines()
+                    let kept: Vec<str> = []
+                    let lim: u64 = if n < body_lines.len() { n } else { body_lines.len() }
+                    for i in 0..lim {
+                        kept.push(body_lines[i].clone())
+                    }
+                    doc.body = .Some(std.text.join(kept, "\n"))
+                },
+                .None => (),
+            }
+        }
+        let rendered: str = qmd.formatter.format_document(doc, fmt, opts)
+        if max_bytes > 0u64 && total_bytes + rendered.len() > max_bytes * 100u64 {
+            break
+        }
+        out(rendered)?
+        total_bytes += rendered.len()
+    }
+}
+
+pub fn cmd_ls(
+    mut store: qmd.store.Store,
+    path: Option<str>,
+) -> () needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } fails { qmd.error.Error } {
+    qmd.store.Store.reload_config(mut store)?
+    let collection: str = ""
+    let subpath: Option<str> = .None
+    match path {
+        .None => {
+            let cols: Vec<qmd.store.CollectionInfo> = qmd.store.Store.list_collections(mut store)?
+            if cols.len() == 0u64 {
+                outln("No collections. Run 'qmd collection add .' to index files.")?
+            } else {
+                outln("${bold("Collections", 1)}:\n")?
+                for c in cols {
+                    outln("  ${dim("qmd://", 1)}${cyan(c.name, 1)}  ${dim("(${c.active_count} files)", 1)}")?
+                }
+            }
+            return
+        },
+        .Some(p) => {
+            let rest: str = if p.starts_with("qmd://") { p[6u64..].clone() } else { p.clone() }
+            match split_once_byte(rest, 0x2fu8) {
+                .Some((coll, sub)) => {
+                    collection = coll
+                    subpath = .Some(sub)
+                },
+                .None => {
+                    collection = rest
+                    subpath = .None
+                },
+            }
+        },
+    }
+    let files: Vec<qmd.store.FileEntry> = qmd.store.Store.list_files(mut store, collection, subpath)?
+    if files.len() == 0u64 {
+        let sub_disp: str = match subpath {
+            .Some(p) => "/${p}",
+            .None => "",
+        }
+        outln("No files in '${collection}'${sub_disp}.")?
+        return
+    }
+    for f in files {
+        outln("${dim(format_size(f.size), 1)}  ${dim(f.modified_at, 1)}  ${dim("qmd://", 1)}${dim(collection, 1)}${dim("//", 1)}${cyan(f.path, 1)}")?
+    }
+}
+
+// ─── cleanup / snapshot / status / doctor / sql ─────────────────────────────
+
+pub fn cmd_cleanup(mut store: qmd.store.Store) -> () needs { std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Stdio } fails { qmd.error.Error } {
+    err("Deleting inactive documents… ")?
+    let inactive: u64 = qmd.store.Store.delete_inactive_documents(mut store)?
+    outln("${inactive} documents removed")?
+    err("Cleaning orphaned content… ")?
+    let content: u64 = qmd.store.Store.cleanup_orphaned_content(mut store)?
+    outln("${content} entries removed")?
+    err("Cleaning orphaned vectors… ")?
+    let vectors: u64 = qmd.store.Store.cleanup_orphaned_vectors(mut store)?
+    outln("${vectors} entries removed")?
+    err("Vacuuming database… ")?
+    let _ = qmd.store.Store.vacuum(mut store)?
+    outln("done")?
+    outln("${green_bold("Cleanup:", 1)} cleaned ${content} content, ${vectors} vectors, ${inactive} inactive docs.")?
+}
+
+pub fn cmd_snapshot(
+    mut store: qmd.store.Store,
+    path: Option<str>,
+) -> () needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } fails { qmd.error.Error } {
+    let target: str = match path {
+        .Some(p) => p,
+        .None => {
+            let dir: str = qmd.config.cache_dir()?
+            std.path.join(dir, "index.shared.sqlite")
+        },
+    }
+    let db_path: str = qmd.store.Store.db_path(store)
+    errln("Snapshotting ${db_path} → ${target}")?
+    qmd.store.Store.snapshot(mut store, target)?
+    match try { qmd.store.Store.verify_snapshot(target)? } {
+        .Ok(result) => {
+            if result == "ok" {
+                let size: u64 = try { let st = std.sys.Fs.stat(target)?; st.len } catch { std.sys.IoError { .. } => 0u64 }
+                errln("Snapshot written: ${target} (${format_size(size)}) — integrity check passed.")?
+            } else {
+                let _ = std.sys.Fs.remove(target) ?? ()
+                fail qmd.error.Error.Context("snapshot integrity check failed: ${result}")
+            }
+        },
+        .Err(e) => {
+            let _ = std.sys.Fs.remove(target) ?? ()
+            fail qmd.error.Error.Context("snapshot integrity check error: ${qmd.error.Error.message(e)}")
+        },
+    }
+}
+
+pub fn cmd_status(mut store: qmd.store.Store) -> () needs { std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Stdio } fails { qmd.error.Error } {
+    qmd.store.Store.reload_config(mut store)?
+    let stats: qmd.store.IndexStats = qmd.store.Store.stats(mut store)?
+    let drift_any: bool = false
+    let rows: Vec<(str, u64, u64, str, bool)> = []
+    for c in stats.collections {
+        let root: str = c.pwd.clone()
+        let is_dir: bool = try {
+            let st = std.sys.Fs.stat(root)?
+            st.kind == std.sys.FileKind.Dir
+        } catch { std.sys.IoError { .. } => false }
+        let disk: u64 = if is_dir {
+            qmd.store.Store.count_disk_files(root, c.glob_pattern) ?? 0u64
+        } else {
+            0u64
+        }
+        let drift: bool = qmd.store.Store.drift_needs_reindex(c.active_count, disk)
+        if drift {
+            drift_any = true
+        }
+        rows.push((c.name.clone(), c.active_count, disk, c.glob_pattern.clone(), drift))
+    }
+    let needs_attention: bool = !qmd.store.IndexStats.is_healthy(stats) || drift_any
+    let health: str = if needs_attention {
+        yellow("needs attention", 1)
+    } else {
+        green("healthy", 1)
+    }
+    outln("${bold("Status:", 1)} ${health}")?
+    outln("  Documents  : ${stats.total_docs}")?
+    let unemb: str = if stats.needs_embedding > 0u64 {
+        yellow("${stats.needs_embedding}", 1)
+    } else {
+        "0"
+    }
+    outln("  Unembedded : ${unemb}")?
+    outln("  Vectors DB : ${if stats.has_vectors { "yes" } else { "no" }}")?
+    match stats.days_stale {
+        .Some(days) => outln("  Stale days : ${days}")?,
+        .None => (),
+    }
+    if rows.len() > 0u64 {
+        outln("\n  ${bold(pad_right("Collection", 20u64), 1)} ${bold(pad_right("Docs", 6u64), 1)} ${bold(pad_right("Disk", 6u64), 1)} ${bold("Pattern", 1)}")?
+        for row in rows {
+            let (name, active, disk, pattern, drift) = row
+            let marker: str = if drift { " ${yellow("[needs reindex]", 1)}" } else { "" }
+            let active_disp: str = if drift { yellow("${active}", 1) } else { "${active}" }
+            outln("  ${pad_right(name, 20u64)} ${pad_right(active_disp, 6u64)} ${pad_right("${disk}", 6u64)} ${pattern}${marker}")?
+        }
+    }
+}
+
+pub fn cmd_doctor(mut store: qmd.store.Store) -> () needs { std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Stdio } fails { qmd.error.Error } {
+    qmd.store.Store.reload_config(mut store)?
+    let home: Option<str> = qmd.config.home_dir()
+    let stats: qmd.store.IndexStats = qmd.store.Store.stats(mut store)?
+    let cfg: qmd.collections.ConfigManager = qmd.store.Store.config(store)
+    let collections: Map<str, qmd.collections.Collection> = cfg.list()?
+    let model_dir: str = qmd.config.model_cache_dir()?
+    let loaded: qmd.collections.Config = cfg.load() ?? qmd.collections.Config {}
+    let model_pin: Option<qmd.config.ModelPin> = loaded.model
+    let fatal: bool = false
+    outln(bold("qmd doctor", 1))?
+    let db_path: str = qmd.store.Store.db_path(store)
+    outln("database : ${green(db_path, 1)}")?
+    let names: Vec<str> = qmd.collections.sorted_map_keys(collections)
+    for name in names {
+        let coll: qmd.collections.Collection = match collections.lookup(name) {
+            .Some(c) => c,
+            .None => continue,
+        }
+        let resolved: str = qmd.collections.resolved_path(coll, home)
+        let exists: bool = try { std.sys.Fs.exists(resolved)? } catch { std.sys.IoError { .. } => false }
+        let active: u64 = 0u64
+        for ci in stats.collections {
+            if ci.name == name {
+                active = ci.active_count
+                break
+            }
+        }
+        let disk: u64 = if exists {
+            qmd.store.Store.count_disk_files(resolved, coll.pattern) ?? 0u64
+        } else {
+            0u64
+        }
+        let checks: Vec<qmd.doctor.Check> = qmd.doctor.collection_checks(name, coll, exists, active, disk, home)
+        for check in checks {
+            let tag: str = match check.level {
+                qmd.doctor.Level.Ok => green("[ ok]", 1),
+                qmd.doctor.Level.Warn => yellow("[warn]", 1),
+                qmd.doctor.Level.Fail => red("[FAIL]", 1),
+            }
+            outln("${tag} ${check.message}")?
+            if check.level == qmd.doctor.Level.Fail {
+                fatal = true
+            }
+        }
+    }
+    let embed_name: str = qmd.engine.embed_model_name()
+    match try { qmd.model.exists(embed_name)? } {
+        .Ok(true) => outln("embed   : ${embed_name} ${green("[ok]", 1)}")?,
+        .Ok(false) => {
+            fatal = true
+            outln("embed   : ${embed_name} ${red("[FAIL missing]", 1)}")?
+        },
+        .Err(e) => outln("embed   : ${yellow(embed_name, 1)} [warn: ${qmd.error.Error.message(e)}]")?,
+    }
+    let pin_check: qmd.doctor.Check = qmd.doctor.model_pin_check(model_pin, model_dir)
+    let pin_tag: str = match pin_check.level {
+        qmd.doctor.Level.Ok => green("[ ok]", 1),
+        qmd.doctor.Level.Warn => yellow("[warn]", 1),
+        qmd.doctor.Level.Fail => red("[FAIL]", 1),
+    }
+    outln("${pin_tag} ${pin_check.message}")?
+    if pin_check.level == qmd.doctor.Level.Fail {
+        fatal = true
+    }
+    if stats.has_vectors {
+        outln("vectors : ${green("[present]", 1)}")?
+    } else {
+        outln("vectors : ${yellow("[absent]", 1)} (run `qmd embed`)")?
+    }
+    if fatal {
+        fail qmd.error.Error.Context("doctor: one or more checks failed")
+    }
+    outln(green("all checks passed", 1))?
+}
+
+pub fn cmd_sql(mut store: qmd.store.Store, query: str) -> () needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } fails { qmd.error.Error } {
+    let results: Vec<Map<str, str>> = qmd.store.Store.execute_sql(mut store, query)?
+    if results.len() == 0u64 {
+        outln("No results.")?
+        return
+    }
+    let pretty: str = qmd.store.Store.execute_sql_pretty(mut store, query)?
+    outln(pretty)?
+}

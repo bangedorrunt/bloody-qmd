@@ -1,0 +1,8 @@
+Check and download all preset models (embedding, reranker, LLM)
+
+Usage: qmd models setup [OPTIONS]
+
+Options:
+      --index <INDEX>  Index name (maps to ~/.cache/qmd/<index>.sqlite)
+  -h, --help           Print help
+  -V, --version        Print version

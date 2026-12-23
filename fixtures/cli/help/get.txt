@@ -1,0 +1,17 @@
+Retrieve a document by path, docid, or `collection/path`. Append `:N` to start at a specific line (e.g. `doc.md:42`)
+
+Usage: qmd get [OPTIONS] <DOCID>
+
+Arguments:
+  <DOCID>  Document identifier (path, collection/path, qmd://collection/path, or #docid)
+
+Options:
+      --index <INDEX>  Index name (maps to ~/.cache/qmd/<index>.sqlite)
+  -l, --l <L>          Maximum lines to return
+      --from <FROM>    First line to return (1-indexed)
+      --line-numbers   Add line numbers to output
+      --full           Print full body (default: first 500 chars)
+      --json           Output format flag
+      --md             Output as Markdown
+  -h, --help           Print help
+  -V, --version        Print version

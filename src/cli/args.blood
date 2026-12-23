@@ -1,0 +1,919 @@
+namespace qmd.cli.args
+
+// Clap-compatible argument parsing for the qmd CLI. The parser is pure: it
+// takes argv (without the program name) and returns a parsed command or the
+// exact help/version/usage-error text clap 4.5 produces for the same input.
+
+@derive(Eq, Copy)
+pub enum FlagKind {
+    Bool
+    Value
+    Multi
+    U64
+    U16
+    F64
+}
+
+@derive(Eq)
+pub struct FlagSpec {
+    pub long: str
+    pub short: str
+    pub kind: FlagKind
+    pub placeholder: str
+}
+
+@derive(Eq)
+pub struct PosSpec {
+    pub name: str
+    pub required: bool
+}
+
+pub struct CommandSpec {
+    pub path: str
+    pub flags: Vec<FlagSpec>
+    pub positionals: Vec<PosSpec>
+}
+
+pub struct Parsed {
+    pub index: Option<str> = .None
+    pub path: str = ""
+    pub positionals: Vec<str> = []
+    pub values: Map<str, Vec<str>> = Map.new<str, Vec<str>>()
+    pub bools: Set<str> = Set.new<str>()
+}
+
+pub enum Outcome {
+    Run(Parsed)
+    Help(str)
+    Version(str)
+    UsageError(str)
+}
+
+pub fn has(p: Parsed, name: str) -> bool {
+    p.bools.contains(name)
+}
+
+pub fn value(p: Parsed, name: str) -> Option<str> {
+    match p.values.lookup(name) {
+        .Some(vs) => {
+            if vs.len() > 0u64 {
+                .Some(vs[vs.len() - 1u64].clone())
+            } else {
+                .None
+            }
+        },
+        .None => .None,
+    }
+}
+
+pub fn all_values(p: Parsed, name: str) -> Vec<str> {
+    match p.values.lookup(name) {
+        .Some(vs) => vs.clone(),
+        .None => [],
+    }
+}
+
+pub fn positional(p: Parsed, i: u64) -> Option<str> {
+    match p.positionals.get_cloned(i) {
+        .Some(v) => .Some(v),
+        .None => .None,
+    }
+}
+
+priv fn flag(long: str, short: str, kind: FlagKind, placeholder: str) -> FlagSpec {
+    FlagSpec { long: long.clone(), short: short.clone(), kind, placeholder: placeholder.clone() }
+}
+
+priv fn pos(name: str, required: bool) -> PosSpec {
+    PosSpec { name: name.clone(), required }
+}
+
+priv fn flags_for(path: str) -> Vec<FlagSpec> {
+    if path == "add" || path == "collection add" {
+        return [
+            flag("name", "", .Value, "NAME"),
+            flag("mask", "", .Value, "MASK"),
+        ]
+    }
+    if path == "remove" {
+        return [flag("yes", "y", .Bool, "")]
+    }
+    if path == "index" {
+        return [
+            flag("prune", "", .Bool, ""),
+            flag("force", "", .Bool, ""),
+        ]
+    }
+    if path == "update" {
+        return [
+            flag("pull", "", .Bool, ""),
+            flag("prune", "", .Bool, ""),
+        ]
+    }
+    if path == "search" {
+        return [
+            flag("collection", "c", .Multi, "COLLECTION"),
+            flag("n", "n", .U64, "N"),
+            flag("all", "", .Bool, ""),
+            flag("full", "", .Bool, ""),
+            flag("line-numbers", "", .Bool, ""),
+            flag("min-score", "", .F64, "MIN_SCORE"),
+            flag("deep", "", .Bool, ""),
+            flag("json", "", .Bool, ""),
+            flag("md", "", .Bool, ""),
+            flag("csv", "", .Bool, ""),
+            flag("xml", "", .Bool, ""),
+            flag("files", "", .Bool, ""),
+            flag("explain", "", .Bool, ""),
+        ]
+    }
+    if path == "vsearch" || path == "query" {
+        return [
+            flag("collection", "c", .Multi, "COLLECTION"),
+            flag("n", "n", .U64, "N"),
+            flag("all", "", .Bool, ""),
+            flag("full", "", .Bool, ""),
+            flag("line-numbers", "", .Bool, ""),
+            flag("min-score", "", .F64, "MIN_SCORE"),
+            flag("json", "", .Bool, ""),
+            flag("md", "", .Bool, ""),
+            flag("csv", "", .Bool, ""),
+            flag("xml", "", .Bool, ""),
+            flag("files", "", .Bool, ""),
+            flag("explain", "", .Bool, ""),
+        ]
+    }
+    if path == "embed" {
+        return [
+            flag("force", "f", .Bool, ""),
+            flag("timeout", "", .U64, "TIMEOUT"),
+        ]
+    }
+    if path == "get" {
+        return [
+            flag("l", "l", .U64, "L"),
+            flag("from", "", .U64, "FROM"),
+            flag("line-numbers", "", .Bool, ""),
+            flag("full", "", .Bool, ""),
+            flag("json", "", .Bool, ""),
+            flag("md", "", .Bool, ""),
+        ]
+    }
+    if path == "multi-get" {
+        return [
+            flag("l", "l", .U64, "L"),
+            flag("max-bytes", "", .U64, "MAX_BYTES"),
+            flag("json", "", .Bool, ""),
+            flag("md", "", .Bool, ""),
+            flag("csv", "", .Bool, ""),
+            flag("xml", "", .Bool, ""),
+            flag("files", "", .Bool, ""),
+        ]
+    }
+    if path == "mcp" {
+        return [
+            flag("http", "", .Bool, ""),
+            flag("daemon", "", .Bool, ""),
+            flag("port", "", .U16, "PORT"),
+        ]
+    }
+    if path == "pull" {
+        return [flag("refresh", "", .Bool, "")]
+    }
+    []
+}
+
+priv fn positionals_for(path: str) -> Vec<PosSpec> {
+    if path == "add" || path == "collection add" || path == "ls" || path == "snapshot" {
+        return [pos("PATH", false)]
+    }
+    if path == "collection remove" || path == "collection rm" || path == "remove" {
+        return [pos("NAME", true)]
+    }
+    if path == "collection rename" || path == "collection mv" {
+        return [pos("OLD_NAME", true), pos("NEW_NAME", true)]
+    }
+    if path == "index" {
+        return [pos("NAME", false)]
+    }
+    if path == "context add" {
+        return [pos("ARG1", true), pos("ARG2", false)]
+    }
+    if path == "context remove" || path == "context rm" {
+        return [pos("PATH", true)]
+    }
+    if path == "search" || path == "vsearch" || path == "query" {
+        return [pos("QUERY", true)]
+    }
+    if path == "get" {
+        return [pos("DOCID", true)]
+    }
+    if path == "multi-get" {
+        return [pos("PATTERN", true)]
+    }
+    if path == "models pull" {
+        return [pos("NAME", true)]
+    }
+    if path == "sql" {
+        return [pos("QUERY", true)]
+    }
+    []
+}
+
+pub fn spec_for(path: str) -> CommandSpec {
+    CommandSpec { path: path.clone(), flags: flags_for(path), positionals: positionals_for(path) }
+}
+
+priv fn jaro(a: str, b: str) -> f64 {
+    let al: u64 = a.len()
+    let bl: u64 = b.len()
+    if al == 0u64 && bl == 0u64 {
+        return 1.0f64
+    }
+    if al == 0u64 || bl == 0u64 {
+        return 0.0f64
+    }
+    let max_len: u64 = if al > bl { al } else { bl }
+    let search_range: u64 = max_len / 2u64
+    if search_range > 0u64 {
+        search_range -= 1u64
+    }
+    let a_flags: Vec<bool> = []
+    let b_flags: Vec<bool> = []
+    for _ in 0..al {
+        a_flags.push(false)
+    }
+    for _ in 0..bl {
+        b_flags.push(false)
+    }
+    let matches: u64 = 0u64
+    let i: u64 = 0u64
+    while i < al {
+        let min_bound: u64 = if i > search_range { i - search_range } else { 0u64 }
+        let max_bound: u64 = if i + search_range + 1u64 < bl { i + search_range + 1u64 } else { bl }
+        let j: u64 = 0u64
+        while j < max_bound {
+            if j >= min_bound && a.byte(i) == b.byte(j) && !b_flags[j] {
+                a_flags[i] = true
+                b_flags[j] = true
+                matches += 1u64
+                break
+            }
+            j += 1u64
+        }
+        i += 1u64
+    }
+    let transpositions: u64 = 0u64
+    if matches != 0u64 {
+        let bj: u64 = 0u64
+        let ai: u64 = 0u64
+        while ai < al {
+            if a_flags[ai] {
+                while bj < bl {
+                    if b_flags[bj] {
+                        if a.byte(ai) != b.byte(bj) {
+                            transpositions += 1u64
+                        }
+                        bj += 1u64
+                        break
+                    }
+                    bj += 1u64
+                }
+            }
+            ai += 1u64
+        }
+    }
+    transpositions /= 2u64
+    if matches == 0u64 {
+        0.0f64
+    } else {
+        let m: f64 = matches.to_f64()
+        ((m / al.to_f64()) + (m / bl.to_f64()) + ((matches - transpositions).to_f64() / m)) / 3.0f64
+    }
+}
+
+priv fn did_you_mean(v: str, candidates: Vec<str>) -> Vec<str> {
+    let scored: Vec<(f64, str)> = []
+    for c in candidates {
+        let conf: f64 = jaro(v, c)
+        if conf > 0.7f64 {
+            scored.push((conf, c.clone()))
+        }
+    }
+    let out: Vec<str> = []
+    while scored.len() > 0u64 {
+        let best: u64 = 0u64
+        let k: u64 = 1u64
+        while k < scored.len() {
+            let (ck, _) = scored[k]
+            let (cb, _) = scored[best]
+            if ck < cb {
+                best = k
+            }
+            k += 1u64
+        }
+        let item = scored[best].clone()
+        let (_, s) = item
+        out.push(s)
+        let _ = scored.try_remove(best)
+    }
+    out
+}
+
+priv fn subcommands_for(parent: str) -> Vec<str> {
+    if parent == "root" {
+        return ["add", "collection", "collections", "remove", "index", "update", "context", "search", "vsearch", "query", "embed", "get", "multi-get", "ls", "cleanup", "status", "doctor", "mcp", "serve", "pull", "models", "sql", "snapshot", "help"]
+    }
+    if parent == "collection" {
+        return ["add", "list", "remove", "rm", "rename", "mv", "help"]
+    }
+    if parent == "context" {
+        return ["add", "remove", "rm", "list", "check", "help"]
+    }
+    if parent == "models" {
+        return ["setup", "list", "clean", "pull", "help"]
+    }
+    if parent == "mcp" {
+        return ["stop", "help"]
+    }
+    []
+}
+
+priv fn err_unrecognized_sub_plain(name: str, usage: str) -> str {
+    "error: unrecognized subcommand '${name}'\n\nUsage: ${usage}\n\nFor more information, try '--help'.\n"
+}
+
+priv fn err_unrecognized_sub(name: str, usage: str, parent: str) -> str {
+    let suggestions: Vec<str> = did_you_mean(name, subcommands_for(parent))
+    let s: str = "error: unrecognized subcommand '${name}'\n"
+    if suggestions.len() == 1u64 {
+        s.push("\n  tip: a similar subcommand exists: '${suggestions[0]}'\n")
+    } else if suggestions.len() > 1u64 {
+        s.push("\n  tip: some similar subcommands exist: ")
+        for i in 0..suggestions.len() {
+            if i > 0u64 {
+                s.push(", ")
+            }
+            s.push("'${suggestions[i]}'")
+        }
+        s.push("\n")
+    }
+    s.push("\nUsage: ${usage}\n\nFor more information, try '--help'.\n")
+    s
+}
+
+priv fn err_unexpected_arg(arg: str, usage: str, tip: bool) -> str {
+    let s: str = "error: unexpected argument '${arg}' found\n"
+    if tip {
+        s.push("\n  tip: to pass '${arg}' as a value, use '-- ${arg}'\n")
+    }
+    s.push("\nUsage: ${usage}\n\nFor more information, try '--help'.\n")
+    s
+}
+
+priv fn err_unexpected_arg_suggest(arg: str, suggestion: str, usage: str) -> str {
+    "error: unexpected argument '${arg}' found\n\n  tip: a similar argument exists: '--${suggestion}'\n\nUsage: ${usage}\n\nFor more information, try '--help'.\n"
+}
+
+priv fn err_missing_value(long: str, placeholder: str) -> str {
+    "error: a value is required for '--${long} <${placeholder}>' but none was supplied\n\nFor more information, try '--help'.\n"
+}
+
+priv fn err_invalid_value(val: str, long: str, placeholder: str, reason: str) -> str {
+    "error: invalid value '${val}' for '--${long} <${placeholder}>': ${reason}\n\nFor more information, try '--help'.\n"
+}
+
+priv fn err_missing_required(names: Vec<str>, usage: str) -> str {
+    let s: str = "error: the following required arguments were not provided:\n"
+    for n in names {
+        s.push("  <${n}>\n")
+    }
+    s.push("\nUsage: ${usage}\n\nFor more information, try '--help'.\n")
+    s
+}
+
+priv fn err_unexpected_value(val: str, long: str, usage: str) -> str {
+    "error: unexpected value '${val}' for '--${long}' found; no more were expected\n\nUsage: ${usage}\n\nFor more information, try '--help'.\n"
+}
+
+priv fn flag_placeholder(spec: CommandSpec, long: str) -> Option<str> {
+    if long == "index" {
+        return .Some("INDEX")
+    }
+    if long == "help" || long == "version" {
+        return .None
+    }
+    for f in spec.flags {
+        if f.long == long {
+            if f.kind == .Bool {
+                return .None
+            }
+            return .Some(f.placeholder.clone())
+        }
+    }
+    .None
+}
+
+priv fn usage_positionals(spec: CommandSpec, p: Parsed) -> str {
+    let s: str = "qmd ${spec.path}"
+    for i in 0..spec.positionals.len() {
+        let pos: PosSpec = spec.positionals[i]
+        if i < p.positionals.len() || pos.required {
+            s.push(" <${pos.name}>")
+        } else {
+            s.push(" [${pos.name}]")
+        }
+    }
+    s
+}
+
+priv fn usage_with_flag(spec: CommandSpec, long: str, p: Parsed) -> str {
+    let base: str = if spec.path == "root" {
+        "qmd <COMMAND>"
+    } else if spec.positionals.len() == 0u64 {
+        "qmd ${spec.path}"
+    } else {
+        usage_positionals(spec, p)
+    }
+    let flag_text: str = match flag_placeholder(spec, long) {
+        .Some(ph) => "--${long} <${ph}>",
+        .None => "--${long}",
+    }
+    let i: u64 = 0u64
+    while i < base.len() {
+        let b: u8 = base.byte(i)
+        if b == 0x3cu8 || b == 0x5bu8 {
+            let head: str = base[0..i].clone()
+            let tail: str = base[i..].clone()
+            return "${head.trim()} ${flag_text} ${tail}"
+        }
+        i += 1u64
+    }
+    "${base} ${flag_text}"
+}
+
+priv fn long_flag_candidates(spec: CommandSpec) -> Vec<str> {
+    let out: Vec<str> = ["index", "help", "version"]
+    for f in spec.flags {
+        out.push(f.long.clone())
+    }
+    out
+}
+
+priv fn required_supplied(spec: CommandSpec, p: Parsed) -> bool {
+    for i in 0..spec.positionals.len() {
+        if spec.positionals[i].required && i >= p.positionals.len() {
+            return false
+        }
+    }
+    true
+}
+
+priv fn usage_for_unknown_long(spec: CommandSpec, p: Parsed) -> str {
+    if spec.positionals.len() == 0u64 || p.positionals.len() == 0u64 {
+        return qmd.cli.help.usage_line(spec.path)
+    }
+    usage_positionals(spec, p)
+}
+
+priv fn validate_numeric(kind: FlagKind, val: str, long: str, placeholder: str) -> Option<str> {
+    match kind {
+        .U64 => {
+            try {
+                let _ = std.num.parse_u64(val)?
+                .None
+            } catch {
+                std.Malformed { .. } => .Some(err_invalid_value(val, long, placeholder, "invalid digit found in string")),
+                std.Overflow { .. } => .Some(err_invalid_value(val, long, placeholder, "number too large to fit in target type")),
+            }
+        },
+        .U16 => {
+            let n: Option<u64> = try {
+                .Some(std.num.parse_u64(val)?)
+            } catch {
+                std.Malformed { .. } => .None,
+                std.Overflow { .. } => .None,
+            }
+            match n {
+                .Some(v) => {
+                    if v > 65535u64 {
+                        .Some(err_invalid_value(val, long, placeholder, "${val} is not in 0..=65535"))
+                    } else {
+                        .None
+                    }
+                },
+                .None => .Some(err_invalid_value(val, long, placeholder, "invalid digit found in string")),
+            }
+        },
+        .F64 => {
+            try {
+                let _ = std.num.parse_f64(val)?
+                .None
+            } catch {
+                std.Malformed { .. } => .Some(err_invalid_value(val, long, placeholder, "invalid float literal")),
+            }
+        },
+        _ => .None,
+    }
+}
+
+priv fn find_long(spec: CommandSpec, name: str) -> Option<FlagSpec> {
+    for f in spec.flags {
+        if f.long == name {
+            return .Some(f.clone())
+        }
+    }
+    .None
+}
+
+priv fn find_short(spec: CommandSpec, ch: str) -> Option<FlagSpec> {
+    for f in spec.flags {
+        if f.short == ch {
+            return .Some(f.clone())
+        }
+    }
+    .None
+}
+
+priv fn add_value(mut p: Parsed, f: FlagSpec, val: str) -> () {
+    match f.kind {
+        .Multi => {
+            let vs: Vec<str> = match p.values.lookup(f.long) {
+                .Some(v) => v.clone(),
+                .None => [],
+            }
+            vs.push(val.clone())
+            p.values.insert(f.long.clone(), vs)
+        },
+        _ => {
+            let vs: Vec<str> = [val.clone()]
+            p.values.insert(f.long.clone(), vs)
+        },
+    }
+}
+
+priv fn parse_command_args(
+    spec: CommandSpec,
+    args: Vec<str>,
+    start: u64,
+    index: Option<str>,
+) -> Outcome {
+    let p: Parsed = Parsed { index: index.clone(), path: spec.path.clone() }
+    let usage: str = qmd.cli.help.usage_line(spec.path)
+    let tip: bool = spec.positionals.len() > 0u64
+    let after_dd: bool = false
+    let j: u64 = start
+    while j < args.len() {
+        let a: str = args[j].clone()
+        if !after_dd && a == "--" {
+            after_dd = true
+            j += 1u64
+            continue
+        }
+        if !after_dd && (a == "-h" || a == "--help") {
+            return Outcome.Help(qmd.cli.help.help_text(spec.path))
+        }
+        if !after_dd && (a == "-V" || a == "--version") {
+            return Outcome.Version(qmd.cli.help.version_text(spec.path))
+        }
+        if !after_dd && a == "--index" {
+            if j + 1u64 >= args.len() {
+                return Outcome.UsageError(err_missing_value("index", "INDEX"))
+            }
+            let v: str = args[j + 1u64].clone()
+            if v.starts_with("-") && v.len() > 1u64 {
+                return Outcome.UsageError(err_unexpected_arg(v, usage, tip))
+            }
+            p.index = .Some(v)
+            j += 2u64
+            continue
+        }
+        if !after_dd && a.starts_with("--index=") {
+            let rest: view str = a[8u64..]
+            p.index = .Some(rest.to_owned())
+            j += 1u64
+            continue
+        }
+        if !after_dd && a.starts_with("--") {
+            let body: view str = a[2u64..]
+            let eq: Option<u64> = match try { body.find("=")? } {
+                .Ok(pos) => .Some(pos),
+                .Err(_) => .None,
+            }
+            let name: str = match eq {
+                .Some(pos) => body[0..pos].clone(),
+                .None => body.to_owned(),
+            }
+            let inline_val: Option<str> = match eq {
+                .Some(pos) => .Some(body[pos + 1u64..].clone()),
+                .None => .None,
+            }
+            let f: FlagSpec = match find_long(spec, name) {
+                .Some(v) => v,
+                .None => {
+                    let suggestions: Vec<str> = did_you_mean(name, long_flag_candidates(spec))
+                    if suggestions.len() > 0u64 {
+                        let pick: str = suggestions[suggestions.len() - 1u64].clone()
+                        return Outcome.UsageError(err_unexpected_arg_suggest("--${name}", pick, usage_with_flag(spec, pick, p)))
+                    }
+                    return Outcome.UsageError(err_unexpected_arg("--${name}", usage_for_unknown_long(spec, p), tip))
+                },
+            }
+            match f.kind {
+                .Bool => {
+                    if inline_val is .Some(v) {
+                        return Outcome.UsageError(err_unexpected_value(v, f.long, usage_with_flag(spec, f.long, p)))
+                    }
+                    p.bools.insert(f.long.clone())
+                    j += 1u64
+                },
+                _ => {
+                    let val: str = match inline_val {
+                        .Some(v) => v,
+                        .None => {
+                            if j + 1u64 >= args.len() {
+                                return Outcome.UsageError(err_missing_value(f.long, f.placeholder))
+                            }
+                            let nxt: str = args[j + 1u64].clone()
+                            if nxt.starts_with("-") && nxt.len() > 1u64 {
+                                return Outcome.UsageError(err_unexpected_arg(nxt, usage, tip))
+                            }
+                            nxt
+                        },
+                    }
+                    match validate_numeric(f.kind, val, f.long, f.placeholder) {
+                        .Some(err) => return Outcome.UsageError(err),
+                        .None => (),
+                    }
+                    add_value(mut p, f, val)
+                    j += if inline_val is .Some(_) { 1u64 } else { 2u64 }
+                },
+            }
+            continue
+        }
+        if !after_dd && a.starts_with("-") && a.len() > 1u64 {
+            let body: view str = a[1u64..]
+            let first: str = body[0..1u64].clone()
+            let f: FlagSpec = match find_short(spec, first) {
+                .Some(v) => v,
+                .None => return Outcome.UsageError(err_unexpected_arg(a, usage, tip)),
+            }
+            match f.kind {
+                .Bool => {
+                    p.bools.insert(f.long.clone())
+                    if body.len() > 1u64 {
+                        // Combined short bool flags are not used by qmd; reject the rest.
+                        let rest: str = body[1u64..].clone()
+                        return Outcome.UsageError(err_unexpected_arg("-${rest}", usage, tip))
+                    }
+                    j += 1u64
+                },
+                _ => {
+                    let val: str = if body.len() > 1u64 {
+                        body[1u64..].clone()
+                    } else {
+                        if j + 1u64 >= args.len() {
+                            return Outcome.UsageError(err_missing_value(f.long, f.placeholder))
+                        }
+                        let nxt: str = args[j + 1u64].clone()
+                        if nxt.starts_with("-") && nxt.len() > 1u64 {
+                            return Outcome.UsageError(err_unexpected_arg(nxt, usage, tip))
+                        }
+                        nxt
+                    }
+                    match validate_numeric(f.kind, val, f.long, f.placeholder) {
+                        .Some(err) => return Outcome.UsageError(err),
+                        .None => (),
+                    }
+                    add_value(mut p, f, val)
+                    j += if body.len() > 1u64 { 1u64 } else { 2u64 }
+                },
+            }
+            continue
+        }
+        // positional
+        if p.positionals.len() >= spec.positionals.len() {
+            return Outcome.UsageError(err_unexpected_arg(a, usage, false))
+        }
+        p.positionals.push(a)
+        j += 1u64
+    }
+    let missing: Vec<str> = []
+    for i in 0..spec.positionals.len() {
+        let ps: PosSpec = spec.positionals[i]
+        if ps.required && i >= p.positionals.len() {
+            missing.push(ps.name.clone())
+        }
+    }
+    if missing.len() > 0u64 {
+        return Outcome.UsageError(err_missing_required(missing, qmd.cli.help.usage_required(spec.path)))
+    }
+    Outcome.Run(p)
+}
+
+priv fn parse_help_path(args: Vec<str>, start: u64, parent: str) -> Outcome {
+    let parent_usage: str = if parent == "root" {
+        qmd.cli.help.usage_line("root")
+    } else {
+        qmd.cli.help.usage_line(parent)
+    }
+    if start >= args.len() {
+        return Outcome.Help(qmd.cli.help.help_text(parent))
+    }
+    let first: str = args[start].clone()
+    if first.starts_with("-") {
+        return Outcome.UsageError(err_unrecognized_sub_plain(first, parent_usage))
+    }
+    let path: str = if parent == "root" { first.clone() } else { "${parent} ${first}" }
+    let k: u64 = start + 1u64
+    while k < args.len() {
+        let tok: str = args[k].clone()
+        if tok.starts_with("-") {
+            return Outcome.UsageError(err_unrecognized_sub_plain(tok, parent_usage))
+        }
+        let next_path: str = "${path} ${tok}"
+        if qmd.cli.help.help_text(next_path).is_empty() {
+            return Outcome.UsageError(err_unrecognized_sub_plain(tok, qmd.cli.help.usage_line(path)))
+        }
+        path = next_path
+        k += 1u64
+    }
+    if qmd.cli.help.help_text(path).is_empty() {
+        return Outcome.UsageError(err_unrecognized_sub_plain(first, parent_usage))
+    }
+    Outcome.Help(qmd.cli.help.help_text(path))
+}
+
+priv fn resolve_subcommand(
+    args: Vec<str>,
+    start: u64,
+    parent: str,
+    subs: Vec<str>,
+    index: Option<str>,
+) -> Outcome {
+    let usage: str = qmd.cli.help.usage_line(parent)
+    let i: u64 = start
+    let idx: Option<str> = index.clone()
+    while i < args.len() {
+        let a: str = args[i].clone()
+        if a == "-h" || a == "--help" {
+            return Outcome.Help(qmd.cli.help.help_text(parent))
+        }
+        if a == "-V" || a == "--version" {
+            return Outcome.Version(qmd.cli.help.version_text(parent))
+        }
+        if a == "--index" {
+            if i + 1u64 >= args.len() {
+                return Outcome.UsageError(err_missing_value("index", "INDEX"))
+            }
+            idx = .Some(args[i + 1u64].clone())
+            i += 2u64
+            continue
+        }
+        if a.starts_with("--index=") {
+            let rest: view str = a[8u64..]
+            idx = .Some(rest.to_owned())
+            i += 1u64
+            continue
+        }
+        if a.starts_with("-") {
+            return Outcome.UsageError(err_unexpected_arg(a, usage, true))
+        }
+        if a == "help" {
+            return parse_help_path(args, i + 1u64, parent)
+        }
+        let found: bool = false
+        for s in subs {
+            if s == a {
+                found = true
+                break
+            }
+        }
+        if !found {
+            return Outcome.UsageError(err_unrecognized_sub(a, usage, parent))
+        }
+        let path: str = "${parent} ${a}"
+        let spec: CommandSpec = spec_for(path)
+        return parse_command_args(spec, args, i + 1u64, idx)
+    }
+    Outcome.UsageError(qmd.cli.help.help_text(parent))
+}
+
+pub fn parse(args: Vec<str>) -> Outcome {
+    let index: Option<str> = .None
+    let i: u64 = 0
+    while i < args.len() {
+        let a: str = args[i].clone()
+        if a == "-h" || a == "--help" {
+            return Outcome.Help(qmd.cli.help.help_text("root"))
+        }
+        if a == "-V" || a == "--version" {
+            return Outcome.Version(qmd.cli.help.version_text("root"))
+        }
+        if a == "--index" {
+            if i + 1u64 >= args.len() {
+                return Outcome.UsageError(err_missing_value("index", "INDEX"))
+            }
+            index = .Some(args[i + 1u64].clone())
+            i += 2u64
+            continue
+        }
+        if a.starts_with("--index=") {
+            index = .Some(a[8u64..].clone())
+            i += 1u64
+            continue
+        }
+        if a.starts_with("-") {
+            if a.starts_with("--") {
+                let body: view str = a[2u64..]
+                let eq: Option<u64> = match try { body.find("=")? } {
+                    .Ok(pos) => .Some(pos),
+                    .Err(_) => .None,
+                }
+                let name: str = match eq {
+                    .Some(pos) => body[0..pos].clone(),
+                    .None => body.to_owned(),
+                }
+                let suggestions: Vec<str> = did_you_mean(name, ["index", "help", "version"])
+                if suggestions.len() > 0u64 {
+                    let pick: str = suggestions[suggestions.len() - 1u64].clone()
+                    return Outcome.UsageError(err_unexpected_arg_suggest("--${name}", pick, usage_with_flag(spec_for("root"), pick, Parsed {})))
+                }
+            }
+            return Outcome.UsageError(err_unexpected_arg(a, qmd.cli.help.usage_line("root"), false))
+        }
+        break
+    }
+    if i >= args.len() {
+        return Outcome.UsageError(qmd.cli.help.help_text("root"))
+    }
+    let cmd: str = args[i].clone()
+    let next: u64 = i + 1u64
+    if cmd == "help" {
+        return parse_help_path(args, next, "root")
+    }
+    if cmd == "collection" {
+        return resolve_subcommand(args, next, "collection", ["add", "list", "remove", "rm", "rename", "mv"], index)
+    }
+    if cmd == "context" {
+        return resolve_subcommand(args, next, "context", ["add", "remove", "rm", "list", "check"], index)
+    }
+    if cmd == "models" {
+        return resolve_subcommand(args, next, "models", ["setup", "list", "clean", "pull"], index)
+    }
+    if cmd == "mcp" {
+        // mcp has an optional `stop` subcommand; otherwise flags belong to `mcp`.
+        let k: u64 = next
+        let idx: Option<str> = index.clone()
+        while k < args.len() {
+            let a: str = args[k].clone()
+            if a == "-h" || a == "--help" {
+                return Outcome.Help(qmd.cli.help.help_text("mcp"))
+            }
+            if a == "-V" || a == "--version" {
+                return Outcome.Version(qmd.cli.help.version_text("mcp"))
+            }
+            if a == "--index" {
+                if k + 1u64 >= args.len() {
+                    return Outcome.UsageError(err_missing_value("index", "INDEX"))
+                }
+                idx = .Some(args[k + 1u64].clone())
+                k += 2u64
+                continue
+            }
+            if a.starts_with("--index=") {
+                let rest: view str = a[8u64..]
+            idx = .Some(rest.to_owned())
+                k += 1u64
+                continue
+            }
+            if a == "help" {
+                return parse_help_path(args, k + 1u64, "mcp")
+            }
+            if a == "stop" {
+                return parse_command_args(spec_for("mcp stop"), args, k + 1u64, idx)
+            }
+            if !a.starts_with("-") {
+                return Outcome.UsageError(err_unrecognized_sub(a, qmd.cli.help.usage_line("mcp"), "mcp"))
+            }
+            break
+        }
+        return parse_command_args(spec_for("mcp"), args, next, idx)
+    }
+    let known: [str; 19] = [
+        "add", "collections", "remove", "index", "update", "search", "vsearch",
+        "query", "embed", "get", "multi-get", "ls", "cleanup", "status", "doctor",
+        "serve", "pull", "sql", "snapshot",
+    ]
+    let ok: bool = false
+    for k in known {
+        if k == cmd {
+            ok = true
+            break
+        }
+    }
+    if !ok {
+        return Outcome.UsageError(err_unrecognized_sub(cmd, qmd.cli.help.usage_line("root"), "root"))
+    }
+    parse_command_args(spec_for(cmd), args, next, index)
+}

@@ -1,0 +1,11 @@
+List files in a collection or virtual path
+
+Usage: qmd ls [OPTIONS] [PATH]
+
+Arguments:
+  [PATH]  Collection name, `collection/path`, or `qmd://collection/path` (omit for all collections)
+
+Options:
+      --index <INDEX>  Index name (maps to ~/.cache/qmd/<index>.sqlite)
+  -h, --help           Print help
+  -V, --version        Print version

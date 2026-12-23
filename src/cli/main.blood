@@ -1,0 +1,493 @@
+namespace qmd.cli.main
+
+// CLI dispatch. `run_phase1` handles argument parsing results, model commands,
+// and every store-backed command; engine-dependent work is returned as an
+// `EngineWork` value so the binary root can wire GGUF/remote layers only when
+// the command actually needs them.
+
+pub enum EngineWork {
+    None
+    SearchSemantic {
+        index: str
+        req: qmd.search_flows.SearchRequest
+        format: str
+        line_numbers: bool
+        explain: bool
+        fallback: bool
+    }
+    VsearchEmbed {
+        index: str
+        req: qmd.search_flows.SearchRequest
+        format: str
+        line_numbers: bool
+        explain: bool
+    }
+    Query {
+        index: str
+        req: qmd.search_flows.SearchRequest
+        format: str
+        line_numbers: bool
+        explain: bool
+    }
+    Embed {
+        index: str
+        timeout: u64
+    }
+    McpHttp {
+        port: u16
+        daemon: bool
+        db_path: str
+        index: str
+        busy_ms: u64
+    }
+}
+
+pub struct EngineBuild {
+    pub embed: qmd.engine.EmbedSource
+    pub generate: qmd.engine.GenerateSource
+    pub rerank: qmd.engine.RerankSource
+    pub notes: Vec<str>
+}
+
+priv fn parse_u64_opt(v: Option<str>) -> Option<u64> {
+    match v {
+        .Some(s) => {
+            let parsed: Option<u64> = try { .Some(std.num.parse_u64(s)?) } catch {
+                std.Malformed { .. } => .None,
+                std.Overflow { .. } => .None,
+            }
+            parsed
+        },
+        .None => .None,
+    }
+}
+
+priv fn parse_u16_opt(v: Option<str>) -> Option<u16> {
+    match v {
+        .Some(s) => {
+            let parsed: Option<u16> = try { .Some(std.num.parse_u16(s)?) } catch {
+                std.Malformed { .. } => .None,
+                std.Overflow { .. } => .None,
+            }
+            parsed
+        },
+        .None => .None,
+    }
+}
+
+priv fn parse_f64_opt(v: Option<str>) -> Option<f64> {
+    match v {
+        .Some(s) => {
+            let parsed: Option<f64> = try { .Some(std.num.parse_f64(s)?) } catch {
+                std.Malformed { .. } => .None,
+            }
+            parsed
+        },
+        .None => .None,
+    }
+}
+
+pub fn report_error(e: qmd.error.Error) -> u8 needs { std.sys.Env, std.sys.Stdio } {
+    let msg: str = qmd.error.Error.message(e)
+    let _ = qmd.cli.commands.errln("${qmd.cli.commands.red_bold("error:", 2)} ${msg}") ?? ()
+    1u8
+}
+
+pub fn print_notes(notes: Vec<str>) -> () needs { std.sys.Stdio } fails { qmd.error.Error } {
+    for n in notes {
+        qmd.cli.commands.errln(n)?
+    }
+}
+
+priv fn embed_context_error(context: str, e: qmd.error.Error) -> qmd.error.Error {
+    qmd.error.Error.Context("${context}: ${qmd.error.Error.message(e)}")
+}
+
+pub fn build_semantic() -> EngineBuild needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { qmd.error.Error } {
+    let llm_cfg: qmd.config.LlmConfig = qmd.config.load_llm_config()
+    let plan: qmd.engine.EnginePlan = qmd.engine.plan(
+        llm_cfg,
+        qmd.engine.embed_available(),
+        qmd.engine.rerank_available(),
+        qmd.engine.generate_available(),
+    )
+    let embed: qmd.engine.EmbedSource = match try { qmd.engine.build_embed_source(plan, llm_cfg)? } {
+        .Ok(src) => src,
+        .Err(e) => fail embed_context_error("embedding model not found — run `qmd pull` to download it", e),
+    }
+    if embed is qmd.engine.EmbedSource.None {
+        let missing: qmd.error.Error = match try { qmd.model.get_path(qmd.engine.embed_model_name())? } {
+            .Ok(_) => qmd.error.Error.Model("model not found"),
+            .Err(e) => e,
+        }
+        fail embed_context_error("embedding model not found — run `qmd pull` to download it", missing)
+    }
+    let generate_failed: Option<str> = .None
+    let generate: qmd.engine.GenerateSource = match plan.generate {
+        .Local => match try { qmd.engine.build_generate_source(plan, llm_cfg)? } {
+            .Ok(src) => src,
+            .Err(e) => {
+                generate_failed = .Some(qmd.error.Error.message(e))
+                qmd.engine.GenerateSource.None
+            },
+        },
+        .Remote => qmd.engine.build_generate_source(plan, llm_cfg)?,
+        .None => qmd.engine.GenerateSource.None,
+    }
+    let rerank_failed: Option<str> = .None
+    let rerank: qmd.engine.RerankSource = match plan.rerank {
+        .Local => match try { qmd.engine.build_rerank_source(plan)? } {
+            .Ok(src) => src,
+            .Err(e) => {
+                rerank_failed = .Some(qmd.error.Error.message(e))
+                qmd.engine.RerankSource.None
+            },
+        },
+        .None => qmd.engine.RerankSource.None,
+    }
+    let notes: Vec<str> = qmd.cli.search_cmds.deep_notes(plan, llm_cfg, generate_failed, rerank_failed)
+    EngineBuild { embed, generate, rerank, notes }
+}
+
+pub fn build_embed_only(context: str) -> EngineBuild needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { qmd.error.Error } {
+    let llm_cfg: qmd.config.LlmConfig = qmd.config.load_llm_config()
+    let plan: qmd.engine.EnginePlan = qmd.engine.plan(
+        llm_cfg,
+        qmd.engine.embed_available(),
+        false,
+        false,
+    )
+    let embed: qmd.engine.EmbedSource = match try { qmd.engine.build_embed_source(plan, llm_cfg)? } {
+        .Ok(src) => src,
+        .Err(e) => fail embed_context_error(context, e),
+    }
+    if embed is qmd.engine.EmbedSource.None {
+        let missing: qmd.error.Error = match try { qmd.model.get_path(qmd.engine.embed_model_name())? } {
+            .Ok(_) => qmd.error.Error.Model("model not found"),
+            .Err(e) => e,
+        }
+        fail embed_context_error(context, missing)
+    }
+    EngineBuild {
+        embed,
+        generate: qmd.engine.GenerateSource.None,
+        rerank: qmd.engine.RerankSource.None,
+        notes: [],
+    }
+}
+
+pub fn build_mcp_http() -> EngineBuild needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { qmd.error.Error } {
+    let llm_cfg: qmd.config.LlmConfig = qmd.config.load_llm_config()
+    let plan: qmd.engine.EnginePlan = qmd.engine.plan(
+        llm_cfg,
+        qmd.engine.embed_available(),
+        false,
+        false,
+    )
+    let embed: qmd.engine.EmbedSource = match plan.embed {
+        .None => qmd.engine.EmbedSource.None,
+        .Local => match try { qmd.engine.build_embed_source(plan, llm_cfg)? } {
+            .Ok(src) => src,
+            .Err(_) => qmd.engine.EmbedSource.None,
+        },
+        .Remote => qmd.engine.build_embed_source(plan, llm_cfg)?,
+    }
+    EngineBuild {
+        embed,
+        generate: qmd.engine.GenerateSource.None,
+        rerank: qmd.engine.RerankSource.None,
+        notes: [],
+    }
+}
+
+pub fn run_search_semantic(
+    mut store: qmd.store.Store,
+    req: qmd.search_flows.SearchRequest,
+    format: str,
+    line_numbers: bool,
+    explain: bool,
+) -> () needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio, qmd.embed.EmbeddingEngine, qmd.generate.GenerationEngine, qmd.rerank.RerankEngine } fails { qmd.error.Error } {
+    qmd.cli.search_cmds.search_semantic_cmd(mut store, req, format, line_numbers, explain)?
+}
+
+pub fn run_vsearch_embed(
+    mut store: qmd.store.Store,
+    req: qmd.search_flows.SearchRequest,
+    format: str,
+    line_numbers: bool,
+    explain: bool,
+) -> () needs { std.sys.Fs, std.sys.Stdio, qmd.embed.EmbeddingEngine } fails { qmd.error.Error } {
+    qmd.cli.search_cmds.vsearch_embed_cmd(mut store, req, format, line_numbers, explain)?
+}
+
+pub fn run_query(
+    mut store: qmd.store.Store,
+    req: qmd.search_flows.SearchRequest,
+    format: str,
+    line_numbers: bool,
+    explain: bool,
+) -> () needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio, qmd.embed.EmbeddingEngine, qmd.generate.GenerationEngine, qmd.rerank.RerankEngine } fails { qmd.error.Error } {
+    qmd.cli.search_cmds.query_cmd(mut store, req, format, line_numbers, explain)?
+}
+
+pub fn run_embed(
+    mut store: qmd.store.Store,
+    timeout: u64,
+) -> () needs { std.sys.Fs, std.sys.Clock, std.sys.Env, std.sys.Stdio, qmd.embed.EmbeddingEngine } fails { qmd.error.Error } {
+    qmd.cli.search_cmds.embed_run(mut store, timeout)?
+}
+
+pub fn run_phase1(
+    p: qmd.cli.args.Parsed,
+) -> EngineWork needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.sys.Process, http.Client } fails { qmd.error.Error } {
+    let path: str = p.path.clone()
+    if path == "pull" {
+        qmd.cli.models_cmds.cmd_pull(qmd.cli.args.has(p, "refresh"))?
+        return .None
+    }
+    if path == "models setup" {
+        qmd.cli.models_cmds.cmd_models_setup()?
+        return .None
+    }
+    if path == "models list" {
+        qmd.cli.models_cmds.cmd_models_list()?
+        return .None
+    }
+    if path == "models clean" {
+        qmd.cli.models_cmds.cmd_models_clean()?
+        return .None
+    }
+    if path == "models pull" {
+        let name: str = qmd.cli.args.positional(p, 0u64) ?? ""
+        qmd.cli.models_cmds.cmd_models_pull(name)?
+        return .None
+    }
+    if path == "mcp stop" {
+        qmd.cli.mcp.cmd_mcp_stop()?
+        return .None
+    }
+    let index: str = match p.index {
+        .Some(v) => v.clone(),
+        .None => "index",
+    }
+    let store: qmd.store.Store = match try { qmd.store.Store.with_index(index)? } {
+        .Ok(s) => s,
+        .Err(e) => fail qmd.error.Error.Context("failed to open index '${index}': ${qmd.error.Error.message(e)}"),
+    }
+    defer qmd.store.Store.close(move store)
+    if path == "add" || path == "collection add" {
+        let target: Option<str> = qmd.cli.args.positional(p, 0u64)
+        let name: Option<str> = qmd.cli.args.value(p, "name")
+        let mask: str = qmd.cli.args.value(p, "mask") ?? "**/*.md"
+        qmd.cli.commands.cmd_add(mut store, target, name, mask)?
+        return .None
+    }
+    if path == "collection list" || path == "collections" {
+        qmd.cli.commands.cmd_collections(mut store)?
+        return .None
+    }
+    if path == "remove" || path == "collection remove" || path == "collection rm" {
+        let name: str = qmd.cli.args.positional(p, 0u64) ?? ""
+        qmd.cli.commands.cmd_remove(mut store, name, qmd.cli.args.has(p, "yes"))?
+        return .None
+    }
+    if path == "collection rename" || path == "collection mv" {
+        let old_name: str = qmd.cli.args.positional(p, 0u64) ?? ""
+        let new_name: str = qmd.cli.args.positional(p, 1u64) ?? ""
+        qmd.cli.commands.cmd_rename(mut store, old_name, new_name)?
+        return .None
+    }
+    if path == "index" {
+        let name: Option<str> = qmd.cli.args.positional(p, 0u64)
+        qmd.cli.commands.cmd_reindex(
+            mut store,
+            name,
+            false,
+            qmd.cli.args.has(p, "prune"),
+            qmd.cli.args.has(p, "force"),
+        )?
+        return .None
+    }
+    if path == "update" {
+        qmd.cli.commands.cmd_reindex(
+            mut store,
+            .None,
+            qmd.cli.args.has(p, "pull"),
+            qmd.cli.args.has(p, "prune"),
+            false,
+        )?
+        return .None
+    }
+    if path == "context add" {
+        let arg1: str = qmd.cli.args.positional(p, 0u64) ?? ""
+        let arg2: Option<str> = qmd.cli.args.positional(p, 1u64)
+        qmd.cli.commands.cmd_context_add(mut store, arg1, arg2)?
+        return .None
+    }
+    if path == "context remove" || path == "context rm" {
+        let target: str = qmd.cli.args.positional(p, 0u64) ?? ""
+        qmd.cli.commands.cmd_context_remove(mut store, target)?
+        return .None
+    }
+    if path == "context list" {
+        qmd.cli.commands.cmd_context_list(mut store)?
+        return .None
+    }
+    if path == "context check" {
+        qmd.cli.commands.cmd_context_check(mut store)?
+        return .None
+    }
+    if path == "search" {
+        let min_score: Option<f64> = parse_f64_opt(qmd.cli.args.value(p, "min-score"))
+        let explicit_deep: bool = qmd.cli.args.has(p, "deep")
+        let req: qmd.search_flows.SearchRequest = qmd.cli.search_cmds.request_from_parsed(p, explicit_deep, min_score)
+        let fmt: str = qmd.cli.search_cmds.pick_format(p)
+        let ln: bool = qmd.cli.args.has(p, "line-numbers")
+        let ex: bool = qmd.cli.args.has(p, "explain")
+        match qmd.cli.search_cmds.search_phase(mut store, req, fmt, ln, ex)? {
+            .Some(next) => return .SearchSemantic {
+                index: index.clone(),
+                req: next,
+                format: fmt,
+                line_numbers: ln,
+                explain: ex,
+                fallback: !explicit_deep,
+            },
+            .None => return .None,
+        }
+    }
+    if path == "vsearch" {
+        let min_score: Option<f64> = .Some(parse_f64_opt(qmd.cli.args.value(p, "min-score")) ?? 0.3)
+        let req: qmd.search_flows.SearchRequest = qmd.cli.search_cmds.request_from_parsed(p, false, min_score)
+        let fmt: str = qmd.cli.search_cmds.pick_format(p)
+        let ln: bool = qmd.cli.args.has(p, "line-numbers")
+        let ex: bool = qmd.cli.args.has(p, "explain")
+        if req.query.trim().is_empty() {
+            fail qmd.error.Error.Context("query is empty")
+        }
+        if qmd.search.validate_vec_query(req.query) is .Some(_) {
+            qmd.cli.commands.errln("note: query not suitable for semantic search; falling back to keyword/hybrid search")?
+            let fallback: qmd.search_flows.SearchRequest = qmd.search_flows.SearchRequest {
+                query: req.query.clone(),
+                collections: req.collections.clone(),
+                limit: req.limit,
+                min_score: .None,
+                deep: false,
+                full: req.full,
+            }
+            match qmd.cli.search_cmds.search_phase(mut store, fallback, fmt, ln, ex)? {
+                .Some(next) => return .SearchSemantic {
+                    index: index.clone(),
+                    req: next,
+                    format: fmt,
+                    line_numbers: ln,
+                    explain: ex,
+                    fallback: true,
+                },
+                .None => return .None,
+            }
+        }
+        return .VsearchEmbed {
+            index: index.clone(),
+            req,
+            format: fmt,
+            line_numbers: ln,
+            explain: ex,
+        }
+    }
+    if path == "query" {
+        let min_score: Option<f64> = parse_f64_opt(qmd.cli.args.value(p, "min-score"))
+        let req: qmd.search_flows.SearchRequest = qmd.cli.search_cmds.request_from_parsed(p, true, min_score)
+        let fmt: str = qmd.cli.search_cmds.pick_format(p)
+        let ln: bool = qmd.cli.args.has(p, "line-numbers")
+        let ex: bool = qmd.cli.args.has(p, "explain")
+        return .Query {
+            index: index.clone(),
+            req,
+            format: fmt,
+            line_numbers: ln,
+            explain: ex,
+        }
+    }
+    if path == "embed" {
+        let force: bool = qmd.cli.args.has(p, "force")
+        let timeout: u64 = parse_u64_opt(qmd.cli.args.value(p, "timeout")) ?? 30u64
+        if qmd.cli.search_cmds.embed_precheck(mut store, force)? {
+            return .Embed { index: index.clone(), timeout }
+        }
+        return .None
+    }
+    if path == "get" {
+        let docid: str = qmd.cli.args.positional(p, 0u64) ?? ""
+        let lines: Option<u64> = parse_u64_opt(qmd.cli.args.value(p, "l"))
+        let from: Option<u64> = parse_u64_opt(qmd.cli.args.value(p, "from"))
+        let format: str = if qmd.cli.args.has(p, "json") {
+            "json"
+        } else if qmd.cli.args.has(p, "md") {
+            "md"
+        } else {
+            "cli"
+        }
+        qmd.cli.commands.cmd_get(
+            mut store,
+            docid,
+            qmd.cli.args.has(p, "full"),
+            lines,
+            from,
+            qmd.cli.args.has(p, "line-numbers"),
+            format,
+        )?
+        return .None
+    }
+    if path == "multi-get" {
+        let pattern: str = qmd.cli.args.positional(p, 0u64) ?? ""
+        let max_bytes: u64 = parse_u64_opt(qmd.cli.args.value(p, "max-bytes")) ?? 10240u64
+        let lines: Option<u64> = parse_u64_opt(qmd.cli.args.value(p, "l"))
+        let format: str = qmd.cli.search_cmds.pick_format(p)
+        qmd.cli.commands.cmd_multi_get(mut store, pattern, max_bytes, lines, format)?
+        return .None
+    }
+    if path == "ls" {
+        let target: Option<str> = qmd.cli.args.positional(p, 0u64)
+        qmd.cli.commands.cmd_ls(mut store, target)?
+        return .None
+    }
+    if path == "cleanup" {
+        qmd.cli.commands.cmd_cleanup(mut store)?
+        return .None
+    }
+    if path == "status" {
+        qmd.cli.commands.cmd_status(mut store)?
+        return .None
+    }
+    if path == "doctor" {
+        qmd.cli.commands.cmd_doctor(mut store)?
+        return .None
+    }
+    if path == "sql" {
+        let query: str = qmd.cli.args.positional(p, 0u64) ?? ""
+        qmd.cli.commands.cmd_sql(mut store, query)?
+        return .None
+    }
+    if path == "snapshot" {
+        let target: Option<str> = qmd.cli.args.positional(p, 0u64)
+        qmd.cli.commands.cmd_snapshot(mut store, target)?
+        return .None
+    }
+    if path == "mcp" {
+        if qmd.cli.args.has(p, "http") {
+            let port: u16 = parse_u16_opt(qmd.cli.args.value(p, "port")) ?? 8181u16
+            let daemon: bool = qmd.cli.args.has(p, "daemon")
+            let db_path: str = qmd.store.Store.db_path(store)
+            let busy_ms: u64 = qmd.store.busy_timeout_from_env()
+            return .McpHttp { port, daemon, db_path, index: index.clone(), busy_ms }
+        }
+        qmd.cli.mcp.run_stdio(mut store)?
+        return .None
+    }
+    if path == "serve" {
+        qmd.cli.mcp.run_stdio(mut store)?
+        return .None
+    }
+    fail qmd.error.Error.Context("unknown command: ${path}")
+}

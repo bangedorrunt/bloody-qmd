@@ -1,0 +1,167 @@
+namespace qmd.cli.differential_tests
+
+// Differential CLI tests against the Rust qmd v1.3.0 reference binary.
+// Gated by QMD_DIFF=1; build ./qmd first (`blood build`) and have `qmd` on PATH
+// (or set QMD_REF_BIN / QMD_BLOOD_BIN).
+
+priv fn exit_code(out: std.sys.Output) -> i32 {
+    match out.status {
+        .Code { code } => code.to_i32(),
+        .Signal { .. } => -1i32,
+        .Unknown => -1i32,
+    }
+}
+
+priv fn run_bin(
+    program: str,
+    args: Vec<str>,
+    env: Vec<str>,
+) -> std.sys.Output needs { std.sys.Process } fails { std.sys.IoError } {
+    let argv: Vec<str> = [program.clone()]
+    for a in args {
+        argv.push(a.clone())
+    }
+    let cmd = std.sys.argv_command(argv)
+    cmd.env = .Some(env.clone())
+    cmd.stdout = std.sys.Stream.Capture
+    cmd.stderr = std.sys.Stream.Capture
+    std.sys.Process.run_status(cmd)?
+}
+
+priv fn normalize(text: str, xdg: str) -> str {
+    text.replace(xdg, "<XDG>")
+}
+
+priv fn check_case(
+    label: str,
+    args: Vec<str>,
+    ref_bin: str,
+    blood_bin: str,
+    ref_env: Vec<str>,
+    blood_env: Vec<str>,
+    ref_xdg: str,
+    blood_xdg: str,
+) -> Result<(), str> needs { std.sys.Process } fails { std.sys.IoError } {
+    let r: std.sys.Output = run_bin(ref_bin, args, ref_env)?
+    let b: std.sys.Output = run_bin(blood_bin, args, blood_env)?
+    let r_out: str = normalize(r.stdout, ref_xdg)
+    let b_out: str = normalize(b.stdout, blood_xdg)
+    let r_err: str = normalize(r.stderr, ref_xdg)
+    let b_err: str = normalize(b.stderr, blood_xdg)
+    let rc: i32 = exit_code(r)
+    let bc: i32 = exit_code(b)
+    if r_out != b_out || r_err != b_err || rc != bc {
+        let msg: str = "differential mismatch for ${label}: exit ${rc} vs ${bc}\n--- rust stdout ---\n${r_out}\n--- blood stdout ---\n${b_out}\n--- rust stderr ---\n${r_err}\n--- blood stderr ---\n${b_err}\n"
+        return .Err(msg)
+    }
+    .Ok(())
+}
+
+test "cli differential: commands match Rust qmd (QMD_DIFF=1)" {
+    provide { std.sys.Host } {
+        let gate: Option<str> = std.sys.Env.var("QMD_DIFF")
+        if gate == .Some("1") {
+            let ref_bin: str = std.sys.Env.var("QMD_REF_BIN") ?? "qmd"
+            let blood_bin: str = std.sys.Env.var("QMD_BLOOD_BIN") ?? "./qmd"
+            let tmp = std.r#test.TempDir.with_prefix("qmd-diff")?
+            defer std.r#test.TempDir.close_quiet(move tmp)
+            let base: str = tmp.path()
+            let notes: str = "${base}/notes"
+            std.sys.Fs.make_dir_all("${notes}/sub")?
+            std.sys.write_text("${notes}/a.md", "# Alpha\n\nalpha beta gamma\n")?
+            std.sys.write_text("${notes}/sub/b.md", "# Beta\n\nbeta delta\n")?
+            let home: str = "${base}/home"
+            std.sys.Fs.make_dir_all(home)?
+            let ref_xdg: str = "${base}/rust"
+            let blood_xdg: str = "${base}/blood"
+            let models: str = "${base}/models"
+            std.sys.Fs.make_dir_all("${ref_xdg}/config")?
+            std.sys.Fs.make_dir_all("${ref_xdg}/cache")?
+            std.sys.Fs.make_dir_all("${blood_xdg}/config")?
+            std.sys.Fs.make_dir_all("${blood_xdg}/cache")?
+            std.sys.Fs.make_dir_all(models)?
+            let path_env: str = std.sys.Env.var("PATH") ?? "/usr/bin:/bin"
+            let tmpdir: str = std.sys.Env.var("TMPDIR") ?? "/tmp"
+            let ref_env: Vec<str> = [
+                "HOME=${home}",
+                "XDG_CONFIG_HOME=${ref_xdg}/config",
+                "XDG_CACHE_HOME=${ref_xdg}/cache",
+                "LLM_CACHE_DIR=${models}",
+                "NO_COLOR=1",
+                "PATH=${path_env}",
+                "TMPDIR=${tmpdir}",
+            ]
+            let blood_env: Vec<str> = [
+                "HOME=${home}",
+                "XDG_CONFIG_HOME=${blood_xdg}/config",
+                "XDG_CACHE_HOME=${blood_xdg}/cache",
+                "LLM_CACHE_DIR=${models}",
+                "NO_COLOR=1",
+                "PATH=${path_env}",
+                "TMPDIR=${tmpdir}",
+            ]
+            let cases: Vec<Vec<str>> = [
+                ["--version"],
+                ["--help"],
+                ["search", "--help"],
+                ["collection", "--help"],
+                ["collection", "add", "--help"],
+                ["context", "--help"],
+                ["models", "--help"],
+                ["mcp", "--help"],
+                ["serve", "--help"],
+                ["embed", "--help"],
+                ["status", "--help"],
+                ["doctor", "--help"],
+                ["sql", "--help"],
+                ["get", "--help"],
+                ["multi-get", "--help"],
+                ["ls", "--help"],
+                ["cleanup", "--help"],
+                ["snapshot", "--help"],
+                ["index", "--help"],
+                ["collection", "add", notes, "--name", "c", "--mask", "**/*.md"],
+                ["collections"],
+                ["ls", "c"],
+                ["status"],
+                ["get", "c/a.md"],
+                ["get", "c/a.md", "--line-numbers"],
+                ["get", "c/a.md:2"],
+                ["get", "c/a.md", "--json"],
+                ["multi-get", "a.md"],
+                ["multi-get", "a.md", "--json"],
+                ["multi-get", "a.md,b.md", "-l", "1"],
+                ["sql", "SELECT collection, path, title FROM documents ORDER BY path"],
+                ["sql", "SELECT 1 AS x, 'hi' AS y"],
+                ["search", "alpha", "--files"],
+                ["search", "alpha", "--md"],
+                ["context", "check"],
+                ["context", "add", "c", "Docs context"],
+                ["context", "list"],
+                ["context", "check"],
+                ["context", "remove", "c"],
+                ["collection", "rename", "c", "d"],
+                ["collections"],
+                ["remove", "d", "--yes"],
+                ["cleanup"],
+                ["models", "list"],
+                ["models", "clean"],
+                ["doctor"],
+                ["index"],
+                ["search", "zzzz", "--files"],
+                ["vsearch", "alpha"],
+                ["embed"],
+            ]
+            for args in cases {
+                let label: str = std.text.join(args.clone(), " ")
+                let res: Result<(), str> = check_case(label, args, ref_bin, blood_bin, ref_env, blood_env, ref_xdg, blood_xdg)?
+                match res {
+                    .Ok(_) => (),
+                    .Err(msg) => { dbg(msg); assert false },
+                }
+            }
+        } else {
+            assert gate != .Some("1")
+        }
+    }
+}

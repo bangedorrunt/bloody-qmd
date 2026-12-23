@@ -1,0 +1,8 @@
+List all indexed collections (alias for `collection list`)
+
+Usage: qmd collections [OPTIONS]
+
+Options:
+      --index <INDEX>  Index name (maps to ~/.cache/qmd/<index>.sqlite)
+  -h, --help           Print help
+  -V, --version        Print version

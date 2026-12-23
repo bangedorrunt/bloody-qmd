@@ -1,0 +1,12 @@
+Rename a collection (alias: mv)
+
+Usage: qmd collection rename [OPTIONS] <OLD_NAME> <NEW_NAME>
+
+Arguments:
+  <OLD_NAME>  Current collection name
+  <NEW_NAME>  New collection name
+
+Options:
+      --index <INDEX>  Index name (maps to ~/.cache/qmd/<index>.sqlite)
+  -h, --help           Print help
+  -V, --version        Print version

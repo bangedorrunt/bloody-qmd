@@ -804,15 +804,16 @@ pub fn bm25_magnitude(
         let nh: f64 = if pi < n_hits.len() { n_hits[pi].to_f64() } else { 0.0 }
         let idf: f64 = std.f64.ln((n - nh + 0.5) / (nh + 0.5))
         if idf <= 0.0 { idf = 1.0e-6 }
+        let wtf: f64 = 0.0
         let ci: u64 = 0
         while ci < columns.len() && ci < 4u64 {
             let tf: f64 = count_phrase_hits(columns[ci], ph).to_f64()
-            let wtf: f64 = weights[ci] * tf
-            if wtf > 0.0 {
-                let denom: f64 = wtf + k1 * (1.0 - b + b * dl.to_f64() / avg)
-                score += idf * (wtf * (k1 + 1.0)) / denom
-            }
+            wtf += weights[ci] * tf
             ci += 1u64
+        }
+        if wtf > 0.0 {
+            let denom: f64 = wtf + k1 * (1.0 - b + b * dl.to_f64() / avg)
+            score += idf * (wtf * (k1 + 1.0)) / denom
         }
         pi += 1u64
     }

@@ -4,7 +4,9 @@ Status: Phase 0 feasibility study (2026-12-23); Phase 3a engine core
 implemented (2026-12-23); Phase 3b EmbeddingGemma graph + GGUF embedding
 engine implemented (2026-12-23); Phase 3c BERT reranker graph + GGUF rerank
 engine implemented (2026-12-23); Phase 3d Qwen3 generation graph + KV
-cache/sampler + GGUF generation engine implemented (2026-12-23). This document
+cache/sampler + GGUF generation engine implemented (2026-12-23); Phase 4
+engine facade + full CLI command surface + MCP server implemented
+(2026-12-23). This document
 covers the three GGUF models qmd v1.3.0 uses and the path to running them in
 pure Blood: no Rust, no C, no FFI, no llama.cpp.
 
@@ -170,8 +172,43 @@ engine are implemented and tested in pure Blood:
   benchmark; `src/verify/generate_model.blood` models the generation loop and
   KV cache state machine with 18 tests.
 
-Remaining phases: engine facade / CLI / MCP integration (Phase 4) and the
-parity audit against the Rust binary (Phase 5).
+## Phase 4 implementation status
+
+The engine facade, full CLI command surface, and MCP server are implemented
+and tested in pure Blood:
+
+- **Engine facade** (`src/engine.blood`): `EnginePlan` selects local, remote,
+  or no-op embed/generate/rerank choices from `LlmConfig` plus model
+  availability; filenames honor `QMD_EMBED_MODEL`, `QMD_RERANK_MODEL`, and
+  `QMD_GENERATE_MODEL`. `build_*_source` wires GGUF or remote drivers,
+  `NoopTransport` keeps tests offline, and `FacadeEmbedding` /
+  `FacadeRerank` / `FacadeGeneration` adapt sources to the engine services.
+- **CLI** (`src/cli/*.blood`, `cli/src/main.blood`): all root commands and
+  aliases, clap-compatible flags/help/usage/errors (with Jaro did-you-mean
+  suggestions), generated help fixtures for all 41 paths, output formats
+  (CLI/JSON/MD/CSV/XML/files/explain), and startup config validation. Search
+  and vsearch run an engine-free FTS phase; GGUF layers load only for
+  semantic/deep/embed paths.
+- **MCP** (`src/cli/mcp.blood`): stdio JSON-RPC (`qmd mcp`, `qmd serve`) and
+  HTTP (`qmd mcp --http`, `GET /health`, `POST /`), plus `qmd mcp stop`.
+  Stdio exposes 4 tools; HTTP exposes 7 tools. Response key order matches
+  serde_json sorted maps (HTTP) and struct field order (stdio).
+- **Models** (`src/models/manager.blood`, `src/cli/models_cmds.blood`):
+  streaming `http.Client` downloads to `.tmp` then rename, mirror fallback
+  (`hf-mirror.com`, `huggingface.co`), existing-model skip, list/clean, and
+  unknown-model errors.
+- **Tests**: 407 tests pass (`blood check`, `blood test`, `blood lint`,
+  `blood build` green). Phase 4 adds 50 offline tests plus two gated tests:
+  `QMD_DIFF=1` (50 CLI cases vs the Rust `qmd` binary) and
+  `QMD_PARITY_REAL=1` (add/embed/status/vsearch/search/deep/query/embed
+  --force with the cached models). Documented divergences are listed in the
+  README Phase 4 section (SQL error detail, snapshot size, float last digit,
+  MCP parse detail, glob order, rerank score path, vsearch tiny numeric
+  difference, no embed progress bar).
+
+Remaining phase: parity audit against the Rust binary (Phase 5), resolving
+the documented divergences and expanding differential coverage to MCP and
+model downloads.
 
 ## 1. What `pkg/gguf` gives us
 

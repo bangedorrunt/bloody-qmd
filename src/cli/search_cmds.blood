@@ -1,0 +1,284 @@
+namespace qmd.cli.search_cmds
+
+// Search, vsearch, query, and embed CLI commands. The engine-free FTS phase
+// runs before any GGUF model is loaded; the root wires engine layers only for
+// the semantic/deep/embed paths.
+
+pub fn pick_format(p: qmd.cli.args.Parsed) -> str {
+    if qmd.cli.args.has(p, "json") {
+        "json"
+    } else if qmd.cli.args.has(p, "md") {
+        "md"
+    } else if qmd.cli.args.has(p, "csv") {
+        "csv"
+    } else if qmd.cli.args.has(p, "xml") {
+        "xml"
+    } else if qmd.cli.args.has(p, "files") {
+        "files"
+    } else {
+        "cli"
+    }
+}
+
+priv fn parse_u64_or(s: str, fallback: u64) -> u64 {
+    let parsed: Option<u64> = try { .Some(std.num.parse_u64(s)?) } catch {
+        std.Malformed { .. } => .None,
+        std.Overflow { .. } => .None,
+    }
+    match parsed {
+        .Some(x) => x,
+        .None => fallback,
+    }
+}
+
+pub fn pick_limit(p: qmd.cli.args.Parsed) -> u64 {
+    let wide: bool = qmd.cli.args.has(p, "json") || qmd.cli.args.has(p, "files")
+    let n: u64 = match qmd.cli.args.value(p, "n") {
+        .Some(v) => parse_u64_or(v, 5u64),
+        .None => if wide { 20u64 } else { 5u64 },
+    }
+    if qmd.cli.args.has(p, "all") {
+        std.u64.MAX
+    } else {
+        n
+    }
+}
+
+pub fn request_from_parsed(p: qmd.cli.args.Parsed, deep: bool, min_score: Option<f64>) -> qmd.search_flows.SearchRequest {
+    let query: str = qmd.cli.args.positional(p, 0u64) ?? ""
+    let collections: Vec<str> = qmd.cli.args.all_values(p, "collection")
+    let limit: u64 = pick_limit(p)
+    let full: bool = qmd.cli.args.has(p, "full")
+    qmd.search_flows.SearchRequest {
+        query,
+        collections,
+        limit,
+        min_score,
+        deep,
+        full,
+    }
+}
+
+pub fn print_results(
+    results: Vec<qmd.document.SearchResult>,
+    format: str,
+    query: str,
+    min_score: Option<f64>,
+    full: bool,
+    line_numbers: bool,
+    explain: bool,
+) -> () needs { std.sys.Stdio } fails { qmd.error.Error } {
+    let kept: Vec<qmd.document.SearchResult> = []
+    for r in results {
+        let keep: bool = match min_score {
+            .Some(t) => r.score >= t,
+            .None => true,
+        }
+        if keep {
+            kept.push(r.clone())
+        }
+    }
+    let fmt: qmd.formatter.Format = match qmd.formatter.Format.parse(format) {
+        .Some(f) => f,
+        .None => .Cli,
+    }
+    if kept.len() == 0u64 {
+        match fmt {
+            .Json => qmd.cli.commands.outln("[]")?,
+            .Csv => (),
+            _ => qmd.cli.commands.outln("No results.")?,
+        }
+        return
+    }
+    let opts: qmd.formatter.FormatOptions = qmd.formatter.FormatOptions {
+        full,
+        query: query.clone(),
+        line_numbers,
+        explain,
+    }
+    let rendered: str = qmd.formatter.format_results(kept, fmt, opts)
+    qmd.cli.commands.out(rendered)?
+}
+
+/// Engine-free phase of `qmd search`. Returns `Some(next)` when the root must
+/// wire engines and call `search_semantic_cmd`.
+pub fn search_phase(
+    mut store: qmd.store.Store,
+    req: qmd.search_flows.SearchRequest,
+    format: str,
+    line_numbers: bool,
+    explain: bool,
+) -> Option<qmd.search_flows.SearchRequest>
+needs { std.sys.Fs, std.sys.Stdio } fails { qmd.error.Error } {
+    let query: str = req.query.clone()
+    let min_score: Option<f64> = req.min_score
+    let full: bool = req.full
+    match qmd.search_flows.search_fts_phase(mut store, req)? {
+        .Done(res) => {
+            for n in res.notes {
+                qmd.cli.commands.errln(n)?
+            }
+            print_results(res.results, format, query, min_score, full, line_numbers, explain)?
+            .None
+        },
+        .NeedSemantic(next, notes) => {
+            for n in notes {
+                qmd.cli.commands.errln(n)?
+            }
+            .Some(next)
+        },
+    }
+}
+
+pub fn search_semantic_cmd(
+    mut store: qmd.store.Store,
+    req: qmd.search_flows.SearchRequest,
+    format: str,
+    line_numbers: bool,
+    explain: bool,
+) -> () needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio, qmd.embed.EmbeddingEngine, qmd.generate.GenerationEngine, qmd.rerank.RerankEngine } fails { qmd.error.Error } {
+    let query: str = req.query.clone()
+    let min_score: Option<f64> = req.min_score
+    let full: bool = req.full
+    let res: qmd.search_flows.SearchFlowResult = qmd.search_flows.search_semantic_flow(mut store, req)?
+    for n in res.notes {
+        qmd.cli.commands.errln(n)?
+    }
+    print_results(res.results, format, query, min_score, full, line_numbers, explain)?
+}
+
+/// Engine-free phase of `qmd vsearch`. Invalid vector queries delegate to the
+/// search phase; valid queries return `Some(req)` for `vsearch_embed_cmd`.
+pub fn vsearch_phase(
+    mut store: qmd.store.Store,
+    req: qmd.search_flows.SearchRequest,
+    format: str,
+    line_numbers: bool,
+    explain: bool,
+) -> Option<qmd.search_flows.SearchRequest>
+needs { std.sys.Fs, std.sys.Stdio } fails { qmd.error.Error } {
+    if req.query.trim().is_empty() {
+        fail qmd.error.Error.Context("query is empty")
+    }
+    if qmd.search.validate_vec_query(req.query) is .Some(_) {
+        qmd.cli.commands.errln("note: query not suitable for semantic search; falling back to keyword/hybrid search")?
+        let fallback: qmd.search_flows.SearchRequest = qmd.search_flows.SearchRequest {
+            query: req.query.clone(),
+            collections: req.collections.clone(),
+            limit: req.limit,
+            min_score: .None,
+            deep: false,
+            full: req.full,
+        }
+        return search_phase(mut store, fallback, format, line_numbers, explain)?
+    }
+    .Some(req.clone())
+}
+
+pub fn vsearch_embed_cmd(
+    mut store: qmd.store.Store,
+    req: qmd.search_flows.SearchRequest,
+    format: str,
+    line_numbers: bool,
+    explain: bool,
+) -> () needs { std.sys.Fs, std.sys.Stdio, qmd.embed.EmbeddingEngine } fails { qmd.error.Error } {
+    let query: str = req.query.clone()
+    let min_score: Option<f64> = req.min_score
+    let full: bool = req.full
+    let res: qmd.search_flows.SearchFlowResult = qmd.search_flows.vsearch_embed_flow(mut store, req)?
+    for n in res.notes {
+        qmd.cli.commands.errln(n)?
+    }
+    print_results(res.results, format, query, min_score, full, line_numbers, explain)?
+}
+
+pub fn query_cmd(
+    mut store: qmd.store.Store,
+    req: qmd.search_flows.SearchRequest,
+    format: str,
+    line_numbers: bool,
+    explain: bool,
+) -> () needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio, qmd.embed.EmbeddingEngine, qmd.generate.GenerationEngine, qmd.rerank.RerankEngine } fails { qmd.error.Error } {
+    let query: str = req.query.clone()
+    let min_score: Option<f64> = req.min_score
+    let full: bool = req.full
+    let res: qmd.search_flows.SearchFlowResult = qmd.search_flows.query_flow(mut store, req)?
+    for n in res.notes {
+        qmd.cli.commands.errln(n)?
+    }
+    print_results(res.results, format, query, min_score, full, line_numbers, explain)?
+}
+
+/// Deep-search stderr notes matching Rust `run_deep_search`.
+pub fn deep_notes(
+    plan: qmd.engine.EnginePlan,
+    llm_cfg: qmd.config.LlmConfig,
+    generate_failed: Option<str>,
+    rerank_failed: Option<str>,
+) -> Vec<str> {
+    let notes: Vec<str> = []
+    if !qmd.config.is_remote(llm_cfg) {
+        match plan.generate {
+            .Local => {
+                match generate_failed {
+                    .Some(e) => notes.push("warning: could not load local LLM (${e}), falling back to simple search"),
+                    .None => notes.push("Deep search via local LLM…"),
+                }
+            },
+            .None => notes.push("note: local LLM model not found (run `qmd pull` to enable deep search); falling back to simple hybrid search"),
+            .Remote => (),
+        }
+    }
+    match plan.rerank {
+        .Local => {
+            match rerank_failed {
+                .Some(e) => notes.push("warning: could not load reranker (${e}), skipping rerank phase"),
+                .None => (),
+            }
+        },
+        .None => (),
+    }
+    notes
+}
+
+/// Engine-free precheck for `qmd embed`: clears when forced and reports
+/// whether any documents still need embeddings.
+pub fn embed_precheck(
+    mut store: qmd.store.Store,
+    force: bool,
+) -> bool needs { std.sys.Fs, std.sys.Stdio } fails { qmd.error.Error } {
+    if force {
+        let cleared: u64 = qmd.store.Store.clear_embeddings(mut store)?
+        qmd.cli.commands.errln("Cleared ${cleared} embeddings.")?
+    }
+    let docs: Vec<qmd.store.UnembeddedDoc> = qmd.store.Store.unembedded_docs(mut store)?
+    if docs.len() == 0u64 {
+        qmd.cli.commands.errln("All documents already have embeddings.")?
+        return false
+    }
+    qmd.cli.commands.errln("Loading embedding model…")?
+    true
+}
+
+pub fn embed_run(
+    mut store: qmd.store.Store,
+    timeout_minutes: u64,
+) -> () needs { std.sys.Fs, std.sys.Clock, std.sys.Env, std.sys.Stdio, qmd.embed.EmbeddingEngine } fails { qmd.error.Error } {
+    let report: qmd.search_flows.EmbedReport = qmd.search_flows.embed_flow(
+        mut store,
+        qmd.search_flows.EmbedOptions { force: false, timeout_minutes },
+    )?
+    for m in report.messages {
+        if m == "Loading embedding model…" {
+            continue
+        }
+        if m.starts_with("Embedded ") {
+            qmd.cli.commands.errln("\n${m}")?
+        } else {
+            qmd.cli.commands.errln(m)?
+        }
+    }
+    for w in report.warnings {
+        qmd.cli.commands.errln(w)?
+    }
+}

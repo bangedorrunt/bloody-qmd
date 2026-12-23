@@ -1,0 +1,145 @@
+namespace qmd.cli.help
+
+// Generated from fixtures/cli/help/*.txt (captured from the Rust qmd v1.3.0 binary).
+// Do not edit by hand; regenerate with scripts/gen_cli_help.py.
+
+pub fn help_text(path: str) -> str {
+    if path == "root" { return "Local knowledge-base search engine\n\nUsage: qmd [OPTIONS] <COMMAND>\n\nCommands:\n  add          Add a directory to the index and run initial ingestion\n  collection   Manage collections (add / list / remove / rename)\n  collections  List all indexed collections (alias for `collection list`)\n  remove       Remove a collection from the index\n  index        Incrementally re-index one or all collections\n  update       Re-index all collections, optionally pulling from git first\n  context      Manage per-directory context annotations\n  search       Full-text BM25 search\n  vsearch      Semantic vector search\n  query        Hybrid BM25 + vector search with LLM query expansion and reranking\n  embed        Generate embeddings for un-embedded documents\n  get          Retrieve a document by path, docid, or `collection/path`. Append `:N` to start at a specific line (e.g. `doc.md:42`)\n  multi-get    Retrieve multiple documents by glob pattern or comma-separated list\n  ls           List files in a collection or virtual path\n  cleanup      Remove orphaned content and inactive documents, then vacuum the DB\n  status       Show index status and health\n  doctor       Validate index health: collection paths, model pin, DB, vectors\n  mcp          Start the MCP (Model Context Protocol) server\n  serve        Start the MCP server (alias for `mcp`)\n  pull         Download AI models for embed/rerank/generation\n  models       Manage local AI model files\n  sql          Execute a raw SQL query against the index database\n  snapshot     Export a checkpointed SQLite snapshot for consumer hosts. See ADR-0004 §5 for the multi-host topology\n  help         Print this message or the help of the given subcommand(s)\n\nOptions:\n      --index <INDEX>  Index name (maps to ~/.cache/qmd/<index>.sqlite)\n  -h, --help           Print help\n  -V, --version        Print version\n" }
+    if path == "add" { return "Add a directory to the index and run initial ingestion\n\nUsage: qmd add [OPTIONS] [PATH]\n\nArguments:\n  [PATH]  Path to directory or file (default: current directory)\n\nOptions:\n      --index <INDEX>  Index name (maps to ~/.cache/qmd/<index>.sqlite)\n      --name <NAME>    Collection name (defaults to directory name)\n      --mask <MASK>    Glob pattern for files to include [default: **/*.md]\n  -h, --help           Print help\n  -V, --version        Print version\n" }
+    if path == "collection" { return "Manage collections (add / list / remove / rename)\n\nUsage: qmd collection [OPTIONS] <COMMAND>\n\nCommands:\n  add     Add a directory as a new collection\n  list    List all indexed collections\n  remove  Remove a collection (alias: rm)\n  rm      Remove a collection (alias for remove)\n  rename  Rename a collection (alias: mv)\n  mv      Rename a collection (alias for rename)\n  help    Print this message or the help of the given subcommand(s)\n\nOptions:\n      --index <INDEX>  Index name (maps to ~/.cache/qmd/<index>.sqlite)\n  -h, --help           Print help\n  -V, --version        Print version\n" }
+    if path == "collection add" { return "Add a directory as a new collection\n\nUsage: qmd collection add [OPTIONS] [PATH]\n\nArguments:\n  [PATH]  Path to directory or file (default: current directory)\n\nOptions:\n      --index <INDEX>  Index name (maps to ~/.cache/qmd/<index>.sqlite)\n      --name <NAME>    Collection name (defaults to directory name)\n      --mask <MASK>    Glob pattern for files to include [default: **/*.md]\n  -h, --help           Print help\n  -V, --version        Print version\n" }
+    if path == "collection list" { return "List all indexed collections\n\nUsage: qmd collection list [OPTIONS]\n\nOptions:\n      --index <INDEX>  Index name (maps to ~/.cache/qmd/<index>.sqlite)\n  -h, --help           Print help\n  -V, --version        Print version\n" }
+    if path == "collection remove" { return "Remove a collection (alias: rm)\n\nUsage: qmd collection remove [OPTIONS] <NAME>\n\nArguments:\n  <NAME>  Collection name\n\nOptions:\n      --index <INDEX>  Index name (maps to ~/.cache/qmd/<index>.sqlite)\n  -h, --help           Print help\n  -V, --version        Print version\n" }
+    if path == "collection rm" { return "Remove a collection (alias for remove)\n\nUsage: qmd collection rm [OPTIONS] <NAME>\n\nArguments:\n  <NAME>  Collection name\n\nOptions:\n      --index <INDEX>  Index name (maps to ~/.cache/qmd/<index>.sqlite)\n  -h, --help           Print help\n  -V, --version        Print version\n" }
+    if path == "collection rename" { return "Rename a collection (alias: mv)\n\nUsage: qmd collection rename [OPTIONS] <OLD_NAME> <NEW_NAME>\n\nArguments:\n  <OLD_NAME>  Current collection name\n  <NEW_NAME>  New collection name\n\nOptions:\n      --index <INDEX>  Index name (maps to ~/.cache/qmd/<index>.sqlite)\n  -h, --help           Print help\n  -V, --version        Print version\n" }
+    if path == "collection mv" { return "Rename a collection (alias for rename)\n\nUsage: qmd collection mv [OPTIONS] <OLD_NAME> <NEW_NAME>\n\nArguments:\n  <OLD_NAME>  Current collection name\n  <NEW_NAME>  New collection name\n\nOptions:\n      --index <INDEX>  Index name (maps to ~/.cache/qmd/<index>.sqlite)\n  -h, --help           Print help\n  -V, --version        Print version\n" }
+    if path == "collections" { return "List all indexed collections (alias for `collection list`)\n\nUsage: qmd collections [OPTIONS]\n\nOptions:\n      --index <INDEX>  Index name (maps to ~/.cache/qmd/<index>.sqlite)\n  -h, --help           Print help\n  -V, --version        Print version\n" }
+    if path == "remove" { return "Remove a collection from the index\n\nUsage: qmd remove [OPTIONS] <NAME>\n\nArguments:\n  <NAME>  Collection name\n\nOptions:\n      --index <INDEX>  Index name (maps to ~/.cache/qmd/<index>.sqlite)\n  -y, --yes            Skip confirmation prompt\n  -h, --help           Print help\n  -V, --version        Print version\n" }
+    if path == "index" { return "Incrementally re-index one or all collections\n\nUsage: qmd index [OPTIONS] [NAME]\n\nArguments:\n  [NAME]  Collection to re-index (omit for all)\n\nOptions:\n      --index <INDEX>  Index name (maps to ~/.cache/qmd/<index>.sqlite)\n      --prune          Force deactivation of removed files (bypass the cliff guard) and immediately purge ALL inactive docs (ignore the 30-day buffer)\n      --force          Re-insert every document even when its content hash is unchanged, regenerating derived fields (e.g. the gist). Needed after ingest logic changes; incremental scans otherwise skip every doc\n  -h, --help           Print help\n  -V, --version        Print version\n" }
+    if path == "update" { return "Re-index all collections, optionally pulling from git first\n\nUsage: qmd update [OPTIONS]\n\nOptions:\n      --index <INDEX>  Index name (maps to ~/.cache/qmd/<index>.sqlite)\n      --pull           Run `git pull` in each collection directory before re-indexing\n      --prune          Force deactivation of removed files (bypass the cliff guard) and immediately purge ALL inactive docs (ignore the 30-day buffer)\n  -h, --help           Print help\n  -V, --version        Print version\n" }
+    if path == "context" { return "Manage per-directory context annotations\n\nUsage: qmd context [OPTIONS] <COMMAND>\n\nCommands:\n  add     Add a context description for a path. Usage: `qmd context add [path] \"description\"` If path is omitted, the current directory is used\n  remove  Remove a context entry (alias: rm)\n  rm      Remove a context entry (alias for remove)\n  list    List all context entries\n  check   Check for missing context entries\n  help    Print this message or the help of the given subcommand(s)\n\nOptions:\n      --index <INDEX>  Index name (maps to ~/.cache/qmd/<index>.sqlite)\n  -h, --help           Print help\n  -V, --version        Print version\n" }
+    if path == "context add" { return "Add a context description for a path. Usage: `qmd context add [path] \"description\"` If path is omitted, the current directory is used\n\nUsage: qmd context add [OPTIONS] <ARG1> [ARG2]\n\nArguments:\n  <ARG1>  Path or description text (if only one arg given, treated as description for cwd)\n  [ARG2]  Description text (if arg1 is a path)\n\nOptions:\n      --index <INDEX>  Index name (maps to ~/.cache/qmd/<index>.sqlite)\n  -h, --help           Print help\n  -V, --version        Print version\n" }
+    if path == "context remove" { return "Remove a context entry (alias: rm)\n\nUsage: qmd context remove [OPTIONS] <PATH>\n\nArguments:\n  <PATH>  Path to remove context for\n\nOptions:\n      --index <INDEX>  Index name (maps to ~/.cache/qmd/<index>.sqlite)\n  -h, --help           Print help\n  -V, --version        Print version\n" }
+    if path == "context rm" { return "Remove a context entry (alias for remove)\n\nUsage: qmd context rm [OPTIONS] <PATH>\n\nArguments:\n  <PATH>  Path to remove context for\n\nOptions:\n      --index <INDEX>  Index name (maps to ~/.cache/qmd/<index>.sqlite)\n  -h, --help           Print help\n  -V, --version        Print version\n" }
+    if path == "context list" { return "List all context entries\n\nUsage: qmd context list [OPTIONS]\n\nOptions:\n      --index <INDEX>  Index name (maps to ~/.cache/qmd/<index>.sqlite)\n  -h, --help           Print help\n  -V, --version        Print version\n" }
+    if path == "context check" { return "Check for missing context entries\n\nUsage: qmd context check [OPTIONS]\n\nOptions:\n      --index <INDEX>  Index name (maps to ~/.cache/qmd/<index>.sqlite)\n  -h, --help           Print help\n  -V, --version        Print version\n" }
+    if path == "search" { return "Full-text BM25 search\n\nUsage: qmd search [OPTIONS] <QUERY>\n\nArguments:\n  <QUERY>  Search query\n\nOptions:\n  -c, --collection <COLLECTION>  Limit to specific collections (can be repeated: -c notes -c docs)\n      --index <INDEX>            Index name (maps to ~/.cache/qmd/<index>.sqlite)\n  -n, --n <N>                    Number of results (default: 5, or 20 with --json/--files)\n      --all                      Return all results without a limit\n      --full                     Show full document content in results\n      --line-numbers             Add line numbers to output\n      --min-score <MIN_SCORE>    Minimum score threshold (0.0–1.0)\n      --deep                     Use LLM query expansion + vector search (hybrid deep search)\n      --json                     Output as JSON\n      --md                       Output as Markdown\n      --csv                      Output as CSV\n      --xml                      Output as XML\n      --files                    Output file paths only (docid,score,filepath,context)\n      --explain                  Show score traces (explain results)\n  -h, --help                     Print help\n  -V, --version                  Print version\n" }
+    if path == "vsearch" { return "Semantic vector search\n\nUsage: qmd vsearch [OPTIONS] <QUERY>\n\nArguments:\n  <QUERY>  Search query\n\nOptions:\n  -c, --collection <COLLECTION>  Limit to specific collections (can be repeated)\n      --index <INDEX>            Index name (maps to ~/.cache/qmd/<index>.sqlite)\n  -n, --n <N>                    Number of results (default: 5, or 20 with --json/--files)\n      --all                      Return all results without a limit\n      --full                     Show full document content in results\n      --line-numbers             Add line numbers to output\n      --min-score <MIN_SCORE>    Minimum score threshold (default: 0.3)\n      --json                     Output as JSON\n      --md                       Output as Markdown\n      --csv                      Output as CSV\n      --xml                      Output as XML\n      --files                    Output file paths only\n      --explain                  Show score traces (explain results)\n  -h, --help                     Print help\n  -V, --version                  Print version\n" }
+    if path == "query" { return "Hybrid BM25 + vector search with LLM query expansion and reranking\n\nUsage: qmd query [OPTIONS] <QUERY>\n\nArguments:\n  <QUERY>  Search query\n\nOptions:\n  -c, --collection <COLLECTION>  Limit to specific collections (can be repeated)\n      --index <INDEX>            Index name (maps to ~/.cache/qmd/<index>.sqlite)\n  -n, --n <N>                    Number of results (default: 5, or 20 with --json/--files)\n      --all                      Return all results without a limit\n      --full                     Show full document content in results\n      --line-numbers             Add line numbers to output\n      --min-score <MIN_SCORE>    Minimum score threshold (0.0–1.0)\n      --json                     Output as JSON\n      --md                       Output as Markdown\n      --csv                      Output as CSV\n      --xml                      Output as XML\n      --files                    Output file paths only\n      --explain                  Show score traces (explain results)\n  -h, --help                     Print help\n  -V, --version                  Print version\n" }
+    if path == "embed" { return "Generate embeddings for un-embedded documents\n\nUsage: qmd embed [OPTIONS]\n\nOptions:\n  -f, --force              Re-embed all (even already embedded) documents\n      --index <INDEX>      Index name (maps to ~/.cache/qmd/<index>.sqlite)\n      --timeout <TIMEOUT>  Max total duration in minutes (0 = no cap). Also configurable via QMD_EMBED_MAX_DURATION_MS env var [default: 30]\n  -h, --help               Print help\n  -V, --version            Print version\n" }
+    if path == "get" { return "Retrieve a document by path, docid, or `collection/path`. Append `:N` to start at a specific line (e.g. `doc.md:42`)\n\nUsage: qmd get [OPTIONS] <DOCID>\n\nArguments:\n  <DOCID>  Document identifier (path, collection/path, qmd://collection/path, or #docid)\n\nOptions:\n      --index <INDEX>  Index name (maps to ~/.cache/qmd/<index>.sqlite)\n  -l, --l <L>          Maximum lines to return\n      --from <FROM>    First line to return (1-indexed)\n      --line-numbers   Add line numbers to output\n      --full           Print full body (default: first 500 chars)\n      --json           Output format flag\n      --md             Output as Markdown\n  -h, --help           Print help\n  -V, --version        Print version\n" }
+    if path == "multi-get" { return "Retrieve multiple documents by glob pattern or comma-separated list\n\nUsage: qmd multi-get [OPTIONS] <PATTERN>\n\nArguments:\n  <PATTERN>  Glob pattern (e.g. `notes/**`) or CSV list of paths/docids\n\nOptions:\n      --index <INDEX>          Index name (maps to ~/.cache/qmd/<index>.sqlite)\n  -l, --l <L>                  Maximum lines per document\n      --max-bytes <MAX_BYTES>  Skip files larger than N bytes (default: 10240) [default: 10240]\n      --json                   Output as JSON\n      --md                     Output as Markdown\n      --csv                    Output as CSV\n      --xml                    Output as XML\n      --files                  Output file paths only\n  -h, --help                   Print help\n  -V, --version                Print version\n" }
+    if path == "ls" { return "List files in a collection or virtual path\n\nUsage: qmd ls [OPTIONS] [PATH]\n\nArguments:\n  [PATH]  Collection name, `collection/path`, or `qmd://collection/path` (omit for all collections)\n\nOptions:\n      --index <INDEX>  Index name (maps to ~/.cache/qmd/<index>.sqlite)\n  -h, --help           Print help\n  -V, --version        Print version\n" }
+    if path == "cleanup" { return "Remove orphaned content and inactive documents, then vacuum the DB\n\nUsage: qmd cleanup [OPTIONS]\n\nOptions:\n      --index <INDEX>  Index name (maps to ~/.cache/qmd/<index>.sqlite)\n  -h, --help           Print help\n  -V, --version        Print version\n" }
+    if path == "status" { return "Show index status and health\n\nUsage: qmd status [OPTIONS]\n\nOptions:\n      --index <INDEX>  Index name (maps to ~/.cache/qmd/<index>.sqlite)\n  -h, --help           Print help\n  -V, --version        Print version\n" }
+    if path == "doctor" { return "Validate index health: collection paths, model pin, DB, vectors\n\nUsage: qmd doctor [OPTIONS]\n\nOptions:\n      --index <INDEX>  Index name (maps to ~/.cache/qmd/<index>.sqlite)\n  -h, --help           Print help\n  -V, --version        Print version\n" }
+    if path == "mcp" { return "Start the MCP (Model Context Protocol) server\n\nUsage: qmd mcp [OPTIONS] [COMMAND]\n\nCommands:\n  stop  Stop the background MCP daemon\n  help  Print this message or the help of the given subcommand(s)\n\nOptions:\n      --index <INDEX>  Index name (maps to ~/.cache/qmd/<index>.sqlite)\n      --http           Use HTTP transport instead of stdio\n      --daemon         Run as background daemon (requires --http)\n      --port <PORT>    HTTP port (default: 8181) [default: 8181]\n  -h, --help           Print help\n  -V, --version        Print version\n" }
+    if path == "mcp stop" { return "Stop the background MCP daemon\n\nUsage: qmd mcp stop [OPTIONS]\n\nOptions:\n      --index <INDEX>  Index name (maps to ~/.cache/qmd/<index>.sqlite)\n  -h, --help           Print help\n  -V, --version        Print version\n" }
+    if path == "serve" { return "Start the MCP server (alias for `mcp`)\n\nUsage: qmd serve [OPTIONS]\n\nOptions:\n      --index <INDEX>  Index name (maps to ~/.cache/qmd/<index>.sqlite)\n  -h, --help           Print help\n  -V, --version        Print version\n" }
+    if path == "pull" { return "Download AI models for embed/rerank/generation\n\nUsage: qmd pull [OPTIONS]\n\nOptions:\n      --index <INDEX>  Index name (maps to ~/.cache/qmd/<index>.sqlite)\n      --refresh        Refresh already-cached models\n  -h, --help           Print help\n  -V, --version        Print version\n" }
+    if path == "models" { return "Manage local AI model files\n\nUsage: qmd models [OPTIONS] <COMMAND>\n\nCommands:\n  setup  Check and download all preset models (embedding, reranker, LLM)\n  list   List known models and their download status\n  clean  Remove all downloaded model files from the cache\n  pull   Download a single model by name\n  help   Print this message or the help of the given subcommand(s)\n\nOptions:\n      --index <INDEX>  Index name (maps to ~/.cache/qmd/<index>.sqlite)\n  -h, --help           Print help\n  -V, --version        Print version\n" }
+    if path == "models setup" { return "Check and download all preset models (embedding, reranker, LLM)\n\nUsage: qmd models setup [OPTIONS]\n\nOptions:\n      --index <INDEX>  Index name (maps to ~/.cache/qmd/<index>.sqlite)\n  -h, --help           Print help\n  -V, --version        Print version\n" }
+    if path == "models list" { return "List known models and their download status\n\nUsage: qmd models list [OPTIONS]\n\nOptions:\n      --index <INDEX>  Index name (maps to ~/.cache/qmd/<index>.sqlite)\n  -h, --help           Print help\n  -V, --version        Print version\n" }
+    if path == "models clean" { return "Remove all downloaded model files from the cache\n\nUsage: qmd models clean [OPTIONS]\n\nOptions:\n      --index <INDEX>  Index name (maps to ~/.cache/qmd/<index>.sqlite)\n  -h, --help           Print help\n  -V, --version        Print version\n" }
+    if path == "models pull" { return "Download a single model by name\n\nUsage: qmd models pull [OPTIONS] <NAME>\n\nArguments:\n  <NAME>  Model filename (e.g. `all-MiniLM-L6-v2.Q8_0.gguf`)\n\nOptions:\n      --index <INDEX>  Index name (maps to ~/.cache/qmd/<index>.sqlite)\n  -h, --help           Print help\n  -V, --version        Print version\n" }
+    if path == "sql" { return "Execute a raw SQL query against the index database\n\nUsage: qmd sql [OPTIONS] <QUERY>\n\nArguments:\n  <QUERY>  SQL query to execute\n\nOptions:\n      --index <INDEX>  Index name (maps to ~/.cache/qmd/<index>.sqlite)\n  -h, --help           Print help\n  -V, --version        Print version\n" }
+    if path == "snapshot" { return "Export a checkpointed SQLite snapshot for consumer hosts. See ADR-0004 §5 for the multi-host topology\n\nUsage: qmd snapshot [OPTIONS] [PATH]\n\nArguments:\n  [PATH]  Target path (default: ~/.cache/qmd/index.shared.sqlite)\n\nOptions:\n      --index <INDEX>  Index name (maps to ~/.cache/qmd/<index>.sqlite)\n  -h, --help           Print help\n  -V, --version        Print version\n" }
+    if path == "help" { return "Print this message or the help of the given subcommand(s)\n\nUsage: qmd help [COMMAND]...\n\nArguments:\n  [COMMAND]...  Print help for the subcommand(s)\n" }
+    ""
+}
+
+pub fn usage_line(path: str) -> str {
+    if path == "root" { return "qmd [OPTIONS] <COMMAND>" }
+    if path == "add" { return "qmd add [OPTIONS] [PATH]" }
+    if path == "collection" { return "qmd collection [OPTIONS] <COMMAND>" }
+    if path == "collection add" { return "qmd collection add [OPTIONS] [PATH]" }
+    if path == "collection list" { return "qmd collection list [OPTIONS]" }
+    if path == "collection remove" { return "qmd collection remove [OPTIONS] <NAME>" }
+    if path == "collection rm" { return "qmd collection rm [OPTIONS] <NAME>" }
+    if path == "collection rename" { return "qmd collection rename [OPTIONS] <OLD_NAME> <NEW_NAME>" }
+    if path == "collection mv" { return "qmd collection mv [OPTIONS] <OLD_NAME> <NEW_NAME>" }
+    if path == "collections" { return "qmd collections [OPTIONS]" }
+    if path == "remove" { return "qmd remove [OPTIONS] <NAME>" }
+    if path == "index" { return "qmd index [OPTIONS] [NAME]" }
+    if path == "update" { return "qmd update [OPTIONS]" }
+    if path == "context" { return "qmd context [OPTIONS] <COMMAND>" }
+    if path == "context add" { return "qmd context add [OPTIONS] <ARG1> [ARG2]" }
+    if path == "context remove" { return "qmd context remove [OPTIONS] <PATH>" }
+    if path == "context rm" { return "qmd context rm [OPTIONS] <PATH>" }
+    if path == "context list" { return "qmd context list [OPTIONS]" }
+    if path == "context check" { return "qmd context check [OPTIONS]" }
+    if path == "search" { return "qmd search [OPTIONS] <QUERY>" }
+    if path == "vsearch" { return "qmd vsearch [OPTIONS] <QUERY>" }
+    if path == "query" { return "qmd query [OPTIONS] <QUERY>" }
+    if path == "embed" { return "qmd embed [OPTIONS]" }
+    if path == "get" { return "qmd get [OPTIONS] <DOCID>" }
+    if path == "multi-get" { return "qmd multi-get [OPTIONS] <PATTERN>" }
+    if path == "ls" { return "qmd ls [OPTIONS] [PATH]" }
+    if path == "cleanup" { return "qmd cleanup [OPTIONS]" }
+    if path == "status" { return "qmd status [OPTIONS]" }
+    if path == "doctor" { return "qmd doctor [OPTIONS]" }
+    if path == "mcp" { return "qmd mcp [OPTIONS] [COMMAND]" }
+    if path == "mcp stop" { return "qmd mcp stop [OPTIONS]" }
+    if path == "serve" { return "qmd serve [OPTIONS]" }
+    if path == "pull" { return "qmd pull [OPTIONS]" }
+    if path == "models" { return "qmd models [OPTIONS] <COMMAND>" }
+    if path == "models setup" { return "qmd models setup [OPTIONS]" }
+    if path == "models list" { return "qmd models list [OPTIONS]" }
+    if path == "models clean" { return "qmd models clean [OPTIONS]" }
+    if path == "models pull" { return "qmd models pull [OPTIONS] <NAME>" }
+    if path == "sql" { return "qmd sql [OPTIONS] <QUERY>" }
+    if path == "snapshot" { return "qmd snapshot [OPTIONS] [PATH]" }
+    if path == "help" { return "qmd help [COMMAND]..." }
+    ""
+}
+
+pub fn usage_required(path: str) -> str {
+    if path == "root" { return "qmd <COMMAND>" }
+    if path == "add" { return "qmd add [PATH]" }
+    if path == "collection" { return "qmd collection <COMMAND>" }
+    if path == "collection add" { return "qmd collection add [PATH]" }
+    if path == "collection list" { return "qmd collection list" }
+    if path == "collection remove" { return "qmd collection remove <NAME>" }
+    if path == "collection rm" { return "qmd collection rm <NAME>" }
+    if path == "collection rename" { return "qmd collection rename <OLD_NAME> <NEW_NAME>" }
+    if path == "collection mv" { return "qmd collection mv <OLD_NAME> <NEW_NAME>" }
+    if path == "collections" { return "qmd collections" }
+    if path == "remove" { return "qmd remove <NAME>" }
+    if path == "index" { return "qmd index [NAME]" }
+    if path == "update" { return "qmd update" }
+    if path == "context" { return "qmd context <COMMAND>" }
+    if path == "context add" { return "qmd context add <ARG1> [ARG2]" }
+    if path == "context remove" { return "qmd context remove <PATH>" }
+    if path == "context rm" { return "qmd context rm <PATH>" }
+    if path == "context list" { return "qmd context list" }
+    if path == "context check" { return "qmd context check" }
+    if path == "search" { return "qmd search <QUERY>" }
+    if path == "vsearch" { return "qmd vsearch <QUERY>" }
+    if path == "query" { return "qmd query <QUERY>" }
+    if path == "embed" { return "qmd embed" }
+    if path == "get" { return "qmd get <DOCID>" }
+    if path == "multi-get" { return "qmd multi-get <PATTERN>" }
+    if path == "ls" { return "qmd ls [PATH]" }
+    if path == "cleanup" { return "qmd cleanup" }
+    if path == "status" { return "qmd status" }
+    if path == "doctor" { return "qmd doctor" }
+    if path == "mcp" { return "qmd mcp [COMMAND]" }
+    if path == "mcp stop" { return "qmd mcp stop" }
+    if path == "serve" { return "qmd serve" }
+    if path == "pull" { return "qmd pull" }
+    if path == "models" { return "qmd models <COMMAND>" }
+    if path == "models setup" { return "qmd models setup" }
+    if path == "models list" { return "qmd models list" }
+    if path == "models clean" { return "qmd models clean" }
+    if path == "models pull" { return "qmd models pull <NAME>" }
+    if path == "sql" { return "qmd sql <QUERY>" }
+    if path == "snapshot" { return "qmd snapshot [PATH]" }
+    if path == "help" { return "qmd help [COMMAND]..." }
+    ""
+}
+
+pub fn version_text(path: str) -> str {
+    if path == "root" { return "qmd 1.3.0\n" }
+    let slug: str = path.replace(" ", "-")
+    "qmd-${slug} 1.3.0\n"
+}

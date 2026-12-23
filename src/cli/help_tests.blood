@@ -1,0 +1,40 @@
+namespace qmd.cli.help_tests
+
+test "help: every generated help text matches its captured fixture" {
+    provide { std.sys.SystemFs } {
+        let pairs: [(str, str); 41] = [
+            ("root", "root"), ("add", "add"), ("collection", "collection"),
+            ("collection-add", "collection add"), ("collection-list", "collection list"),
+            ("collection-remove", "collection remove"), ("collection-rm", "collection rm"),
+            ("collection-rename", "collection rename"), ("collection-mv", "collection mv"),
+            ("collections", "collections"), ("remove", "remove"), ("index", "index"),
+            ("update", "update"), ("context", "context"), ("context-add", "context add"),
+            ("context-remove", "context remove"), ("context-rm", "context rm"),
+            ("context-list", "context list"), ("context-check", "context check"),
+            ("search", "search"), ("vsearch", "vsearch"), ("query", "query"),
+            ("embed", "embed"), ("get", "get"), ("multi-get", "multi-get"), ("ls", "ls"),
+            ("cleanup", "cleanup"), ("status", "status"), ("doctor", "doctor"),
+            ("mcp", "mcp"), ("mcp-stop", "mcp stop"), ("serve", "serve"), ("pull", "pull"),
+            ("models", "models"), ("models-setup", "models setup"), ("models-list", "models list"),
+            ("models-clean", "models clean"), ("models-pull", "models pull"), ("sql", "sql"),
+            ("snapshot", "snapshot"), ("help", "help"),
+        ]
+        for pair in pairs {
+            let (fname, key) = pair
+            let expected: str = std.sys.Fs.read_text("fixtures/cli/help/${fname}.txt")?
+            assert qmd.cli.help.help_text(key) == expected
+        }
+    }
+}
+
+test "help: usage lines, required usage, and version text" {
+    assert qmd.cli.help.usage_line("root") == "qmd [OPTIONS] <COMMAND>"
+    assert qmd.cli.help.usage_line("search") == "qmd search [OPTIONS] <QUERY>"
+    assert qmd.cli.help.usage_required("search") == "qmd search <QUERY>"
+    assert qmd.cli.help.usage_required("collection rename") == "qmd collection rename <OLD_NAME> <NEW_NAME>"
+    assert qmd.cli.help.usage_required("embed") == "qmd embed"
+    assert qmd.cli.help.version_text("root") == "qmd 1.3.0\n"
+    assert qmd.cli.help.version_text("search") == "qmd-search 1.3.0\n"
+    assert qmd.cli.help.version_text("collection add") == "qmd-collection-add 1.3.0\n"
+    assert qmd.cli.help.version_text("mcp stop") == "qmd-mcp-stop 1.3.0\n"
+}

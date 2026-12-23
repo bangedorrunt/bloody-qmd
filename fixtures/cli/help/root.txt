@@ -1,0 +1,34 @@
+Local knowledge-base search engine
+
+Usage: qmd [OPTIONS] <COMMAND>
+
+Commands:
+  add          Add a directory to the index and run initial ingestion
+  collection   Manage collections (add / list / remove / rename)
+  collections  List all indexed collections (alias for `collection list`)
+  remove       Remove a collection from the index
+  index        Incrementally re-index one or all collections
+  update       Re-index all collections, optionally pulling from git first
+  context      Manage per-directory context annotations
+  search       Full-text BM25 search
+  vsearch      Semantic vector search
+  query        Hybrid BM25 + vector search with LLM query expansion and reranking
+  embed        Generate embeddings for un-embedded documents
+  get          Retrieve a document by path, docid, or `collection/path`. Append `:N` to start at a specific line (e.g. `doc.md:42`)
+  multi-get    Retrieve multiple documents by glob pattern or comma-separated list
+  ls           List files in a collection or virtual path
+  cleanup      Remove orphaned content and inactive documents, then vacuum the DB
+  status       Show index status and health
+  doctor       Validate index health: collection paths, model pin, DB, vectors
+  mcp          Start the MCP (Model Context Protocol) server
+  serve        Start the MCP server (alias for `mcp`)
+  pull         Download AI models for embed/rerank/generation
+  models       Manage local AI model files
+  sql          Execute a raw SQL query against the index database
+  snapshot     Export a checkpointed SQLite snapshot for consumer hosts. See ADR-0004 §5 for the multi-host topology
+  help         Print this message or the help of the given subcommand(s)
+
+Options:
+      --index <INDEX>  Index name (maps to ~/.cache/qmd/<index>.sqlite)
+  -h, --help           Print help
+  -V, --version        Print version
