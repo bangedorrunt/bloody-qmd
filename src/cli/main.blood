@@ -47,6 +47,7 @@ pub struct EngineBuild {
     pub generate: qmd.engine.GenerateSource
     pub rerank: qmd.engine.RerankSource
     pub notes: Vec<str>
+    pub embed_error: str = ""
 }
 
 priv fn parse_u64_opt(v: Option<str>) -> Option<u64> {
@@ -184,11 +185,21 @@ pub fn build_mcp_http() -> EngineBuild needs { std.sys.Env, std.sys.Fs, std.sys.
         false,
         false,
     )
+    let embed_error: str = ""
     let embed: qmd.engine.EmbedSource = match plan.embed {
-        .None => qmd.engine.EmbedSource.None,
+        .None => {
+            embed_error = match try { qmd.model.get_path(qmd.engine.embed_model_name())? } {
+                .Ok(_) => "model: model not found",
+                .Err(e) => qmd.error.Error.message(e),
+            }
+            qmd.engine.EmbedSource.None
+        },
         .Local => match try { qmd.engine.build_embed_source(plan, llm_cfg)? } {
             .Ok(src) => src,
-            .Err(_) => qmd.engine.EmbedSource.None,
+            .Err(e) => {
+                embed_error = qmd.error.Error.message(e)
+                qmd.engine.EmbedSource.None
+            },
         },
         .Remote => qmd.engine.build_embed_source(plan, llm_cfg)?,
     }
@@ -197,6 +208,7 @@ pub fn build_mcp_http() -> EngineBuild needs { std.sys.Env, std.sys.Fs, std.sys.
         generate: qmd.engine.GenerateSource.None,
         rerank: qmd.engine.RerankSource.None,
         notes: [],
+        embed_error,
     }
 }
 

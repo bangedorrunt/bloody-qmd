@@ -1,0 +1,137 @@
+namespace qmd.verify.mcp_model
+
+test "mcp model: exhaustive exploration and conformance over real parser and dispatch" {
+    let model = McpModel { bug: 0 }
+    let sp = verify.spec<McpModel, McpState, McpAct>(model)
+    let found = sp.try_explore(.{ name: "mcp_model", deadlock: false })
+    if found.verdict is verify.Proof.Proved { stats: verify.ProofStats.Graph { states, edges, .. } } {
+        assert states == 21u64 && edges == 40u64
+    } else {
+        assert false
+    }
+    let sut = new_sut()
+    let proof = sp.try_conform(found.space, mut sut, .{ name: "mcp_model" })
+    if proof is verify.Proof.Proved { .. } {
+        assert true
+    } else {
+        assert false
+    }
+}
+
+priv fn check_mutant(bug: u8, name: str) needs { std.test.Asserts } {
+    let mutant = verify.spec<McpModel, McpState, McpAct>(McpModel { bug })
+    let proof = mutant.try_explore(.{ name: name.clone() }).verdict
+    let verdict = verify.breaks(name.clone(), proof, op: .Some("request-class-ok"), kind: .Some(verify.FailureKind.Custom("wrong-class")))
+    verdict.assert_caught()
+}
+
+test "mcp model: planted missing_jsonrpc bug is caught" {
+    check_mutant(1u8, "mcp_model_mutant_missing_jsonrpc")
+}
+
+test "mcp model: planted duplicate_field bug is caught" {
+    check_mutant(2u8, "mcp_model_mutant_duplicate_field")
+}
+
+test "mcp model: planted params_null_present bug is caught" {
+    check_mutant(3u8, "mcp_model_mutant_params_null_present")
+}
+
+test "mcp model: planted params_array_absent bug is caught" {
+    check_mutant(4u8, "mcp_model_mutant_params_array_absent")
+}
+
+test "mcp model: planted trailing_garbage bug is caught" {
+    check_mutant(5u8, "mcp_model_mutant_trailing_garbage")
+}
+
+test "mcp model: planted missing_method bug is caught" {
+    check_mutant(6u8, "mcp_model_mutant_missing_method")
+}
+
+test "mcp model: planted wrong_type_method bug is caught" {
+    check_mutant(7u8, "mcp_model_mutant_wrong_type_method")
+}
+
+test "mcp model: planted unknown_tool_ok bug is caught" {
+    check_mutant(8u8, "mcp_model_mutant_unknown_tool_ok")
+}
+
+test "mcp model: planted unknown_method_ok bug is caught" {
+    check_mutant(9u8, "mcp_model_mutant_unknown_method_ok")
+}
+
+test "mcp model: planted array_too_long bug is caught" {
+    check_mutant(10u8, "mcp_model_mutant_array_too_long")
+}
+
+test "mcp model: planted array_too_short bug is caught" {
+    check_mutant(11u8, "mcp_model_mutant_array_too_short")
+}
+
+test "mcp model: planted root_scalar bug is caught" {
+    check_mutant(12u8, "mcp_model_mutant_root_scalar")
+}
+
+test "mcp model: planted params_number_absent bug is caught" {
+    check_mutant(13u8, "mcp_model_mutant_params_number_absent")
+}
+
+test "mcp model: planted malformed_brace bug is caught" {
+    check_mutant(14u8, "mcp_model_mutant_malformed_brace")
+}
+
+test "mcp model: honest proof survives the mutation gate" {
+    let honest = verify.spec<McpModel, McpState, McpAct>(McpModel { bug: 0 })
+    let proof = honest.try_explore(.{ name: "mcp_model_honest" }).verdict
+    let verdict = verify.breaks("honest", proof, .{})
+    match verdict {
+        .Survived { .. } => assert true,
+        _ => assert false,
+    }
+}
+
+test "mcp model: conformance catches a broken SUT with missing_jsonrpc" {
+    let sp = verify.spec<McpModel, McpState, McpAct>(McpModel { bug: 0 })
+    let found = sp.try_explore(.{ name: "mcp_model_sut_missing_jsonrpc" })
+    let broken = BrokenMcpSut { state: McpState { phase: 0, fixture: 0, outcome: 0 }, bug: 1u8 }
+    let proof = sp.try_conform(found.space, mut broken, .{ name: "mcp_model_sut_missing_jsonrpc" })
+    let verdict = verify.breaks("sut-missing_jsonrpc", proof, op: .Some("parse"), kind: .Some(verify.FailureKind.ConformDrift))
+    verdict.assert_caught()
+}
+
+test "mcp model: conformance catches a broken SUT with duplicate_field" {
+    let sp = verify.spec<McpModel, McpState, McpAct>(McpModel { bug: 0 })
+    let found = sp.try_explore(.{ name: "mcp_model_sut_duplicate_field" })
+    let broken = BrokenMcpSut { state: McpState { phase: 0, fixture: 0, outcome: 0 }, bug: 2u8 }
+    let proof = sp.try_conform(found.space, mut broken, .{ name: "mcp_model_sut_duplicate_field" })
+    let verdict = verify.breaks("sut-duplicate_field", proof, op: .Some("parse"), kind: .Some(verify.FailureKind.ConformDrift))
+    verdict.assert_caught()
+}
+
+test "mcp model: conformance catches a broken SUT with params_null" {
+    let sp = verify.spec<McpModel, McpState, McpAct>(McpModel { bug: 0 })
+    let found = sp.try_explore(.{ name: "mcp_model_sut_params_null" })
+    let broken = BrokenMcpSut { state: McpState { phase: 0, fixture: 0, outcome: 0 }, bug: 3u8 }
+    let proof = sp.try_conform(found.space, mut broken, .{ name: "mcp_model_sut_params_null" })
+    let verdict = verify.breaks("sut-params_null", proof, op: .Some("parse"), kind: .Some(verify.FailureKind.ConformDrift))
+    verdict.assert_caught()
+}
+
+test "mcp model: conformance catches a broken SUT with trailing_garbage" {
+    let sp = verify.spec<McpModel, McpState, McpAct>(McpModel { bug: 0 })
+    let found = sp.try_explore(.{ name: "mcp_model_sut_trailing_garbage" })
+    let broken = BrokenMcpSut { state: McpState { phase: 0, fixture: 0, outcome: 0 }, bug: 5u8 }
+    let proof = sp.try_conform(found.space, mut broken, .{ name: "mcp_model_sut_trailing_garbage" })
+    let verdict = verify.breaks("sut-trailing_garbage", proof, op: .Some("parse"), kind: .Some(verify.FailureKind.ConformDrift))
+    verdict.assert_caught()
+}
+
+test "mcp model: conformance catches a broken SUT with array_too_long" {
+    let sp = verify.spec<McpModel, McpState, McpAct>(McpModel { bug: 0 })
+    let found = sp.try_explore(.{ name: "mcp_model_sut_array_too_long" })
+    let broken = BrokenMcpSut { state: McpState { phase: 0, fixture: 0, outcome: 0 }, bug: 10u8 }
+    let proof = sp.try_conform(found.space, mut broken, .{ name: "mcp_model_sut_array_too_long" })
+    let verdict = verify.breaks("sut-array_too_long", proof, op: .Some("parse"), kind: .Some(verify.FailureKind.ConformDrift))
+    verdict.assert_caught()
+}

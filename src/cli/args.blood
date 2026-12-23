@@ -40,6 +40,7 @@ pub struct Parsed {
     pub positionals: Vec<str> = []
     pub values: Map<str, Vec<str>> = Map.new<str, Vec<str>>()
     pub bools: Set<str> = Set.new<str>()
+    pub used_flags: Vec<str> = []
 }
 
 pub enum Outcome {
@@ -396,6 +397,91 @@ priv fn err_unexpected_value(val: str, long: str, usage: str) -> str {
     "error: unexpected value '${val}' for '--${long}' found; no more were expected\n\nUsage: ${usage}\n\nFor more information, try '--help'.\n"
 }
 
+priv fn err_duplicate(long: str, placeholder: Option<str>, usage: str) -> str {
+    let arg: str = match placeholder {
+        .Some(ph) => "--${long} <${ph}>",
+        .None => "--${long}",
+    }
+    "error: the argument '${arg}' cannot be used multiple times\n\nUsage: ${usage}\n\nFor more information, try '--help'.\n"
+}
+
+priv fn parent_usage_with_flag(parent: str, long: str) -> str {
+    let base: str = if parent == "root" {
+        "qmd <COMMAND>"
+    } else {
+        "qmd ${parent} <COMMAND>"
+    }
+    let flag_text: str = if long == "index" { "--index <INDEX>" } else { "--${long}" }
+    let i: u64 = 0u64
+    while i < base.len() {
+        let b: u8 = base.byte(i)
+        if b == 0x3cu8 {
+            let head: str = base[0..i].clone()
+            let tail: str = base[i..].clone()
+            return "${head.trim()} ${flag_text} ${tail}"
+        }
+        i += 1u64
+    }
+    "${base} ${flag_text}"
+}
+
+priv fn long_flag_known(spec: CommandSpec, name: str) -> bool {
+    if name == "index" || name == "help" || name == "version" {
+        return true
+    }
+    find_long(spec, name) is .Some(_)
+}
+
+priv fn short_flag_known(spec: CommandSpec, ch: str) -> bool {
+    if ch == "h" || ch == "V" {
+        return true
+    }
+    find_short(spec, ch) is .Some(_)
+}
+
+priv fn token_is_known_flag(spec: CommandSpec, tok: str) -> bool {
+    if tok == "--" {
+        return true
+    }
+    if tok.starts_with("--") {
+        let body: view str = tok[2u64..]
+        let eq: Option<u64> = match try { body.find("=")? } {
+            .Ok(pos) => .Some(pos),
+            .Err(_) => .None,
+        }
+        let name: str = match eq {
+            .Some(pos) => body[0..pos].clone(),
+            .None => body.to_owned(),
+        }
+        return long_flag_known(spec, name)
+    }
+    if tok.starts_with("-") && tok.len() > 1u64 {
+        let ch: str = tok[1u64..2u64].clone()
+        return short_flag_known(spec, ch)
+    }
+    false
+}
+
+priv fn value_token_error(
+    spec: CommandSpec,
+    p: Parsed,
+    long: str,
+    placeholder: str,
+    tok: str,
+    tip: bool,
+) -> Option<str> {
+    if tok.len() > 1u64 && tok.starts_with("-") {
+        if token_is_known_flag(spec, tok) {
+            return .Some(err_missing_value(long, placeholder))
+        }
+        if tok.starts_with("--") {
+            return .Some(err_unexpected_arg(tok, usage_for_unknown_long(spec, p), tip))
+        }
+        return .Some(err_unexpected_arg(tok, qmd.cli.help.usage_line(spec.path), tip))
+    }
+    .None
+}
+
 priv fn flag_placeholder(spec: CommandSpec, long: str) -> Option<str> {
     if long == "index" {
         return .Some("INDEX")
@@ -452,6 +538,35 @@ priv fn usage_with_flag(spec: CommandSpec, long: str, p: Parsed) -> str {
     "${base} ${flag_text}"
 }
 
+priv fn record_flag(mut p: Parsed, spec: CommandSpec, long: str) {
+    let text: str = match flag_placeholder(spec, long) {
+        .Some(ph) => "--${long} <${ph}>",
+        .None => "--${long}",
+    }
+    for i in 0..p.used_flags.len() {
+        if p.used_flags[i].starts_with("--${long}") && (p.used_flags[i].len == text.len || p.used_flags[i].byte(text.len) == 0x20u8) {
+            return
+        }
+    }
+    p.used_flags.push(text)
+}
+
+priv fn dynamic_required_usage(spec: CommandSpec, p: Parsed) -> str {
+    let s: str = "qmd ${spec.path}"
+    for f in p.used_flags {
+        s.push(" ${f}")
+    }
+    for i in 0..spec.positionals.len() {
+        let pos: PosSpec = spec.positionals[i]
+        if pos.required {
+            s.push(" <${pos.name}>")
+        } else {
+            s.push(" [${pos.name}]")
+        }
+    }
+    s
+}
+
 priv fn long_flag_candidates(spec: CommandSpec) -> Vec<str> {
     let out: Vec<str> = ["index", "help", "version"]
     for f in spec.flags {
@@ -479,6 +594,9 @@ priv fn usage_for_unknown_long(spec: CommandSpec, p: Parsed) -> str {
 priv fn validate_numeric(kind: FlagKind, val: str, long: str, placeholder: str) -> Option<str> {
     match kind {
         .U64 => {
+            if val.len() == 0u64 {
+                return .Some(err_invalid_value(val, long, placeholder, "cannot parse integer from empty string"))
+            }
             try {
                 let _ = std.num.parse_u64(val)?
                 .None
@@ -488,24 +606,25 @@ priv fn validate_numeric(kind: FlagKind, val: str, long: str, placeholder: str) 
             }
         },
         .U16 => {
-            let n: Option<u64> = try {
-                .Some(std.num.parse_u64(val)?)
-            } catch {
-                std.Malformed { .. } => .None,
-                std.Overflow { .. } => .None,
+            if val.len() == 0u64 {
+                return .Some(err_invalid_value(val, long, placeholder, "cannot parse integer from empty string"))
             }
-            match n {
-                .Some(v) => {
-                    if v > 65535u64 {
-                        .Some(err_invalid_value(val, long, placeholder, "${val} is not in 0..=65535"))
-                    } else {
-                        .None
-                    }
-                },
-                .None => .Some(err_invalid_value(val, long, placeholder, "invalid digit found in string")),
+            try {
+                let v: i64 = std.num.parse_i64(val)?
+                if v < 0i64 || v > 65535i64 {
+                    .Some(err_invalid_value(val, long, placeholder, "${val} is not in 0..=65535"))
+                } else {
+                    .None
+                }
+            } catch {
+                std.Malformed { .. } => .Some(err_invalid_value(val, long, placeholder, "invalid digit found in string")),
+                std.Overflow { .. } => .Some(err_invalid_value(val, long, placeholder, "number too large to fit in target type")),
             }
         },
         .F64 => {
+            if val.len() == 0u64 {
+                return .Some(err_invalid_value(val, long, placeholder, "cannot parse float from empty string"))
+            }
             try {
                 let _ = std.num.parse_f64(val)?
                 .None
@@ -552,6 +671,26 @@ priv fn add_value(mut p: Parsed, f: FlagSpec, val: str) -> () {
     }
 }
 
+priv fn after_value_terminator(
+    spec: CommandSpec,
+    mut p: Parsed,
+    long: str,
+    placeholder: str,
+    args: Vec<str>,
+    from: u64,
+    usage: str,
+) -> str {
+    let k: u64 = from
+    while k < args.len() {
+        if p.positionals.len() >= spec.positionals.len() {
+            return err_unexpected_arg(args[k].clone(), usage, false)
+        }
+        p.positionals.push(args[k].clone())
+        k += 1u64
+    }
+    err_missing_value(long, placeholder)
+}
+
 priv fn parse_command_args(
     spec: CommandSpec,
     args: Vec<str>,
@@ -562,6 +701,7 @@ priv fn parse_command_args(
     let usage: str = qmd.cli.help.usage_line(spec.path)
     let tip: bool = spec.positionals.len() > 0u64
     let after_dd: bool = false
+    let local_index_set: bool = false
     let j: u64 = start
     while j < args.len() {
         let a: str = args[j].clone()
@@ -570,29 +710,48 @@ priv fn parse_command_args(
             j += 1u64
             continue
         }
-        if !after_dd && (a == "-h" || a == "--help") {
+        if !after_dd && (a == "-h" || a == "--help" || (a.starts_with("-h") && !a.starts_with("--") && a.len() > 1u64)) {
             return Outcome.Help(qmd.cli.help.help_text(spec.path))
         }
-        if !after_dd && (a == "-V" || a == "--version") {
+        if !after_dd && (a == "-V" || a == "--version" || (a.starts_with("-V") && !a.starts_with("--") && a.len() > 1u64)) {
             return Outcome.Version(qmd.cli.help.version_text(spec.path))
         }
         if !after_dd && a == "--index" {
+            if local_index_set {
+                return Outcome.UsageError(err_duplicate("index", .Some("INDEX"), usage))
+            }
             if j + 1u64 >= args.len() {
                 return Outcome.UsageError(err_missing_value("index", "INDEX"))
             }
             let v: str = args[j + 1u64].clone()
-            if v.starts_with("-") && v.len() > 1u64 {
-                return Outcome.UsageError(err_unexpected_arg(v, usage, tip))
+            match value_token_error(spec, p, "index", "INDEX", v, tip) {
+                .Some(err) => return Outcome.UsageError(err),
+                .None => (),
             }
+            local_index_set = true
             p.index = .Some(v)
+            record_flag(mut p, spec, "index")
             j += 2u64
             continue
         }
         if !after_dd && a.starts_with("--index=") {
+            if local_index_set {
+                return Outcome.UsageError(err_duplicate("index", .Some("INDEX"), usage))
+            }
+            local_index_set = true
             let rest: view str = a[8u64..]
             p.index = .Some(rest.to_owned())
+            record_flag(mut p, spec, "index")
             j += 1u64
             continue
+        }
+        if !after_dd && a.starts_with("--help=") {
+            let val: str = a[7u64..].clone()
+            return Outcome.UsageError(err_unexpected_value(val, "help", usage_with_flag(spec, "help", p)))
+        }
+        if !after_dd && a.starts_with("--version=") {
+            let val: str = a[10u64..].clone()
+            return Outcome.UsageError(err_unexpected_value(val, "version", usage_with_flag(spec, "version", p)))
         }
         if !after_dd && a.starts_with("--") {
             let body: view str = a[2u64..]
@@ -621,10 +780,14 @@ priv fn parse_command_args(
             }
             match f.kind {
                 .Bool => {
+                    if p.bools.contains(f.long) {
+                        return Outcome.UsageError(err_duplicate(f.long, .None, usage))
+                    }
                     if inline_val is .Some(v) {
                         return Outcome.UsageError(err_unexpected_value(v, f.long, usage_with_flag(spec, f.long, p)))
                     }
                     p.bools.insert(f.long.clone())
+                    record_flag(mut p, spec, f.long)
                     j += 1u64
                 },
                 _ => {
@@ -635,17 +798,25 @@ priv fn parse_command_args(
                                 return Outcome.UsageError(err_missing_value(f.long, f.placeholder))
                             }
                             let nxt: str = args[j + 1u64].clone()
-                            if nxt.starts_with("-") && nxt.len() > 1u64 {
-                                return Outcome.UsageError(err_unexpected_arg(nxt, usage, tip))
+                            if nxt == "--" {
+                                return Outcome.UsageError(after_value_terminator(spec, mut p, f.long, f.placeholder, args, j + 2u64, usage))
+                            }
+                            match value_token_error(spec, p, f.long, f.placeholder, nxt, tip) {
+                                .Some(err) => return Outcome.UsageError(err),
+                                .None => (),
                             }
                             nxt
                         },
+                    }
+                    if f.kind != .Multi && p.values.lookup(f.long) is .Some(_) {
+                        return Outcome.UsageError(err_duplicate(f.long, .Some(f.placeholder), usage))
                     }
                     match validate_numeric(f.kind, val, f.long, f.placeholder) {
                         .Some(err) => return Outcome.UsageError(err),
                         .None => (),
                     }
                     add_value(mut p, f, val)
+                    record_flag(mut p, spec, f.long)
                     j += if inline_val is .Some(_) { 1u64 } else { 2u64 }
                 },
             }
@@ -653,45 +824,69 @@ priv fn parse_command_args(
         }
         if !after_dd && a.starts_with("-") && a.len() > 1u64 {
             let body: view str = a[1u64..]
-            let first: str = body[0..1u64].clone()
-            let f: FlagSpec = match find_short(spec, first) {
-                .Some(v) => v,
-                .None => return Outcome.UsageError(err_unexpected_arg(a, usage, tip)),
-            }
-            match f.kind {
-                .Bool => {
-                    p.bools.insert(f.long.clone())
-                    if body.len() > 1u64 {
-                        // Combined short bool flags are not used by qmd; reject the rest.
-                        let rest: str = body[1u64..].clone()
-                        return Outcome.UsageError(err_unexpected_arg("-${rest}", usage, tip))
-                    }
-                    j += 1u64
-                },
-                _ => {
-                    let val: str = if body.len() > 1u64 {
-                        body[1u64..].clone()
-                    } else {
-                        if j + 1u64 >= args.len() {
-                            return Outcome.UsageError(err_missing_value(f.long, f.placeholder))
+            let pos: u64 = 0u64
+            let done: bool = false
+            let consumed_next: bool = false
+            while pos < body.len() && !done {
+                let ch: str = body[pos..pos + 1u64].clone()
+                if ch == "h" {
+                    return Outcome.Help(qmd.cli.help.help_text(spec.path))
+                }
+                if ch == "V" {
+                    return Outcome.Version(qmd.cli.help.version_text(spec.path))
+                }
+                let f: FlagSpec = match find_short(spec, ch) {
+                    .Some(v) => v,
+                    .None => return Outcome.UsageError(err_unexpected_arg("-${ch}", usage, tip)),
+                }
+                match f.kind {
+                    .Bool => {
+                        if p.bools.contains(f.long) {
+                            return Outcome.UsageError(err_duplicate(f.long, .None, usage))
                         }
-                        let nxt: str = args[j + 1u64].clone()
-                        if nxt.starts_with("-") && nxt.len() > 1u64 {
-                            return Outcome.UsageError(err_unexpected_arg(nxt, usage, tip))
+                        p.bools.insert(f.long.clone())
+                        record_flag(mut p, spec, f.long)
+                        pos += 1u64
+                    },
+                    _ => {
+                        let rest: str = body[pos + 1u64..].clone()
+                        let val: str = if rest.len() > 0u64 {
+                            if rest.starts_with("=") {
+                                rest[1u64..].clone()
+                            } else {
+                                rest
+                            }
+                        } else {
+                            if j + 1u64 >= args.len() {
+                                return Outcome.UsageError(err_missing_value(f.long, f.placeholder))
+                            }
+                            let nxt: str = args[j + 1u64].clone()
+                            if nxt == "--" {
+                                return Outcome.UsageError(after_value_terminator(spec, mut p, f.long, f.placeholder, args, j + 2u64, usage))
+                            }
+                            match value_token_error(spec, p, f.long, f.placeholder, nxt, tip) {
+                                .Some(err) => return Outcome.UsageError(err),
+                                .None => (),
+                            }
+                            consumed_next = true
+                            nxt
                         }
-                        nxt
-                    }
-                    match validate_numeric(f.kind, val, f.long, f.placeholder) {
-                        .Some(err) => return Outcome.UsageError(err),
-                        .None => (),
-                    }
-                    add_value(mut p, f, val)
-                    j += if body.len() > 1u64 { 1u64 } else { 2u64 }
-                },
+                        if f.kind != .Multi && p.values.lookup(f.long) is .Some(_) {
+                            return Outcome.UsageError(err_duplicate(f.long, .Some(f.placeholder), usage))
+                        }
+                        match validate_numeric(f.kind, val, f.long, f.placeholder) {
+                            .Some(err) => return Outcome.UsageError(err),
+                            .None => (),
+                        }
+                        add_value(mut p, f, val)
+                        record_flag(mut p, spec, f.long)
+                        done = true
+                    },
+                }
             }
+            j += if consumed_next { 2u64 } else { 1u64 }
             continue
         }
-        // positional
         if p.positionals.len() >= spec.positionals.len() {
             return Outcome.UsageError(err_unexpected_arg(a, usage, false))
         }
@@ -706,17 +901,13 @@ priv fn parse_command_args(
         }
     }
     if missing.len() > 0u64 {
-        return Outcome.UsageError(err_missing_required(missing, qmd.cli.help.usage_required(spec.path)))
+        return Outcome.UsageError(err_missing_required(missing, dynamic_required_usage(spec, p)))
     }
     Outcome.Run(p)
 }
 
 priv fn parse_help_path(args: Vec<str>, start: u64, parent: str) -> Outcome {
-    let parent_usage: str = if parent == "root" {
-        qmd.cli.help.usage_line("root")
-    } else {
-        qmd.cli.help.usage_line(parent)
-    }
+    let parent_usage: str = qmd.cli.help.usage_line(parent)
     if start >= args.len() {
         return Outcome.Help(qmd.cli.help.help_text(parent))
     }
@@ -751,33 +942,72 @@ priv fn resolve_subcommand(
     subs: Vec<str>,
     index: Option<str>,
 ) -> Outcome {
+    let spec: CommandSpec = spec_for(parent)
     let usage: str = qmd.cli.help.usage_line(parent)
     let i: u64 = start
     let idx: Option<str> = index.clone()
+    let local_index_set: bool = false
     while i < args.len() {
         let a: str = args[i].clone()
-        if a == "-h" || a == "--help" {
+        if a == "-h" || a == "--help" || (a.starts_with("-h") && !a.starts_with("--") && a.len() > 1u64) {
             return Outcome.Help(qmd.cli.help.help_text(parent))
         }
-        if a == "-V" || a == "--version" {
+        if a == "-V" || a == "--version" || (a.starts_with("-V") && !a.starts_with("--") && a.len() > 1u64) {
             return Outcome.Version(qmd.cli.help.version_text(parent))
         }
+        if a.starts_with("--help=") {
+            let val: str = a[7u64..].clone()
+            return Outcome.UsageError(err_unexpected_value(val, "help", parent_usage_with_flag(parent, "help")))
+        }
+        if a.starts_with("--version=") {
+            let val: str = a[10u64..].clone()
+            return Outcome.UsageError(err_unexpected_value(val, "version", parent_usage_with_flag(parent, "version")))
+        }
         if a == "--index" {
+            if local_index_set {
+                return Outcome.UsageError(err_duplicate("index", .Some("INDEX"), usage))
+            }
             if i + 1u64 >= args.len() {
                 return Outcome.UsageError(err_missing_value("index", "INDEX"))
             }
-            idx = .Some(args[i + 1u64].clone())
+            let v: str = args[i + 1u64].clone()
+            match value_token_error(spec, Parsed {}, "index", "INDEX", v, false) {
+                .Some(err) => return Outcome.UsageError(err),
+                .None => (),
+            }
+            local_index_set = true
+            idx = .Some(v)
             i += 2u64
             continue
         }
         if a.starts_with("--index=") {
-            let rest: view str = a[8u64..]
-            idx = .Some(rest.to_owned())
+            if local_index_set {
+                return Outcome.UsageError(err_duplicate("index", .Some("INDEX"), usage))
+            }
+            local_index_set = true
+            idx = .Some(a[8u64..].clone())
             i += 1u64
             continue
         }
-        if a.starts_with("-") {
-            return Outcome.UsageError(err_unexpected_arg(a, usage, true))
+        if a.starts_with("-") && a.len() > 1u64 {
+            if a.starts_with("--") {
+                let body: view str = a[2u64..]
+                let eq: Option<u64> = match try { body.find("=")? } {
+                    .Ok(pos) => .Some(pos),
+                    .Err(_) => .None,
+                }
+                let name: str = match eq {
+                    .Some(pos) => body[0..pos].clone(),
+                    .None => body.to_owned(),
+                }
+                let suggestions: Vec<str> = did_you_mean(name, ["index", "help", "version"])
+                if suggestions.len() > 0u64 {
+                    let pick: str = suggestions[suggestions.len() - 1u64].clone()
+                    return Outcome.UsageError(err_unexpected_arg_suggest("--${name}", pick, parent_usage_with_flag(parent, pick)))
+                }
+                return Outcome.UsageError(err_unexpected_arg("--${name}", usage, false))
+            }
+            return Outcome.UsageError(err_unexpected_arg(a, usage, false))
         }
         if a == "help" {
             return parse_help_path(args, i + 1u64, parent)
@@ -801,29 +1031,51 @@ priv fn resolve_subcommand(
 
 pub fn parse(args: Vec<str>) -> Outcome {
     let index: Option<str> = .None
-    let i: u64 = 0
+    let local_index_set: bool = false
+    let i: u64 = 0u64
     while i < args.len() {
         let a: str = args[i].clone()
-        if a == "-h" || a == "--help" {
+        if a == "-h" || a == "--help" || (a.starts_with("-h") && !a.starts_with("--") && a.len() > 1u64) {
             return Outcome.Help(qmd.cli.help.help_text("root"))
         }
-        if a == "-V" || a == "--version" {
+        if a == "-V" || a == "--version" || (a.starts_with("-V") && !a.starts_with("--") && a.len() > 1u64) {
             return Outcome.Version(qmd.cli.help.version_text("root"))
         }
+        if a.starts_with("--help=") {
+            let val: str = a[7u64..].clone()
+            return Outcome.UsageError(err_unexpected_value(val, "help", parent_usage_with_flag("root", "help")))
+        }
+        if a.starts_with("--version=") {
+            let val: str = a[10u64..].clone()
+            return Outcome.UsageError(err_unexpected_value(val, "version", parent_usage_with_flag("root", "version")))
+        }
         if a == "--index" {
+            if local_index_set {
+                return Outcome.UsageError(err_duplicate("index", .Some("INDEX"), qmd.cli.help.usage_line("root")))
+            }
             if i + 1u64 >= args.len() {
                 return Outcome.UsageError(err_missing_value("index", "INDEX"))
             }
-            index = .Some(args[i + 1u64].clone())
+            let v: str = args[i + 1u64].clone()
+            match value_token_error(spec_for("root"), Parsed {}, "index", "INDEX", v, false) {
+                .Some(err) => return Outcome.UsageError(err),
+                .None => (),
+            }
+            local_index_set = true
+            index = .Some(v)
             i += 2u64
             continue
         }
         if a.starts_with("--index=") {
+            if local_index_set {
+                return Outcome.UsageError(err_duplicate("index", .Some("INDEX"), qmd.cli.help.usage_line("root")))
+            }
+            local_index_set = true
             index = .Some(a[8u64..].clone())
             i += 1u64
             continue
         }
-        if a.starts_with("-") {
+        if a.starts_with("-") && a.len() > 1u64 {
             if a.starts_with("--") {
                 let body: view str = a[2u64..]
                 let eq: Option<u64> = match try { body.find("=")? } {
@@ -837,8 +1089,9 @@ pub fn parse(args: Vec<str>) -> Outcome {
                 let suggestions: Vec<str> = did_you_mean(name, ["index", "help", "version"])
                 if suggestions.len() > 0u64 {
                     let pick: str = suggestions[suggestions.len() - 1u64].clone()
-                    return Outcome.UsageError(err_unexpected_arg_suggest("--${name}", pick, usage_with_flag(spec_for("root"), pick, Parsed {})))
+                    return Outcome.UsageError(err_unexpected_arg_suggest("--${name}", pick, parent_usage_with_flag("root", pick)))
                 }
+                return Outcome.UsageError(err_unexpected_arg("--${name}", qmd.cli.help.usage_line("root"), false))
             }
             return Outcome.UsageError(err_unexpected_arg(a, qmd.cli.help.usage_line("root"), false))
         }
@@ -862,43 +1115,74 @@ pub fn parse(args: Vec<str>) -> Outcome {
         return resolve_subcommand(args, next, "models", ["setup", "list", "clean", "pull"], index)
     }
     if cmd == "mcp" {
-        // mcp has an optional `stop` subcommand; otherwise flags belong to `mcp`.
+        let stop_at: Option<u64> = .None
+        let help_at: Option<u64> = .None
+        let unknown_at: Option<u64> = .None
         let k: u64 = next
-        let idx: Option<str> = index.clone()
         while k < args.len() {
-            let a: str = args[k].clone()
-            if a == "-h" || a == "--help" {
-                return Outcome.Help(qmd.cli.help.help_text("mcp"))
+            let tok: str = args[k].clone()
+            if tok == "--" {
+                break
             }
-            if a == "-V" || a == "--version" {
-                return Outcome.Version(qmd.cli.help.version_text("mcp"))
-            }
-            if a == "--index" {
-                if k + 1u64 >= args.len() {
-                    return Outcome.UsageError(err_missing_value("index", "INDEX"))
-                }
-                idx = .Some(args[k + 1u64].clone())
+            if tok == "--index" || tok == "--port" {
                 k += 2u64
                 continue
             }
-            if a.starts_with("--index=") {
-                let rest: view str = a[8u64..]
-            idx = .Some(rest.to_owned())
+            if tok.starts_with("--index=") || tok.starts_with("--port=") {
                 k += 1u64
                 continue
             }
-            if a == "help" {
-                return parse_help_path(args, k + 1u64, "mcp")
+            if tok == "--http" || tok == "--daemon" || tok.starts_with("--http=") || tok.starts_with("--daemon=") {
+                k += 1u64
+                continue
             }
-            if a == "stop" {
-                return parse_command_args(spec_for("mcp stop"), args, k + 1u64, idx)
+            if tok.starts_with("-") && tok.len() > 1u64 {
+                break
             }
-            if !a.starts_with("-") {
-                return Outcome.UsageError(err_unrecognized_sub(a, qmd.cli.help.usage_line("mcp"), "mcp"))
+            if tok == "stop" {
+                stop_at = .Some(k)
+            } else if tok == "help" {
+                help_at = .Some(k)
+            } else {
+                unknown_at = .Some(k)
             }
             break
         }
-        return parse_command_args(spec_for("mcp"), args, next, idx)
+        match help_at {
+            .Some(h) => return parse_help_path(args, h + 1u64, "mcp"),
+            .None => (),
+        }
+        match unknown_at {
+            .Some(u) => {
+                let name: str = args[u].clone()
+                return Outcome.UsageError(err_unrecognized_sub(name, qmd.cli.help.usage_line("mcp"), "mcp"))
+            },
+            .None => (),
+        }
+        match stop_at {
+            .Some(s) => {
+                let prefix: Vec<str> = []
+                for t in next..s {
+                    prefix.push(args[t].clone())
+                }
+                let pre: Outcome = parse_command_args(spec_for("mcp"), prefix, 0u64, index.clone())
+                let idx2: Option<str> = index.clone()
+                match pre {
+                    .Run(p) => {
+                        match p.index {
+                            .Some(v) => idx2 = .Some(v),
+                            .None => (),
+                        }
+                    },
+                    .Help(t) => return Outcome.Help(t),
+                    .Version(t) => return Outcome.Version(t),
+                    .UsageError(t) => return Outcome.UsageError(t),
+                }
+                return parse_command_args(spec_for("mcp stop"), args, s + 1u64, idx2)
+            },
+            .None => (),
+        }
+        return parse_command_args(spec_for("mcp"), args, next, index)
     }
     let known: [str; 19] = [
         "add", "collections", "remove", "index", "update", "search", "vsearch",

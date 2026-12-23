@@ -197,7 +197,7 @@ pub fn main() -> u8 {
                                 .Err(e) => qmd.cli.main.report_error(e),
                                 .Ok(build) => match build.embed {
                                     .Local(model) => {
-                                        provide { qmd.cli.mcp.McpHttpApp(db_path, index, busy_ms), qmd.embed.GgufEmbeddingSeq(model), qmd.rerank.NoopRerank } {
+                                        provide { qmd.cli.mcp.McpHttpApp(db_path, index, busy_ms, build.embed_error.clone()), qmd.embed.GgufEmbeddingSeq(model), qmd.rerank.NoopRerank } {
                                             let run_res: Result<(), qmd.error.Error> = try {
                                                 .Ok(qmd.cli.mcp.run_http(port, daemon)?)
                                             } catch {
@@ -210,7 +210,7 @@ pub fn main() -> u8 {
                                         }
                                     },
                                     .Remote(driver) => {
-                                        provide { qmd.cli.mcp.McpHttpApp(db_path, index, busy_ms), qmd.embed.RemoteEmbedding(driver), qmd.rerank.NoopRerank, qmd.models.engine.HttpTransport } {
+                                        provide { qmd.cli.mcp.McpHttpApp(db_path, index, busy_ms, build.embed_error.clone()), qmd.embed.RemoteEmbedding(driver), qmd.rerank.NoopRerank, qmd.models.engine.HttpTransport } {
                                             let run_res: Result<(), qmd.error.Error> = try {
                                                 .Ok(qmd.cli.mcp.run_http(port, daemon)?)
                                             } catch {
@@ -223,7 +223,7 @@ pub fn main() -> u8 {
                                         }
                                     },
                                     .None => {
-                                        provide { qmd.cli.mcp.McpHttpApp(db_path, index, busy_ms), qmd.embed.NoopEmbedding, qmd.rerank.NoopRerank } {
+                                        provide { qmd.cli.mcp.McpHttpApp(db_path, index, busy_ms, build.embed_error.clone()), qmd.embed.NoopEmbedding, qmd.rerank.NoopRerank } {
                                             let run_res: Result<(), qmd.error.Error> = try {
                                                 .Ok(qmd.cli.mcp.run_http(port, daemon)?)
                                             } catch {

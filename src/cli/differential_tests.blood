@@ -32,6 +32,36 @@ priv fn normalize(text: str, xdg: str) -> str {
     text.replace(xdg, "<XDG>")
 }
 
+priv fn run_stdin_script(
+    program: str,
+    args: Vec<str>,
+    env: Vec<str>,
+    input_path: str,
+) -> std.sys.Output needs { std.sys.Process } fails { std.sys.IoError } {
+    let argv: Vec<str> = ["sh", "-c", "exec \"$1\" mcp < \"$2\"", "sh", program.clone(), input_path.clone()]
+    let cmd = std.sys.argv_command(argv)
+    cmd.env = .Some(env.clone())
+    cmd.stdout = std.sys.Stream.Capture
+    cmd.stderr = std.sys.Stream.Capture
+    std.sys.Process.run_status(cmd)?
+}
+
+priv fn run_shell_file(
+    script_path: str,
+    args: Vec<str>,
+    env: Vec<str>,
+) -> std.sys.Output needs { std.sys.Process } fails { std.sys.IoError } {
+    let argv: Vec<str> = ["sh", script_path.clone()]
+    for a in args {
+        argv.push(a.clone())
+    }
+    let cmd = std.sys.argv_command(argv)
+    cmd.env = .Some(env.clone())
+    cmd.stdout = std.sys.Stream.Capture
+    cmd.stderr = std.sys.Stream.Capture
+    std.sys.Process.run_status(cmd)?
+}
+
 priv fn check_case(
     label: str,
     args: Vec<str>,
@@ -102,13 +132,36 @@ test "cli differential: commands match Rust qmd (QMD_DIFF=1)" {
             ]
             let cases: Vec<Vec<str>> = [
                 ["--version"],
+                ["-V"],
                 ["--help"],
+                ["-h"],
+                ["help"],
+                ["help", "search"],
+                ["help", "collection", "add"],
                 ["search", "--help"],
+                ["search", "-h"],
                 ["collection", "--help"],
                 ["collection", "add", "--help"],
+                ["collection", "list", "--help"],
+                ["collection", "mv", "--help"],
+                ["collection", "rm", "--help"],
+                ["collection", "rename", "--help"],
+                ["collection", "remove", "--help"],
+                ["collections", "--help"],
+                ["add", "--help"],
                 ["context", "--help"],
+                ["context", "add", "--help"],
+                ["context", "check", "--help"],
+                ["context", "list", "--help"],
+                ["context", "rm", "--help"],
+                ["context", "remove", "--help"],
                 ["models", "--help"],
+                ["models", "list", "--help"],
+                ["models", "clean", "--help"],
+                ["models", "pull", "--help"],
+                ["models", "setup", "--help"],
                 ["mcp", "--help"],
+                ["mcp", "stop", "--help"],
                 ["serve", "--help"],
                 ["embed", "--help"],
                 ["status", "--help"],
@@ -120,6 +173,37 @@ test "cli differential: commands match Rust qmd (QMD_DIFF=1)" {
                 ["cleanup", "--help"],
                 ["snapshot", "--help"],
                 ["index", "--help"],
+                ["remove", "--help"],
+                ["pull", "--help"],
+                ["query", "--help"],
+                ["update", "--help"],
+                ["vsearch", "--help"],
+                ["--bogus"],
+                ["--bogus=x"],
+                ["bogus"],
+                ["search", "--bogus"],
+                ["search", "--bogus=x"],
+                ["search", "--limit"],
+                ["search", "--limit=abc"],
+                ["search", "--limit=-1"],
+                ["search", "--limit", "65536"],
+                ["search", "--limit", "5", "--limit", "5"],
+                ["search", "--files", "--files"],
+                ["search", "--help=1"],
+                ["search", "-n"],
+                ["search", "-n=5"],
+                ["search", "-n", "abc"],
+                ["search", "-ff"],
+                ["search", "-fn5", "alpha"],
+                ["search", "-y=1"],
+                ["search", "--", "-n"],
+                ["get"],
+                ["get", "c/a.md", "--line-numbers"],
+                ["get", "c/a.md", "--line-numbers=1"],
+                ["context", "add", "c"],
+                ["sql"],
+                ["--index", "a", "--index", "b", "status"],
+                ["--index", "a", "status", "--index", "b"],
                 ["collection", "add", notes, "--name", "c", "--mask", "**/*.md"],
                 ["collections"],
                 ["ls", "c"],
@@ -135,6 +219,7 @@ test "cli differential: commands match Rust qmd (QMD_DIFF=1)" {
                 ["sql", "SELECT 1 AS x, 'hi' AS y"],
                 ["search", "alpha", "--files"],
                 ["search", "alpha", "--md"],
+                ["search", "alpha", "--full"],
                 ["context", "check"],
                 ["context", "add", "c", "Docs context"],
                 ["context", "list"],
@@ -159,6 +244,234 @@ test "cli differential: commands match Rust qmd (QMD_DIFF=1)" {
                     .Ok(_) => (),
                     .Err(msg) => { dbg(msg); assert false },
                 }
+            }
+        } else {
+            assert gate != .Some("1")
+        }
+    }
+}
+
+test "cli differential: MCP stdio matches Rust qmd (QMD_DIFF=1)" {
+    provide { std.sys.Host } {
+        let gate: Option<str> = std.sys.Env.var("QMD_DIFF")
+        if gate == .Some("1") {
+            let ref_bin: str = std.sys.Env.var("QMD_REF_BIN") ?? "qmd"
+            let blood_bin: str = std.sys.Env.var("QMD_BLOOD_BIN") ?? "./qmd"
+            let tmp = std.r#test.TempDir.with_prefix("qmd-mcp-diff")?
+            defer std.r#test.TempDir.close_quiet(move tmp)
+            let base: str = tmp.path()
+            let notes: str = "${base}/notes"
+            std.sys.Fs.make_dir_all("${notes}/sub")?
+            std.sys.write_text("${notes}/a.md", "# Alpha\n\nalpha beta gamma\n")?
+            std.sys.write_text("${notes}/sub/b.md", "# Beta\n\nbeta delta\n")?
+            let home: str = "${base}/home"
+            std.sys.Fs.make_dir_all(home)?
+            let ref_xdg: str = "${base}/rust"
+            let blood_xdg: str = "${base}/blood"
+            let models: str = "${base}/models"
+            std.sys.Fs.make_dir_all("${ref_xdg}/config")?
+            std.sys.Fs.make_dir_all("${ref_xdg}/cache")?
+            std.sys.Fs.make_dir_all("${blood_xdg}/config")?
+            std.sys.Fs.make_dir_all("${blood_xdg}/cache")?
+            std.sys.Fs.make_dir_all(models)?
+            let path_env: str = std.sys.Env.var("PATH") ?? "/usr/bin:/bin"
+            let tmpdir: str = std.sys.Env.var("TMPDIR") ?? "/tmp"
+            let ref_env: Vec<str> = [
+                "HOME=${home}",
+                "XDG_CONFIG_HOME=${ref_xdg}/config",
+                "XDG_CACHE_HOME=${ref_xdg}/cache",
+                "LLM_CACHE_DIR=${models}",
+                "NO_COLOR=1",
+                "PATH=${path_env}",
+                "TMPDIR=${tmpdir}",
+            ]
+            let blood_env: Vec<str> = [
+                "HOME=${home}",
+                "XDG_CONFIG_HOME=${blood_xdg}/config",
+                "XDG_CACHE_HOME=${blood_xdg}/cache",
+                "LLM_CACHE_DIR=${models}",
+                "NO_COLOR=1",
+                "PATH=${path_env}",
+                "TMPDIR=${tmpdir}",
+            ]
+            let add_args: Vec<str> = ["collection", "add", notes, "--name", "c", "--mask", "**/*.md"]
+            let _ = run_bin(ref_bin, add_args.clone(), ref_env.clone())?
+            let _ = run_bin(blood_bin, add_args.clone(), blood_env.clone())?
+            let input: str = r##"{"jsonrpc":"2.0","id":1,"method":"initialize"}
+{"jsonrpc":"2.0","id":2,"method":"tools/list"}
+{"jsonrpc":"2.0","id":3,"method":"notifications/initialized"}
+{"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"qmd_search","arguments":{"query":"zzzz"}}}
+{"jsonrpc":"2.0","id":5,"method":"tools/call","params":{"name":"qmd_search","arguments":{"query":""}}}
+{"jsonrpc":"2.0","id":6,"method":"tools/call","params":{"name":"qmd_get_file","arguments":{"docid":"#e17b32"}}}
+{"jsonrpc":"2.0","id":7,"method":"tools/call","params":{"name":"qmd_collections","arguments":{}}}
+{"jsonrpc":"2.0","id":8,"method":"tools/call","params":{"name":"qmd_status","arguments":{}}}
+{"jsonrpc":"2.0","id":9,"method":"tools/call","params":{"name":"qmd_vsearch","arguments":{"query":"x"}}}
+{"jsonrpc":"2.0","id":10,"method":"tools/call"}
+{"jsonrpc":"2.0","id":11,"method":"tools/call","params":null}
+{"jsonrpc":"2.0","id":12,"method":"tools/call","params":[]}
+{"jsonrpc":"2.0","id":13,"method":"tools/call","params":{"name":"qmd_search","arguments":"x"}}
+{"jsonrpc":"2.0","id":14,"method":"nope"}
+{"jsonrpc":"2.0","method":"tools/list"}
+{"jsonrpc":"2.0","id":"abc","method":"tools/list"}
+{"jsonrpc":"2.0","id":15,"method":"tools/list"
+{"id":16,"method":"tools/list"}
+{"jsonrpc":"2.0","method":17}
+{"jsonrpc":"2.0","id":18,"method":"tools/list"} trailing
+["2.0",19,"tools/list"]
+{"jsonrpc":"2.0","id":20,"method":"tools/list","method":"tools/list"}
+"##
+            let input_path: str = "${base}/mcp-in.jsonl"
+            std.sys.write_text(input_path.clone(), input)?
+            let r: std.sys.Output = run_stdin_script(ref_bin, [], ref_env, input_path.clone())?
+            let b: std.sys.Output = run_stdin_script(blood_bin, [], blood_env, input_path)?
+            let rc: i32 = exit_code(r)
+            let bc: i32 = exit_code(b)
+            let r_out: str = normalize(r.stdout, ref_xdg)
+            let b_out: str = normalize(b.stdout, blood_xdg)
+            assert b_out.lines().len() == 22u64
+            assert b_out.contains("\"id\":19")
+            assert b_out.contains("Parse error:")
+            if rc != bc || r_out != b_out {
+                let msg: str = "MCP stdio mismatch: exit ${rc} vs ${bc}\n--- rust stdout ---\n${r_out}\n--- blood stdout ---\n${b_out}\n--- rust stderr ---\n${r.stderr}\n--- blood stderr ---\n${b.stderr}\n"
+                dbg(msg)
+                assert false
+            }
+        } else {
+            assert gate != .Some("1")
+        }
+    }
+}
+
+test "cli differential: MCP HTTP matches Rust qmd (QMD_DIFF=1)" {
+    provide { std.sys.Host } {
+        let gate: Option<str> = std.sys.Env.var("QMD_DIFF")
+        if gate == .Some("1") {
+            let ref_bin: str = std.sys.Env.var("QMD_REF_BIN") ?? "qmd"
+            let blood_bin: str = std.sys.Env.var("QMD_BLOOD_BIN") ?? "./qmd"
+            let tmp = std.r#test.TempDir.with_prefix("qmd-http-diff")?
+            defer std.r#test.TempDir.close_quiet(move tmp)
+            let base: str = tmp.path()
+            let notes: str = "${base}/notes"
+            std.sys.Fs.make_dir_all("${notes}/sub")?
+            std.sys.write_text("${notes}/a.md", "# Alpha\n\nalpha beta gamma\n")?
+            std.sys.write_text("${notes}/sub/b.md", "# Beta\n\nbeta delta\n")?
+            let home: str = "${base}/home"
+            std.sys.Fs.make_dir_all(home)?
+            let ref_xdg: str = "${base}/rust"
+            let blood_xdg: str = "${base}/blood"
+            let models: str = "${base}/models"
+            std.sys.Fs.make_dir_all("${ref_xdg}/config")?
+            std.sys.Fs.make_dir_all("${ref_xdg}/cache")?
+            std.sys.Fs.make_dir_all("${blood_xdg}/config")?
+            std.sys.Fs.make_dir_all("${blood_xdg}/cache")?
+            std.sys.Fs.make_dir_all(models)?
+            let path_env: str = std.sys.Env.var("PATH") ?? "/usr/bin:/bin"
+            let tmpdir: str = std.sys.Env.var("TMPDIR") ?? "/tmp"
+            let ref_env: Vec<str> = [
+                "HOME=${home}",
+                "XDG_CONFIG_HOME=${ref_xdg}/config",
+                "XDG_CACHE_HOME=${ref_xdg}/cache",
+                "LLM_CACHE_DIR=${models}",
+                "NO_COLOR=1",
+                "PATH=${path_env}",
+                "TMPDIR=${tmpdir}",
+            ]
+            let blood_env: Vec<str> = [
+                "HOME=${home}",
+                "XDG_CONFIG_HOME=${blood_xdg}/config",
+                "XDG_CACHE_HOME=${blood_xdg}/cache",
+                "LLM_CACHE_DIR=${models}",
+                "NO_COLOR=1",
+                "PATH=${path_env}",
+                "TMPDIR=${tmpdir}",
+            ]
+            let add_args: Vec<str> = ["collection", "add", notes, "--name", "c", "--mask", "**/*.md"]
+            let _ = run_bin(ref_bin, add_args.clone(), ref_env.clone())?
+            let _ = run_bin(blood_bin, add_args.clone(), blood_env.clone())?
+            let script: str = r##"#!/bin/sh
+BIN="$1"
+PORT="$2"
+OUT="$3"
+mkdir -p "$OUT/refout" "$OUT/bloodout"
+OUT="$OUT/${4}"
+mkdir -p "$OUT"
+"$BIN" mcp --http --port "$PORT" >"$OUT/server.out" 2>"$OUT/server.err" &
+PID=$!
+i=0
+while [ $i -lt 100 ]; do
+  code=$(curl -s -o /dev/null -w '%{http_code}' "http://127.0.0.1:$PORT/health" 2>/dev/null)
+  [ "$code" = "200" ] && break
+  sleep 0.05
+  i=$((i+1))
+done
+req() {
+  name="$1"; method="$2"; path="$3"; ct="$4"; data="$5"
+  hdr="$OUT/$name.h"; body="$OUT/$name.b"
+  if [ "$method" = "HEAD" ]; then
+    curl -s -I "http://127.0.0.1:$PORT$path" > "$hdr"
+    : > "$body"
+    status=$(head -n1 "$hdr" | awk '{print $2}')
+  elif [ "$ct" = "-" ]; then
+    status=$(curl -s -X "$method" -H 'Content-Type:' --data-binary "$data" -D "$hdr" -o "$body" -w '%{http_code}' "http://127.0.0.1:$PORT$path")
+  elif [ -n "$ct" ]; then
+    status=$(curl -s -X "$method" -H "Content-Type: $ct" --data-binary "$data" -D "$hdr" -o "$body" -w '%{http_code}' "http://127.0.0.1:$PORT$path")
+  else
+    status=$(curl -s -X "$method" -D "$hdr" -o "$body" -w '%{http_code}' "http://127.0.0.1:$PORT$path")
+  fi
+  ct_out=$(tr -d '\r' < "$hdr" | awk -F': ' 'tolower($1)=="content-type"{print $2; exit}')
+  allow=$(tr -d '\r' < "$hdr" | awk -F': ' 'tolower($1)=="allow"{print $2; exit}')
+  size=$(wc -c < "$body" | tr -d ' ')
+  if [ "$method" != "HEAD" ] && [ "$size" = "0" ] && [ "$ct_out" = "text/plain; charset=utf-8" ]; then ct_out=""; fi
+  payload=$(sed "s|$XDG_CACHE_HOME|<XDG>|g" "$body")
+  printf '%s|%s|%s|%s|%s\n' "$name" "$status" "$ct_out" "$allow" "$payload"
+}
+req get_health GET /health '' ''
+req get_root GET / '' ''
+req post_health POST /health 'application/json' '{}'
+req head_health HEAD /health '' ''
+req no_ct POST / - '{"jsonrpc":"2.0","id":1,"method":"initialize"}'
+req text_ct POST / 'text/plain' '{}'
+req empty_body POST / 'application/json' ''
+req bad_json POST / 'application/json' 'not json'
+req trailing POST / 'application/json' '{"jsonrpc":"2.0","id":9,"method":"initialize"} x'
+req init POST / 'application/json' '{"jsonrpc":"2.0","id":1,"method":"initialize"}'
+req list POST / 'application/json' '{"jsonrpc":"2.0","id":2,"method":"tools/list"}'
+req notif POST / 'application/json' '{"jsonrpc":"2.0","id":3,"method":"notifications/initialized"}'
+req search_empty POST / 'application/json' '{"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"qmd_search","arguments":{"query":""}}}'
+req search_none POST / 'application/json' '{"jsonrpc":"2.0","id":5,"method":"tools/call","params":{"name":"qmd_search","arguments":{"query":"zzzz"}}}'
+req get_file POST / 'application/json' '{"jsonrpc":"2.0","id":6,"method":"tools/call","params":{"name":"qmd_get_file","arguments":{"docid":"#e17b32"}}}'
+req collections POST / 'application/json' '{"jsonrpc":"2.0","id":7,"method":"tools/call","params":{"name":"qmd_collections","arguments":{}}}'
+req status POST / 'application/json' '{"jsonrpc":"2.0","id":8,"method":"tools/call","params":{"name":"qmd_status","arguments":{}}}'
+req vsearch POST / 'application/json' '{"jsonrpc":"2.0","id":9,"method":"tools/call","params":{"name":"qmd_vsearch","arguments":{"query":"alpha"}}}'
+req query POST / 'application/json' '{"jsonrpc":"2.0","id":10,"method":"tools/call","params":{"name":"qmd_query","arguments":{"query":"alpha"}}}'
+req params_null POST / 'application/json' '{"jsonrpc":"2.0","id":11,"method":"tools/call","params":null}'
+req params_missing POST / 'application/json' '{"jsonrpc":"2.0","id":12,"method":"tools/call"}'
+req post_nope POST /nope 'application/json' '{}'
+req put_root PUT / 'application/json' '{}'
+req delete_health DELETE /health '' ''
+req get_nope GET /nope '' ''
+kill "$PID" 2>/dev/null
+wait "$PID" 2>/dev/null
+while IFS= read -r line; do
+  printf 'SERVER|%s\n' "$(printf '%s' "$line" | sed "s|$PORT|<PORT>|g")"
+done < "$OUT/server.err"
+"##
+            let script_path: str = "${base}/http_probe.sh"
+            std.sys.write_text(script_path.clone(), script)?
+            let port: str = "39123"
+            let r_res: std.sys.Output = run_shell_file(script_path.clone(), [ref_bin, port.clone(), base.clone(), "refout", "ref"], ref_env)?
+            let b_res: std.sys.Output = run_shell_file(script_path.clone(), [blood_bin, port.clone(), base.clone(), "bloodout", "blood"], blood_env)?
+            let r_out: str = r_res.stdout
+            let b_out: str = b_res.stdout
+            assert b_out.contains("get_health|200|application/json")
+            assert b_out.contains("no_ct|415|text/plain; charset=utf-8")
+            assert b_out.contains("trailing|200|application/json")
+            assert b_out.contains("get_nope|404|")
+            assert b_out.contains("SERVER|MCP HTTP server listening")
+            if r_out != b_out {
+                let msg: str = "MCP HTTP mismatch\n--- rust probe ---\n${r_out}\n--- blood probe ---\n${b_out}\n--- rust script stderr ---\n${r_res.stderr}\n--- blood script stderr ---\n${b_res.stderr}\n"
+                dbg(msg)
+                assert false
             }
         } else {
             assert gate != .Some("1")
