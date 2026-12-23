@@ -521,6 +521,14 @@ priv fn sync_document_contexts(mut db: bsqlite.Database, cfg: qmd.collections.Co
 
 // ─── Rust vec1 / scalar-subquery trigger migration ──────────────────────────
 
+pub fn migration_needed(rust_trigger_found: bool) -> bool {
+    rust_trigger_found
+}
+
+pub fn migration_backup_name(db_path: str, stamp: str) -> str {
+    "${db_path}.rust-backup-${stamp}"
+}
+
 priv fn table_exists(mut db: bsqlite.Database, name: str) -> bool needs { std.sys.Fs } fails { qmd.error.Error } {
     let rows: bsqlite.RowSet = query_params(
         mut db,
@@ -544,7 +552,7 @@ priv fn rust_index_needs_migration(db_path: str) -> bool needs { std.sys.Fs } fa
         i += 1u64
     }
     bsqlite.Database.close(move old)
-    found
+    migration_needed(found)
 }
 
 priv fn copy_content_rows(mut old: bsqlite.Database, mut new: bsqlite.Database) needs { std.sys.Fs } fails { qmd.error.Error } {
@@ -718,7 +726,7 @@ priv fn migrate_rust_index(db_path: str, cfg: qmd.collections.Config) -> () need
         .Some(st) => "${st.modified.ns}",
         .None => "0",
     }
-    let backup: str = "${db_path}.rust-backup-${stamp}"
+    let backup: str = migration_backup_name(db_path, stamp)
     move_if_exists(db_path, backup)?
     move_if_exists("${db_path}-wal", "${backup}-wal")?
     move_if_exists("${db_path}-shm", "${backup}-shm")?

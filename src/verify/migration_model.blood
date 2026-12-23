@@ -1,0 +1,235 @@
+namespace qmd.verify.migration_model
+
+// Abstract state of the Rust-index migration protocol: detect a scalar-subquery
+// trigger, build a fresh database beside the old one, copy rows, rebuild FTS
+// triggers, checkpoint, back up the old file, and swap the new file into place.
+// Invariants: the old index stays intact until the swap, the backup exists
+// before the swap, a failed migration leaves the old index and no temp file,
+// and the swapped index has no Rust triggers and has FTS triggers.
+
+@derive(Eq, Ord, Hash, Copy)
+pub struct MigrationState {
+    pub phase: u8
+    pub old_intact: bool
+    pub backup_exists: bool
+    pub tmp_exists: bool
+    pub new_ready: bool
+    pub rust_triggers: bool
+    pub fts_triggers: bool
+    pub user_version: u8
+    pub checkpointed: bool
+}
+
+@derive(Eq, Ord, Hash, Copy)
+pub enum MigrationAct {
+    ScanNoTrigger
+    Detect
+    Copy
+    CopyFail
+    RebuildFts
+    Checkpoint
+    Swap
+    SwapFail
+}
+
+/// `bug` 0 honest; 1 swap without backup; 2 swap before checkpoint; 3 failure
+/// leaves temp file; 4 migration runs without a Rust trigger; 5 copy mutates
+/// the old index; 6 swap leaves temp file; 7 swap leaves Rust triggers;
+/// 8 swap leaves wrong user_version.
+@derive(Copy)
+pub struct MigrationModel {
+    pub bug: u8,
+}
+
+priv fn initial_state() -> MigrationState {
+    MigrationState {
+        phase: 0u8,
+        old_intact: true,
+        backup_exists: false,
+        tmp_exists: false,
+        new_ready: false,
+        rust_triggers: true,
+        fts_triggers: false,
+        user_version: 2u8,
+        checkpointed: false,
+    }
+}
+
+priv fn action_name(a: MigrationAct) -> str {
+    match a {
+        MigrationAct.ScanNoTrigger => "scan-no-trigger",
+        MigrationAct.Detect => "detect",
+        MigrationAct.Copy => "copy",
+        MigrationAct.CopyFail => "copy-fail",
+        MigrationAct.RebuildFts => "rebuild-fts",
+        MigrationAct.Checkpoint => "checkpoint",
+        MigrationAct.Swap => "swap",
+        MigrationAct.SwapFail => "swap-fail",
+    }
+}
+
+impl verify.Named<MigrationAct> for MigrationModel {
+    fn action_name(_m: Self, a: MigrationAct) -> str { action_name(a) }
+}
+
+priv fn model_step(m: MigrationModel, s: MigrationState, a: MigrationAct) -> Option<MigrationState> {
+    let out = s
+    match (s.phase, a) {
+        (0u8, MigrationAct.ScanNoTrigger) => {
+            out.rust_triggers = false
+            .Some(out)
+        },
+        (0u8, MigrationAct.Detect) => {
+            if !qmd.store.migration_needed(s.rust_triggers) && m.bug != 4u8 { return .None }
+            out.phase = 1u8
+            out.tmp_exists = true
+            .Some(out)
+        },
+        (1u8, MigrationAct.Copy) => {
+            out.phase = 2u8
+            if m.bug == 5u8 { out.old_intact = false }
+            .Some(out)
+        },
+        (1u8, MigrationAct.CopyFail) => {
+            out.phase = 6u8
+            out.tmp_exists = m.bug == 3u8
+            .Some(out)
+        },
+        (2u8, MigrationAct.RebuildFts) => {
+            out.phase = 3u8
+            out.fts_triggers = true
+            .Some(out)
+        },
+        (3u8, MigrationAct.Checkpoint) => {
+            out.phase = 4u8
+            out.checkpointed = true
+            .Some(out)
+        },
+        (4u8, MigrationAct.Swap) => {
+            out.phase = 5u8
+            out.old_intact = false
+            out.backup_exists = m.bug != 1u8
+            out.tmp_exists = m.bug == 6u8
+            out.new_ready = true
+            out.rust_triggers = m.bug == 7u8
+            out.fts_triggers = m.bug != 7u8
+            out.user_version = if m.bug == 8u8 { 1u8 } else { 2u8 }
+            .Some(out)
+        },
+        (4u8, MigrationAct.SwapFail) => {
+            out.phase = 6u8
+            out.tmp_exists = false
+            out.backup_exists = false
+            .Some(out)
+        },
+        (2u8, MigrationAct.Swap) => {
+            if m.bug != 2u8 { return .None }
+            out.phase = 5u8
+            out.old_intact = false
+            out.backup_exists = true
+            out.tmp_exists = false
+            out.new_ready = true
+            out.rust_triggers = false
+            out.fts_triggers = true
+            out.user_version = 2u8
+            .Some(out)
+        },
+        (3u8, MigrationAct.Swap) => {
+            if m.bug != 2u8 { return .None }
+            out.phase = 5u8
+            out.old_intact = false
+            out.backup_exists = true
+            out.tmp_exists = false
+            out.new_ready = true
+            out.rust_triggers = false
+            out.fts_triggers = true
+            out.user_version = 2u8
+            .Some(out)
+        },
+        _ => .None,
+    }
+}
+
+impl verify.Model<MigrationState, MigrationAct> for MigrationModel {
+    fn init(_m: Self, mut out: Vec<MigrationState>) {
+        out.push(initial_state())
+    }
+
+    fn actions(m: Self, s: MigrationState, mut out: Vec<MigrationAct>) {
+        match s.phase {
+            0u8 => {
+                out.push(MigrationAct.ScanNoTrigger)
+                out.push(MigrationAct.Detect)
+            },
+            1u8 => {
+                out.push(MigrationAct.Copy)
+                out.push(MigrationAct.CopyFail)
+            },
+            2u8 => {
+                out.push(MigrationAct.RebuildFts)
+                if m.bug == 2u8 { out.push(MigrationAct.Swap) }
+            },
+            3u8 => {
+                out.push(MigrationAct.Checkpoint)
+                if m.bug == 2u8 { out.push(MigrationAct.Swap) }
+            },
+            4u8 => {
+                out.push(MigrationAct.Swap)
+                out.push(MigrationAct.SwapFail)
+            },
+            _ => {}
+        }
+    }
+
+    fn step(m: Self, s: MigrationState, a: MigrationAct) -> Option<MigrationState> {
+        model_step(m, s, a)
+    }
+
+    fn check(_m: Self, s: MigrationState, mut out: Vec<verify.FailureId>) {
+        if s.phase == 0u8 && (!s.old_intact || s.tmp_exists) {
+            out.push(verify.FailureId.invariant("idle-clean", verify.FailureKind.Custom("idle-dirty")))
+        }
+        if s.phase >= 1u8 && s.phase <= 4u8 && !s.old_intact {
+            out.push(verify.FailureId.invariant("old-intact-until-swap", verify.FailureKind.Custom("old-mutated-early")))
+        }
+        if s.phase >= 1u8 && s.phase <= 4u8 && !s.tmp_exists {
+            out.push(verify.FailureId.invariant("tmp-exists-while-migrating", verify.FailureKind.Custom("tmp-missing")))
+        }
+        if s.phase >= 1u8 && s.phase <= 4u8 && !s.rust_triggers {
+            out.push(verify.FailureId.invariant("migrates-only-rust-index", verify.FailureKind.Custom("migrated-clean-index")))
+        }
+        if s.phase == 5u8 && s.old_intact {
+            out.push(verify.FailureId.invariant("swap-replaces-old", verify.FailureKind.Custom("old-still-active")))
+        }
+        if s.phase == 5u8 && !s.backup_exists {
+            out.push(verify.FailureId.invariant("backup-before-swap", verify.FailureKind.Custom("swapped-without-backup")))
+        }
+        if s.phase == 5u8 && s.tmp_exists {
+            out.push(verify.FailureId.invariant("swap-removes-tmp", verify.FailureKind.Custom("tmp-left-after-swap")))
+        }
+        if s.phase == 5u8 && !s.new_ready {
+            out.push(verify.FailureId.invariant("swap-installs-new", verify.FailureKind.Custom("new-not-ready")))
+        }
+        if s.phase == 5u8 && s.rust_triggers {
+            out.push(verify.FailureId.invariant("swap-drops-rust-triggers", verify.FailureKind.Custom("rust-trigger-left")))
+        }
+        if s.phase == 5u8 && !s.fts_triggers {
+            out.push(verify.FailureId.invariant("swap-installs-fts-triggers", verify.FailureKind.Custom("fts-trigger-missing")))
+        }
+        if s.phase == 5u8 && s.user_version != 2u8 {
+            out.push(verify.FailureId.invariant("swap-sets-user-version", verify.FailureKind.Custom("wrong-user-version")))
+        }
+        if s.phase == 5u8 && !s.checkpointed {
+            out.push(verify.FailureId.invariant("swap-before-checkpoint", verify.FailureKind.Custom("swapped-before-checkpoint")))
+        }
+        if s.phase == 6u8 && !s.old_intact {
+            out.push(verify.FailureId.invariant("failure-keeps-old", verify.FailureKind.Custom("failure-lost-old")))
+        }
+        if s.phase == 6u8 && s.tmp_exists {
+            out.push(verify.FailureId.invariant("failure-cleans-tmp", verify.FailureKind.Custom("failure-left-tmp")))
+        }
+        if s.phase == 6u8 && s.backup_exists {
+            out.push(verify.FailureId.invariant("failure-no-backup", verify.FailureKind.Custom("failure-made-backup")))
+        }
+    }
+}

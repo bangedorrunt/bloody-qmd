@@ -1,0 +1,77 @@
+namespace qmd.verify.migration_model
+
+test "migration model: exhaustive exploration proves the protocol" {
+    let sp = verify.spec<MigrationModel, MigrationState, MigrationAct>(MigrationModel { bug: 0 })
+    let found = sp.try_explore(.{ name: "migration_model", deadlock: false })
+    if found.verdict is verify.Proof.Proved { stats: verify.ProofStats.Graph { states, edges, .. } } {
+        assert states > 0u64 && edges > 0u64
+    } else {
+        assert false
+    }
+}
+
+test "migration model: planted swap-without-backup bug is caught" {
+    let mutant = verify.spec<MigrationModel, MigrationState, MigrationAct>(MigrationModel { bug: 1 })
+    let proof = mutant.try_explore(.{ name: "migration_model_mutant_backup" }).verdict
+    let verdict = verify.breaks("backup-before-swap", proof, op: .Some("backup-before-swap"), kind: .Some(verify.FailureKind.Custom("swapped-without-backup")))
+    verdict.assert_caught()
+}
+
+test "migration model: planted swap-before-checkpoint bug is caught" {
+    let mutant = verify.spec<MigrationModel, MigrationState, MigrationAct>(MigrationModel { bug: 2 })
+    let proof = mutant.try_explore(.{ name: "migration_model_mutant_checkpoint" }).verdict
+    let verdict = verify.breaks("swap-before-checkpoint", proof, op: .Some("swap-before-checkpoint"), kind: .Some(verify.FailureKind.Custom("swapped-before-checkpoint")))
+    verdict.assert_caught()
+}
+
+test "migration model: planted failure-leaves-tmp bug is caught" {
+    let mutant = verify.spec<MigrationModel, MigrationState, MigrationAct>(MigrationModel { bug: 3 })
+    let proof = mutant.try_explore(.{ name: "migration_model_mutant_tmp" }).verdict
+    let verdict = verify.breaks("failure-cleans-tmp", proof, op: .Some("failure-cleans-tmp"), kind: .Some(verify.FailureKind.Custom("failure-left-tmp")))
+    verdict.assert_caught()
+}
+
+test "migration model: planted migrate-clean-index bug is caught" {
+    let mutant = verify.spec<MigrationModel, MigrationState, MigrationAct>(MigrationModel { bug: 4 })
+    let proof = mutant.try_explore(.{ name: "migration_model_mutant_trigger" }).verdict
+    let verdict = verify.breaks("migrates-only-rust-index", proof, op: .Some("migrates-only-rust-index"), kind: .Some(verify.FailureKind.Custom("migrated-clean-index")))
+    verdict.assert_caught()
+}
+
+test "migration model: planted early-old-mutation bug is caught" {
+    let mutant = verify.spec<MigrationModel, MigrationState, MigrationAct>(MigrationModel { bug: 5 })
+    let proof = mutant.try_explore(.{ name: "migration_model_mutant_old" }).verdict
+    let verdict = verify.breaks("old-intact-until-swap", proof, op: .Some("old-intact-until-swap"), kind: .Some(verify.FailureKind.Custom("old-mutated-early")))
+    verdict.assert_caught()
+}
+
+test "migration model: planted swap-leaves-tmp bug is caught" {
+    let mutant = verify.spec<MigrationModel, MigrationState, MigrationAct>(MigrationModel { bug: 6 })
+    let proof = mutant.try_explore(.{ name: "migration_model_mutant_swap_tmp" }).verdict
+    let verdict = verify.breaks("swap-removes-tmp", proof, op: .Some("swap-removes-tmp"), kind: .Some(verify.FailureKind.Custom("tmp-left-after-swap")))
+    verdict.assert_caught()
+}
+
+test "migration model: planted swap-leaves-rust-trigger bug is caught" {
+    let mutant = verify.spec<MigrationModel, MigrationState, MigrationAct>(MigrationModel { bug: 7 })
+    let proof = mutant.try_explore(.{ name: "migration_model_mutant_rust_trigger" }).verdict
+    let verdict = verify.breaks("swap-drops-rust-triggers", proof, op: .Some("swap-drops-rust-triggers"), kind: .Some(verify.FailureKind.Custom("rust-trigger-left")))
+    verdict.assert_caught()
+}
+
+test "migration model: planted wrong-user-version bug is caught" {
+    let mutant = verify.spec<MigrationModel, MigrationState, MigrationAct>(MigrationModel { bug: 8 })
+    let proof = mutant.try_explore(.{ name: "migration_model_mutant_version" }).verdict
+    let verdict = verify.breaks("swap-sets-user-version", proof, op: .Some("swap-sets-user-version"), kind: .Some(verify.FailureKind.Custom("wrong-user-version")))
+    verdict.assert_caught()
+}
+
+test "migration model: honest proof survives the mutation gate" {
+    let honest = verify.spec<MigrationModel, MigrationState, MigrationAct>(MigrationModel { bug: 0 })
+    let proof = honest.try_explore(.{ name: "migration_model_honest" }).verdict
+    let verdict = verify.breaks("honest", proof, .{})
+    match verdict {
+        .Survived { .. } => assert true,
+        _ => assert false,
+    }
+}
