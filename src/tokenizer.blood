@@ -1,0 +1,671 @@
+namespace qmd.tokenizer
+
+// Shared tokenizer vocabulary, special-token partitioning, byte/piece
+// conversion, and detokenization for the three qmd tokenizer families:
+// SPM (`llama`), UGM (`t5`), and BPE (`gpt2`/`qwen2`). Algorithms follow
+// llama.cpp `src/llama-vocab.cpp` and `src/unicode.cpp`.
+
+pub const TOKEN_TYPE_UNDEFINED: u8 = 0
+pub const TOKEN_TYPE_NORMAL: u8 = 1
+pub const TOKEN_TYPE_UNKNOWN: u8 = 2
+pub const TOKEN_TYPE_CONTROL: u8 = 3
+pub const TOKEN_TYPE_USER_DEFINED: u8 = 4
+pub const TOKEN_TYPE_UNUSED: u8 = 5
+pub const TOKEN_TYPE_BYTE: u8 = 6
+
+pub const ATTR_UNKNOWN: u32 = 1
+pub const ATTR_UNUSED: u32 = 2
+pub const ATTR_NORMAL: u32 = 4
+pub const ATTR_CONTROL: u32 = 8
+pub const ATTR_USER_DEFINED: u32 = 16
+pub const ATTR_BYTE: u32 = 32
+pub const ATTR_LSTRIP: u32 = 128
+pub const ATTR_RSTRIP: u32 = 256
+
+/// Loaded tokenizer vocabulary and metadata.
+pub struct Vocab {
+    pub model: str
+    pub pre: str
+    pub tokens: Vec<str>
+    pub scores: Vec<f32>
+    pub token_types: Vec<u8>
+    pub attrs: Vec<u32>
+    pub merges: Vec<str>
+    pub token_to_id: Map<str, u64>
+    pub bpe_ranks: Map<str, u64>
+    pub special_ids: Vec<u64>
+    pub byte_ids: [u64; 256]
+    pub max_token_len: u64
+    pub min_score_normal: f32
+    pub bos_id: Option<u64>,
+    pub eos_id: Option<u64>,
+    pub unk_id: Option<u64>,
+    pub pad_id: Option<u64>,
+    pub sep_id: Option<u64>,
+    pub mask_id: Option<u64>,
+    pub add_bos: bool,
+    pub add_eos: bool,
+    pub add_space_prefix: bool,
+    pub remove_extra_whitespaces: bool,
+    pub escape_whitespaces: bool,
+    pub clean_spaces: bool,
+    pub precompiled_charsmap: Vec<u8>,
+}
+
+/// A fragment produced by special-token partitioning.
+@derive(Copy, Eq, Show)
+pub enum Fragment {
+    Raw { start: u64, len: u64 }
+    Token { id: u64 }
+}
+
+/// Tokenization flags matching llama.cpp's `add_special` and `parse_special`.
+@derive(Copy, Eq, Show)
+pub struct TokenizeOptions {
+    pub add_special: bool
+    pub parse_special: bool
+}
+
+pub fn TokenizeOptions.default() -> TokenizeOptions {
+    TokenizeOptions { add_special: true, parse_special: true }
+}
+
+pub fn TokenizeOptions.no_bos() -> TokenizeOptions {
+    TokenizeOptions { add_special: false, parse_special: true }
+}
+
+pub fn TokenizeOptions.no_parse() -> TokenizeOptions {
+    TokenizeOptions { add_special: false, parse_special: false }
+}
+
+/// Detokenization flags matching llama.cpp's `remove_special` and `unparse_special`.
+@derive(Copy, Eq, Show)
+pub struct DetokenizeOptions {
+    pub remove_special: bool
+    pub unparse_special: bool
+}
+
+pub fn DetokenizeOptions.default() -> DetokenizeOptions {
+    DetokenizeOptions { remove_special: true, unparse_special: true }
+}
+
+/// Map a GGUF `token_type` value to llama.cpp token attribute flags.
+pub fn attr_from_type(t: u8) -> u32 {
+    match t {
+        1u8 => ATTR_NORMAL,
+        2u8 => ATTR_UNKNOWN,
+        3u8 => ATTR_CONTROL,
+        4u8 => ATTR_USER_DEFINED,
+        5u8 => ATTR_UNUSED,
+        6u8 => ATTR_BYTE,
+        _ => 0u32,
+    }
+}
+
+/// Whether a token text is in llama.cpp's special-EOG list (these get the
+/// CONTROL attribute added even when the GGUF token type is NORMAL/USER_DEFINED).
+pub fn is_eog_text(text: str) -> bool {
+    text == "</s>" || text == "<|im_end|>" || text == "<|endoftext|>" || text == "<|eot_id|>"
+        || text == "<|end|>" || text == "<|return|>" || text == "<|call|>" || text == "<|flush|>"
+        || text == "<|calls|>" || text == "<end_of_turn>" || text == "<|eom_id|>" || text == "<EOT>"
+        || text == "_<EOT>" || text == "[EOT]" || text == "[EOS]" || text == "<|end_of_text|>"
+        || text == "<end_of_utterance>" || text == "<eos>" || text == "<turn|>"
+        || text == "<|tool_response>" || text == "<｜end▁of▁sentence｜>" || text == "[e~["
+}
+
+/// Token attribute flags for `id`.
+pub fn token_attr(v: Vocab, id: u64) -> u32 {
+    if id >= v.attrs.len() {
+        return 0u32
+    }
+    v.attrs[id]
+}
+
+pub fn is_normal(v: Vocab, id: u64) -> bool { (token_attr(v, id) & ATTR_NORMAL) != 0u32 }
+pub fn is_user_defined(v: Vocab, id: u64) -> bool { (token_attr(v, id) & ATTR_USER_DEFINED) != 0u32 }
+pub fn is_unused(v: Vocab, id: u64) -> bool { (token_attr(v, id) & ATTR_UNUSED) != 0u32 }
+pub fn is_byte(v: Vocab, id: u64) -> bool { (token_attr(v, id) & ATTR_BYTE) != 0u32 }
+pub fn is_special(v: Vocab, id: u64) -> bool {
+    (token_attr(v, id) & (ATTR_CONTROL | ATTR_USER_DEFINED | ATTR_UNKNOWN)) != 0u32
+}
+
+/// UTF-8 length implied by a leading byte (llama.cpp `unicode_len_utf8`).
+pub fn utf8_len(b: u8) -> u64 {
+    if b < 0x80u8 { 1u64 }
+    else if b < 0xC0u8 { 1u64 }
+    else if b < 0xE0u8 { 2u64 }
+    else if b < 0xF0u8 { 3u64 }
+    else { 4u64 }
+}
+
+/// Encode a Unicode scalar value as UTF-8.
+pub fn encode_utf8(cp: u32) -> str {
+    let b = std.bytes.Bytes.new()
+    if cp < 0x80u32 {
+        b.push_byte(cp.to_u8())
+    } else if cp < 0x800u32 {
+        b.push_byte((0xC0u32 | (cp >> 6u32)).to_u8())
+        b.push_byte((0x80u32 | (cp & 0x3Fu32)).to_u8())
+    } else if cp < 0x10000u32 {
+        b.push_byte((0xE0u32 | (cp >> 12u32)).to_u8())
+        b.push_byte((0x80u32 | ((cp >> 6u32) & 0x3Fu32)).to_u8())
+        b.push_byte((0x80u32 | (cp & 0x3Fu32)).to_u8())
+    } else {
+        b.push_byte((0xF0u32 | (cp >> 18u32)).to_u8())
+        b.push_byte((0x80u32 | ((cp >> 12u32) & 0x3Fu32)).to_u8())
+        b.push_byte((0x80u32 | ((cp >> 6u32) & 0x3Fu32)).to_u8())
+        b.push_byte((0x80u32 | (cp & 0x3Fu32)).to_u8())
+    }
+    b.to_str() ?? ""
+}
+
+/// GPT-2 byte-to-Unicode-codepoint map (`unicode_byte_to_utf8`).
+pub fn gpt2_byte_to_codepoint(b: u8) -> u32 {
+    if (b >= 0x21u8 && b <= 0x7Eu8) || (b >= 0xA1u8 && b <= 0xACu8) || (b >= 0xAEu8) {
+        return b.to_u32()
+    }
+    let n: u32 = if b <= 0x20u8 {
+        b.to_u32()
+    } else if b >= 0x7Fu8 && b <= 0xA0u8 {
+        33u32 + (b.to_u32() - 0x7Fu32)
+    } else {
+        67u32
+    }
+    256u32 + n
+}
+
+/// Inverse GPT-2 byte map (`unicode_utf8_to_byte`).
+pub fn gpt2_codepoint_to_byte(cp: u32) -> Option<u8> {
+    if (cp >= 0x21u32 && cp <= 0x7Eu32) || (cp >= 0xA1u32 && cp <= 0xACu32) || (cp >= 0xAEu32 && cp <= 0xFFu32) {
+        return .Some(cp.to_u8())
+    }
+    if cp >= 256u32 && cp <= 323u32 {
+        let n: u32 = cp - 256u32
+        if n < 33u32 {
+            return .Some(n.to_u8())
+        }
+        if n < 67u32 {
+            return .Some((0x7Fu32 + (n - 33u32)).to_u8())
+        }
+        if n == 67u32 {
+            return .Some(0xADu8)
+        }
+    }
+    .None
+}
+
+/// GPT-2 encode one raw byte into its Unicode string form.
+pub fn gpt2_encode_byte(b: u8) -> str {
+    encode_utf8(gpt2_byte_to_codepoint(b))
+}
+
+/// Decode a GPT-2 byte-encoded token text back to raw bytes.
+pub fn gpt2_decode_text(text: str) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity(text.len())
+    for c in text.chars() {
+        match gpt2_codepoint_to_byte(c) {
+            .Some(b) => out.push(b),
+            .None => {
+                out.push(0x3Fu8)
+            },
+        }
+    }
+    out
+}
+
+/// Replace U+2581 (`▁`) with ASCII space.
+pub fn unescape_whitespace(text: str) -> str {
+    text.replace("▁", " ")
+}
+
+/// Replace ASCII space with U+2581 (`▁`).
+pub fn escape_whitespace(text: str) -> str {
+    text.replace(" ", "▁")
+}
+
+/// Look up a token by exact text.
+pub fn text_to_token(v: Vocab, text: str) -> Option<u64> {
+    v.token_to_id.lookup(text)
+}
+
+/// Look up the token for one raw byte (SPM/UGM `<0xXX>` or BPE GPT-2 byte char).
+pub fn byte_to_token(v: Vocab, b: u8) -> Option<u64> {
+    let id: u64 = v.byte_ids[b.to_u64()]
+    if id == std.u64.MAX { .None } else { .Some(id) }
+}
+
+/// Decode a byte token's `<0xXX>` text to its byte value.
+pub fn token_to_byte(v: Vocab, id: u64) -> Option<u8> {
+    if id >= v.tokens.len() {
+        return .None
+    }
+    let text: str = v.tokens[id]
+    if text.len() != 6u64 || !text.starts_with("<0x") || !text.ends_with(">") {
+        return .None
+    }
+    let hi: u8 = hex_val(text.byte(3u64)) ?? 0u8
+    let lo: u8 = hex_val(text.byte(4u64)) ?? 0u8
+    .Some((hi << 4u8) | lo)
+}
+
+priv fn hex_val(c: u8) -> Option<u8> {
+    if c >= 0x30u8 && c <= 0x39u8 { .Some(c - 0x30u8) }
+    else if c >= 0x61u8 && c <= 0x66u8 { .Some(c - 0x61u8 + 10u8) }
+    else if c >= 0x41u8 && c <= 0x46u8 { .Some(c - 0x41u8 + 10u8) }
+    else { .None }
+}
+
+priv fn hex_digit(n: u8) -> u8 {
+    if n < 10u8 { 0x30u8 + n } else { 0x41u8 + (n - 10u8) }
+}
+
+priv fn byte_token_text(model: str, b: u8) -> str {
+    if model == "gpt2" {
+        return gpt2_encode_byte(b)
+    }
+    let s: str = "<0x"
+    s.push(std.text.from_utf8([hex_digit(b >> 4u8)]) ?? "")
+    s.push(std.text.from_utf8([hex_digit(b & 0x0Fu8)]) ?? "")
+    s.push(">")
+    s
+}
+
+/// Load a vocabulary from a validated GGUF buffer.
+pub fn load_vocab(buf: [u8], info: gguf.Info) -> Vocab fails { qmd.error.Error } {
+    let meta: qmd.gguf_loader.ModelMeta = qmd.gguf_loader.parse_meta(buf, info)
+    let model: str = meta.tokenizer_model
+    if model != "llama" && model != "t5" && model != "gpt2" {
+        fail qmd.error.Error.Model("unsupported tokenizer model: ${model}")
+    }
+    let .Some(tokens) = qmd.gguf_loader.read_str_array(buf, "tokenizer.ggml.tokens") else {
+        fail qmd.error.Error.Model("missing tokenizer vocab")
+    }
+    let n_tokens: u64 = tokens.len()
+    let scores: Vec<f32> = qmd.gguf_loader.read_f32_array(buf, "tokenizer.ggml.scores") ?? []
+    let types_i32: Vec<i32> = qmd.gguf_loader.read_i32_array(buf, "tokenizer.ggml.token_type") ?? []
+    let token_types: Vec<u8> = Vec.with_capacity(n_tokens)
+    for i in 0..n_tokens {
+        if i < types_i32.len() {
+            let t: i32 = types_i32[i]
+            if t >= 0i32 && t <= 6i32 {
+                token_types.push(t.to_u8())
+            } else {
+                token_types.push(TOKEN_TYPE_NORMAL)
+            }
+        } else {
+            token_types.push(TOKEN_TYPE_NORMAL)
+        }
+    }
+    let merges: Vec<str> = qmd.gguf_loader.read_str_array(buf, "tokenizer.ggml.merges") ?? []
+    let charsmap: Vec<u8> = qmd.gguf_loader.read_u8_array(buf, "tokenizer.ggml.precompiled_charsmap") ?? []
+    let token_to_id: Map<str, u64> = Map.new()
+    let max_token_len: u64 = 0u64
+    for i in 0..n_tokens {
+        let t: str = tokens[i]
+        token_to_id.insert(t.clone(), i)
+        if t.len() > max_token_len {
+            max_token_len = t.len()
+        }
+    }
+    let bpe_ranks: Map<str, u64> = Map.new()
+    for i in 0..merges.len() {
+        let m: str = merges[i]
+        let pos: u64 = try { m.find_from(" ", 1u64)? } catch { NotFound => continue }
+        let first: view str = m[0..pos]
+        let second: view str = m[pos + 1u64..]
+        let key: str = "${first} ${second}"
+        if !bpe_ranks.contains(key) {
+            bpe_ranks.insert(key, i)
+        }
+    }
+    let attrs: Vec<u32> = Vec.with_capacity(n_tokens)
+    for i in 0..n_tokens {
+        let attr: u32 = attr_from_type(token_types[i])
+        if is_eog_text(tokens[i]) {
+            attr = attr | ATTR_CONTROL
+        }
+        attrs.push(attr)
+    }
+    let special_ids: Vec<u64> = []
+    for i in 0..n_tokens {
+        let attr: u32 = attrs[i]
+        if (attr & (ATTR_CONTROL | ATTR_USER_DEFINED | ATTR_UNKNOWN)) != 0u32 {
+            special_ids.push(i)
+        }
+    }
+    special_ids.sort_by({ (a: u64, b: u64) -> Ordering => {
+        let la: u64 = tokens[a].len()
+        let lb: u64 = tokens[b].len()
+        lb.cmp(la)
+    } })
+    let min_score_normal: f32 = std.f32.MAX
+    let any_normal: bool = false
+    for i in 0..n_tokens {
+        if token_types[i] == TOKEN_TYPE_NORMAL {
+            let sc: f32 = if i < scores.len() { scores[i] } else { 0.0f32 }
+            if sc < min_score_normal {
+                min_score_normal = sc
+            }
+            any_normal = true
+        }
+    }
+    if !any_normal {
+        min_score_normal = 0.0f32
+    }
+    let byte_ids: [u64; 256] = [std.u64.MAX; 256]
+    for b in 0..256u64 {
+        let text: str = byte_token_text(model, b.to_u8())
+        match token_to_id.lookup(text) {
+            .Some(id) => byte_ids[b] = id,
+            .None => {},
+        }
+    }
+    // Defaults by tokenizer family, then metadata overrides (llama.cpp load()).
+    let add_bos: bool = if model == "llama" { true } else if model == "t5" { false } else { false }
+    let add_eos: bool = if model == "llama" { false } else if model == "t5" { true } else { false }
+    let add_space_prefix: bool = if model == "llama" { true } else { false }
+    let escape_whitespaces: bool = if model == "gpt2" { false } else { true }
+    let clean_spaces: bool = if model == "gpt2" { true } else { false }
+    let add_bos_final: bool = match gguf.get_bool(buf, "tokenizer.ggml.add_bos_token") {
+        .Some(v) => v,
+        .None => add_bos,
+    }
+    let add_eos_final: bool = match gguf.get_bool(buf, "tokenizer.ggml.add_eos_token") {
+        .Some(v) => v,
+        .None => add_eos,
+    }
+    let add_space_final: bool = match gguf.get_bool(buf, "tokenizer.ggml.add_space_prefix") {
+        .Some(v) => v,
+        .None => add_space_prefix,
+    }
+    let remove_ws_final: bool = match gguf.get_bool(buf, "tokenizer.ggml.remove_extra_whitespaces") {
+        .Some(v) => v,
+        .None => false,
+    }
+    Vocab {
+        model,
+        pre: meta.tokenizer_pre,
+        tokens,
+        scores,
+        token_types,
+        attrs,
+        merges,
+        token_to_id,
+        bpe_ranks,
+        special_ids,
+        byte_ids,
+        max_token_len,
+        min_score_normal,
+        bos_id: meta.bos_id,
+        eos_id: meta.eos_id,
+        unk_id: meta.unk_id,
+        pad_id: meta.pad_id,
+        sep_id: meta.sep_id,
+        mask_id: meta.mask_id,
+        add_bos: add_bos_final,
+        add_eos: add_eos_final,
+        add_space_prefix: add_space_final,
+        remove_extra_whitespaces: remove_ws_final,
+        escape_whitespaces,
+        clean_spaces,
+        precompiled_charsmap: charsmap,
+    }
+}
+
+/// Load a vocabulary from a GGUF file (tokenizer metadata only or full model).
+pub fn load_vocab_with(path: str) -> Vocab needs { std.sys.Fs } fails { qmd.error.Error } {
+    let data: Vec<u8> = try { std.sys.Fs.read(path)? } catch {
+        std.sys.IoError { .. } => fail qmd.error.Error.Io("cannot read tokenizer file: ${path}"),
+    }
+    let info: gguf.Info = gguf.inspect(data, data.len())
+    if !info.is_ok() {
+        fail qmd.error.Error.Model("invalid GGUF tokenizer file: ${path}")
+    }
+    load_vocab(data, info)?
+}
+
+/// Partition `text` into raw fragments and special-token fragments.
+pub fn partition_special(text: str, v: Vocab, parse_special: bool) -> Vec<Fragment> {
+    let out: Vec<Fragment> = []
+    let n: u64 = text.len()
+    let pos: u64 = 0u64
+    let raw_start: u64 = 0u64
+    while pos < n {
+        let matched: bool = for si in 0..v.special_ids.len() {
+            let id: u64 = v.special_ids[si]
+            let attr: u32 = token_attr(v, id)
+            if !parse_special && (attr & (ATTR_CONTROL | ATTR_UNKNOWN)) != 0u32 {
+                continue
+            }
+            let tok_text: str = v.tokens[id]
+            let tl: u64 = tok_text.len()
+            if tl == 0u64 || pos + tl > n || !text.is_char_boundary(pos + tl) {
+                continue
+            }
+            let sub: view str = text[pos..pos + tl]
+            if sub == tok_text {
+                if pos > raw_start {
+                    out.push(Fragment.Raw { start: raw_start, len: pos - raw_start })
+                }
+                out.push(Fragment.Token { id })
+                pos += tl
+                raw_start = pos
+                break true
+            }
+        } else {
+            false
+        }
+        if !matched {
+            let step: u64 = utf8_len(text.byte(pos))
+            pos += step
+        }
+    }
+    if raw_start < n {
+        out.push(Fragment.Raw { start: raw_start, len: n - raw_start })
+    }
+    out
+}
+
+/// Tokenize `text` with the model's tokenizer family.
+pub fn tokenize(v: Vocab, text: str, opts: TokenizeOptions) -> Vec<u64> {
+    if v.model == "llama" {
+        qmd.tokenizer.spm.tokenize(v, text, opts)
+    } else if v.model == "t5" {
+        qmd.tokenizer.ugm.tokenize(v, text, opts)
+    } else if v.model == "gpt2" {
+        qmd.tokenizer.bpe.tokenize(v, text, opts)
+    } else {
+        []
+    }
+}
+
+/// Count tokens the way qmd's `Tokenizer` trait does (`add_special=false, parse_special=true`).
+pub fn count_tokens(v: Vocab, text: str) -> u64 {
+    tokenize(v, text, TokenizeOptions.no_bos()).len()
+}
+
+/// Tokenizer adapter implementing `qmd.chunk.Tokenizer`.
+pub struct Tokenizer {
+    pub vocab: Vocab,
+}
+
+pub fn Tokenizer.new(move vocab: Vocab) -> Tokenizer {
+    Tokenizer { vocab }
+}
+
+impl qmd.chunk.Tokenizer for Tokenizer {
+    fn count_tokens(tok: Tokenizer, text: str) -> u64 fails { qmd.error.Error } {
+        count_tokens(tok.vocab, text)
+    }
+}
+
+/// Raw bytes of one token piece, with optional leading-space stripping.
+pub fn token_to_piece_bytes_lstrip(v: Vocab, id: u64, special: bool, lstrip: u64) -> Vec<u8> {
+    if id >= v.tokens.len() {
+        return []
+    }
+    let attr: u32 = token_attr(v, id)
+    if !special && (attr & (ATTR_UNKNOWN | ATTR_CONTROL)) != 0u32 {
+        return []
+    }
+    let text: str = v.tokens[id]
+    let out: Vec<u8> = []
+    if v.model == "gpt2" {
+        if (attr & (ATTR_UNKNOWN | ATTR_CONTROL | ATTR_USER_DEFINED)) != 0u32 {
+            out.push_bytes(text)
+        } else if (attr & ATTR_NORMAL) != 0u32 {
+            if v.escape_whitespaces {
+                let s: str = unescape_whitespace(text)
+                out.push_bytes(s)
+            } else {
+                out.push_bytes(gpt2_decode_text(text))
+            }
+        } else if (attr & ATTR_BYTE) != 0u32 {
+            match token_to_byte(v, id) {
+                .Some(b) => out.push(b),
+                .None => {},
+            }
+        }
+    } else {
+        if (attr & (ATTR_UNKNOWN | ATTR_CONTROL | ATTR_USER_DEFINED)) != 0u32 {
+            out.push_bytes(text)
+        } else if (attr & ATTR_NORMAL) != 0u32 {
+            let s: str = unescape_whitespace(text)
+            out.push_bytes(s)
+        } else if (attr & ATTR_BYTE) != 0u32 {
+            match token_to_byte(v, id) {
+                .Some(b) => out.push(b),
+                .None => {},
+            }
+        }
+    }
+    if lstrip > 0u64 {
+        let skip: u64 = 0u64
+        while skip < lstrip && skip < out.len() && out[skip] == 0x20u8 {
+            skip += 1u64
+        }
+        if skip > 0u64 {
+            let trimmed: Vec<u8> = Vec.with_capacity(out.len() - skip)
+            for i in skip..out.len() {
+                trimmed.push(out[i])
+            }
+            return trimmed
+        }
+    }
+    out
+}
+
+/// Raw bytes of one token piece.
+pub fn token_to_piece_bytes(v: Vocab, id: u64, special: bool) -> Vec<u8> {
+    token_to_piece_bytes_lstrip(v, id, special, 0u64)
+}
+
+/// Lossy UTF-8 string of one token piece.
+pub fn token_to_piece(v: Vocab, id: u64, special: bool) -> str {
+    let b: Vec<u8> = token_to_piece_bytes(v, id, special)
+    std.text.from_utf8_lossy(b)
+}
+
+priv fn clean_spaces_bytes(bytes: Vec<u8>) -> Vec<u8> {
+    let n: u64 = bytes.len()
+    if n == 0u64 {
+        return []
+    }
+    // Pass 1: remove space before ? ! . ,
+    let p1: Vec<u8> = Vec.with_capacity(n)
+    p1.push(bytes[0])
+    for i in 1..n {
+        let x: u8 = bytes[i]
+        if bytes[i - 1u64] == 0x20u8 && (x == 0x3Fu8 || x == 0x21u8 || x == 0x2Eu8 || x == 0x2Cu8) {
+            // skip previous space
+            let last: u64 = p1.len() - 1u64
+            p1.truncate(last)
+        }
+        p1.push(x)
+    }
+    // Pass 2: strip single apostrophe between spaces
+    let p2: Vec<u8> = Vec.with_capacity(p1.len())
+    let i: u64 = 0u64
+    while i < p1.len() {
+        let x: u8 = p1[i]
+        if x == 0x27u8 && i > 0u64 && i + 1u64 < p1.len() && p1[i - 1u64] == 0x20u8 && p1[i + 1u64] == 0x20u8 {
+            // remove prev space and next space
+            let last: u64 = p2.len() - 1u64
+            p2.truncate(last)
+            p2.push(x)
+            i += 2u64
+            continue
+        }
+        p2.push(x)
+        i += 1u64
+    }
+    // Pass 3: apostrophe contractions
+    let p3: Vec<u8> = Vec.with_capacity(p2.len())
+    let j: u64 = 0u64
+    while j < p2.len() {
+        let x: u8 = p2[j]
+        if x == 0x27u8 && j > 0u64 && p2[j - 1u64] == 0x20u8 && j + 1u64 < p2.len() {
+            let x1: u8 = p2[j + 1u64]
+            let remove_space: bool = false
+            if x1 == 0x73u8 || x1 == 0x6Du8 {
+                remove_space = true
+            } else if j + 2u64 < p2.len() {
+                let x2: u8 = p2[j + 2u64]
+                if (x1 == 0x72u8 && x2 == 0x65u8) || (x1 == 0x76u8 && x2 == 0x65u8) {
+                    remove_space = true
+                }
+            }
+            if remove_space {
+                let last: u64 = p3.len() - 1u64
+                p3.truncate(last)
+            }
+        }
+        p3.push(x)
+        j += 1u64
+    }
+    p3
+}
+
+/// Detokenize token IDs into raw bytes (llama.cpp `detokenize`).
+pub fn detokenize_bytes(v: Vocab, ids: [u64], opts: DetokenizeOptions) -> Vec<u8> {
+    let n: u64 = ids.len()
+    if n == 0u64 {
+        return []
+    }
+    let remove_space: bool = v.add_space_prefix
+    let start: u64 = 0u64
+    let end: u64 = n
+    if opts.remove_special && v.add_bos {
+        if v.bos_id is .Some(bos) {
+            if ids[0] == bos {
+                remove_space = false
+                start = 1u64
+            }
+        }
+    }
+    if opts.remove_special && v.add_eos {
+        if v.eos_id is .Some(eos) {
+            if end > start && ids[end - 1u64] == eos {
+                end -= 1u64
+            }
+        }
+    }
+    let out: Vec<u8> = []
+    for i in start..end {
+        let lstrip: u64 = if remove_space { 1u64 } else { 0u64 }
+        let piece: Vec<u8> = token_to_piece_bytes_lstrip(v, ids[i], opts.unparse_special, lstrip)
+        out.push_bytes(piece)
+        remove_space = false
+    }
+    if v.clean_spaces {
+        clean_spaces_bytes(out)
+    } else {
+        out
+    }
+}
+
+/// Detokenize token IDs into a lossy UTF-8 string.
+pub fn detokenize(v: Vocab, ids: [u64], opts: DetokenizeOptions) -> str {
+    let b: Vec<u8> = detokenize_bytes(v, ids, opts)
+    std.text.from_utf8_lossy(b)
+}

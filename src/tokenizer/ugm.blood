@@ -1,0 +1,380 @@
+namespace qmd.tokenizer.ugm
+
+// SentencePiece unigram Viterbi tokenizer (`t5` model), ported from
+// llama.cpp `llm_tokenizer_ugm_session`, including the XCDA precompiled
+// charsmap normalizer and user-defined token prefix matching.
+
+@derive(Copy)
+struct BestTok {
+    token_id: u64
+    input_offset: u64
+    score_sum: f64
+}
+
+@derive(Copy)
+enum NormPiece {
+    Input { start: u64, len: u64 }
+    Repl { start: u64, len: u64 }
+    Fffd
+}
+
+@derive(Copy)
+struct NormResult {
+    piece: NormPiece
+    consumed: u64
+}
+
+struct Charsmap {
+    xcda: Vec<u32>
+    replacements: Vec<u8>
+}
+
+priv fn parse_charsmap(bytes: [u8]) -> Charsmap {
+    if bytes.len() < 4u64 {
+        return Charsmap { xcda: [], replacements: [] }
+    }
+    let blob_size: u64 = qmd.dequant.read_u32_le(bytes, 0u64).to_u64()
+    if blob_size % 4u64 != 0u64 || 4u64 + blob_size > bytes.len() {
+        return Charsmap { xcda: [], replacements: [] }
+    }
+    let count: u64 = blob_size / 4u64
+    let xcda: Vec<u32> = Vec.with_capacity(count)
+    for i in 0..count {
+        xcda.push(qmd.dequant.read_u32_le(bytes, 4u64 + i * 4u64))
+    }
+    let repl_start: u64 = 4u64 + blob_size
+    let replacements: Vec<u8> = Vec.with_capacity(bytes.len() - repl_start)
+    for i in repl_start..bytes.len() {
+        replacements.push(bytes[i])
+    }
+    Charsmap { xcda, replacements }
+}
+
+priv fn xcda_node(cm: Charsmap, index: u64) -> Option<u32> {
+    if index >= cm.xcda.len() {
+        return .None
+    }
+    .Some(cm.xcda[index])
+}
+
+priv fn xcda_base(cm: Charsmap, index: u64) -> Option<u32> {
+    let .Some(packed) = xcda_node(cm, index) else { return .None }
+    let shift: u32 = (packed & 512u32) >> 6u32
+    .Some((packed >> 10u32) << shift)
+}
+
+priv fn xcda_lcheck(cm: Charsmap, index: u64) -> Option<u32> {
+    let .Some(packed) = xcda_node(cm, index) else { return .None }
+    .Some(packed & 0x800000FFu32)
+}
+
+priv fn xcda_leaf(cm: Charsmap, index: u64) -> Option<bool> {
+    let .Some(packed) = xcda_node(cm, index) else { return .None }
+    .Some(((packed >> 8u32) & 1u32) == 1u32)
+}
+
+priv fn xcda_value(cm: Charsmap, index: u64) -> Option<u32> {
+    let .Some(packed) = xcda_node(cm, index) else { return .None }
+    .Some(packed & 0x7FFFFFFFu32)
+}
+
+priv fn valid_utf8_len(bytes: [u8], at: u64) -> u64 {
+    let b: u8 = bytes[at]
+    if b < 0x80u8 {
+        return 1u64
+    }
+    let need: u64 = if b >= 0xC2u8 && b <= 0xDFu8 { 2u64 }
+        else if b >= 0xE0u8 && b <= 0xEFu8 { 3u64 }
+        else if b >= 0xF0u8 && b <= 0xF4u8 { 4u64 }
+        else { 0u64 }
+    if need == 0u64 || at + need > bytes.len() {
+        return 0u64
+    }
+    for i in 1..need {
+        if (bytes[at + i] & 0xC0u8) != 0x80u8 {
+            return 0u64
+        }
+    }
+    need
+}
+
+priv fn longest_user_defined(v: qmd.tokenizer.Vocab, input: str, offset: u64) -> u64 {
+    let max_len: u64 = std.num.min(v.max_token_len, input.len() - offset)
+    let len: u64 = max_len
+    while len > 0u64 {
+        if input.is_char_boundary(offset + len) {
+            let s: view str = input[offset..offset + len]
+            match v.token_to_id.lookup(s) {
+                .Some(id) => {
+                    if qmd.tokenizer.is_user_defined(v, id) {
+                        return len
+                    }
+                },
+                .None => {},
+            }
+        }
+        len -= 1u64
+    }
+    0u64
+}
+
+priv fn normalize_prefix(v: qmd.tokenizer.Vocab, cm: Charsmap, input: str, offset: u64) -> NormResult {
+    if offset >= input.len() {
+        return NormResult { piece: NormPiece.Input { start: offset, len: 0u64 }, consumed: 0u64 }
+    }
+    let ud_len: u64 = longest_user_defined(v, input, offset)
+    if ud_len > 0u64 {
+        return NormResult { piece: NormPiece.Input { start: offset, len: ud_len }, consumed: ud_len }
+    }
+    let longest_prefix_length: u64 = 0u64
+    let longest_prefix_offset: u64 = 0u64
+    if cm.xcda.len() > 0u64 {
+        match xcda_base(cm, 0u64) {
+            .Some(base0) => {
+                let node_index: u32 = base0
+                let prefix_offset: u64 = offset
+                while prefix_offset < input.len() {
+                    let c: u8 = input.byte(prefix_offset)
+                    if c == 0u8 {
+                        break
+                    }
+                    node_index = node_index ^ c.to_u32()
+                    let .Some(lc) = xcda_lcheck(cm, node_index.to_u64()) else { break }
+                    if lc != c.to_u32() {
+                        break
+                    }
+                    let .Some(is_leaf) = xcda_leaf(cm, node_index.to_u64()) else { break }
+                    let .Some(base) = xcda_base(cm, node_index.to_u64()) else { break }
+                    node_index = node_index ^ base
+                    if is_leaf {
+                        longest_prefix_length = prefix_offset - offset + 1u64
+                        if xcda_value(cm, node_index.to_u64()) is .Some(val) {
+                            longest_prefix_offset = val.to_u64()
+                        }
+                    }
+                    prefix_offset += 1u64
+                }
+            },
+            .None => {},
+        }
+    }
+    if longest_prefix_length > 0u64 {
+        if longest_prefix_offset < cm.replacements.len() {
+            let repl_len: u64 = 0u64
+            while longest_prefix_offset + repl_len < cm.replacements.len() && cm.replacements[longest_prefix_offset + repl_len] != 0u8 {
+                repl_len += 1u64
+            }
+            return NormResult {
+                piece: NormPiece.Repl { start: longest_prefix_offset, len: repl_len },
+                consumed: longest_prefix_length,
+            }
+        }
+    }
+    let bytes: [u8] = input
+    let n: u64 = valid_utf8_len(bytes, offset)
+    if n > 0u64 {
+        return NormResult { piece: NormPiece.Input { start: offset, len: n }, consumed: n }
+    }
+    NormResult { piece: NormPiece.Fffd, consumed: 1u64 }
+}
+
+priv fn append_space_bytes(mut out: Vec<u8>, v: qmd.tokenizer.Vocab) {
+    if v.escape_whitespaces {
+        out.push(0xE2u8)
+        out.push(0x96u8)
+        out.push(0x81u8)
+    } else {
+        out.push(0x20u8)
+    }
+}
+
+priv fn normalize(v: qmd.tokenizer.Vocab, cm: Charsmap, input: str) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity(input.len() * 3u64 + 3u64)
+    let shall_prepend_space: bool = v.add_space_prefix
+    let shall_merge_spaces: bool = v.remove_extra_whitespaces
+    let is_space_prepended: bool = false
+    let processing_non_ws: bool = false
+    let input_offset: u64 = 0u64
+    while input_offset < input.len() {
+        let res: NormResult = normalize_prefix(v, cm, input, input_offset)
+        match res.piece {
+            NormPiece.Input { start, len } => {
+                for i in 0..len {
+                    let c: u8 = input.byte(start + i)
+                    if c != 0x20u8 {
+                        if !processing_non_ws {
+                            processing_non_ws = true
+                            if (shall_prepend_space && !is_space_prepended) || shall_merge_spaces {
+                                append_space_bytes(mut out, v)
+                                is_space_prepended = true
+                            }
+                        }
+                        out.push(c)
+                    } else {
+                        if processing_non_ws {
+                            processing_non_ws = false
+                        }
+                        if !shall_merge_spaces {
+                            append_space_bytes(mut out, v)
+                        }
+                    }
+                }
+            },
+            NormPiece.Repl { start, len } => {
+                for i in 0..len {
+                    let c: u8 = cm.replacements[start + i]
+                    if c != 0x20u8 {
+                        if !processing_non_ws {
+                            processing_non_ws = true
+                            if (shall_prepend_space && !is_space_prepended) || shall_merge_spaces {
+                                append_space_bytes(mut out, v)
+                                is_space_prepended = true
+                            }
+                        }
+                        out.push(c)
+                    } else {
+                        if processing_non_ws {
+                            processing_non_ws = false
+                        }
+                        if !shall_merge_spaces {
+                            append_space_bytes(mut out, v)
+                        }
+                    }
+                }
+            },
+            NormPiece.Fffd => {
+                if !processing_non_ws {
+                    processing_non_ws = true
+                    if (shall_prepend_space && !is_space_prepended) || shall_merge_spaces {
+                        append_space_bytes(mut out, v)
+                        is_space_prepended = true
+                    }
+                }
+                out.push(0xEFu8)
+                out.push(0xBFu8)
+                out.push(0xBDu8)
+            },
+        }
+        input_offset += res.consumed
+    }
+    out
+}
+
+priv fn is_boundary(norm: [u8], at: u64) -> bool {
+    if at >= norm.len() {
+        return true
+    }
+    (norm[at] & 0xC0u8) != 0x80u8
+}
+
+priv fn tokenize_session(v: qmd.tokenizer.Vocab, cm: Charsmap, text: str, mut output: Vec<u64>) {
+    let norm: Vec<u8> = normalize(v, cm, text)
+    let input_len: u64 = norm.len()
+    if input_len == 0u64 {
+        return
+    }
+    let unk_id: u64 = v.unk_id ?? 0u64
+    let unknown_score: f64 = v.min_score_normal.to_f64() - 10.0f64
+    let results: Vec<BestTok> = Vec.with_capacity(input_len + 1u64)
+    for _ in 0..input_len + 1u64 {
+        results.push(BestTok { token_id: unk_id, input_offset: 0u64, score_sum: -1.0e300f64 })
+    }
+    results[0] = BestTok { token_id: unk_id, input_offset: 0u64, score_sum: 0.0f64 }
+    let input_offset: u64 = 0u64
+    while input_offset < input_len {
+        let n_utf8: u64 = std.num.min(qmd.tokenizer.utf8_len(norm[input_offset]), input_len - input_offset)
+        let single_found: bool = false
+        let current_best: BestTok = results[input_offset]
+        let max_len: u64 = std.num.min(v.max_token_len, input_len - input_offset)
+        for len in 1..=max_len {
+            let prefix_end: u64 = input_offset + len
+            if !is_boundary(norm, prefix_end) {
+                continue
+            }
+            let prefix: str = std.text.from_utf8_slice(norm[input_offset..prefix_end]) ?? ""
+            match v.token_to_id.lookup(prefix) {
+                .Some(id) => {
+                    if qmd.tokenizer.is_normal(v, id) || qmd.tokenizer.is_user_defined(v, id) || qmd.tokenizer.is_unused(v, id) {
+                        if len == n_utf8 {
+                            single_found = true
+                        }
+                        let token_score: f64 = if qmd.tokenizer.is_user_defined(v, id) {
+                            0.0f64
+                        } else if id < v.scores.len() {
+                            v.scores[id].to_f64()
+                        } else {
+                            0.0f64
+                        }
+                        let challenger: f64 = current_best.score_sum + token_score
+                        if challenger > results[prefix_end].score_sum {
+                            results[prefix_end] = BestTok { token_id: id, input_offset, score_sum: challenger }
+                        }
+                    }
+                },
+                .None => {},
+            }
+        }
+        if !single_found {
+            let challenger: f64 = current_best.score_sum + unknown_score
+            let prefix_end: u64 = input_offset + n_utf8
+            if challenger > results[prefix_end].score_sum {
+                results[prefix_end] = BestTok { token_id: unk_id, input_offset, score_sum: challenger }
+            }
+        }
+        input_offset += n_utf8
+    }
+    let output_size: u64 = output.len()
+    let is_prev_unknown: bool = false
+    let pos: u64 = input_len
+    loop {
+        let tok: BestTok = results[pos]
+        let is_unknown: bool = tok.token_id == unk_id
+        if !(is_prev_unknown && is_unknown) {
+            output.push(tok.token_id)
+        }
+        if tok.input_offset == 0u64 {
+            break
+        }
+        is_prev_unknown = is_unknown
+        pos = tok.input_offset
+    }
+    // reverse output[output_size..]
+    let lo: u64 = output_size
+    let hi: u64 = output.len()
+    while lo + 1u64 < hi {
+        hi -= 1u64
+        let tmp: u64 = output[lo]
+        output[lo] = output[hi]
+        output[hi] = tmp
+        lo += 1u64
+    }
+}
+
+/// Tokenize `text` with the UGM unigram Viterbi algorithm.
+pub fn tokenize(v: qmd.tokenizer.Vocab, text: str, opts: qmd.tokenizer.TokenizeOptions) -> Vec<u64> {
+    let cm: Charsmap = parse_charsmap(v.precompiled_charsmap)
+    let fragments: Vec<qmd.tokenizer.Fragment> = qmd.tokenizer.partition_special(text, v, opts.parse_special)
+    let output: Vec<u64> = []
+    if opts.add_special && v.add_bos {
+        if v.bos_id is .Some(bos) {
+            output.push(bos)
+        }
+    }
+    for frag in fragments {
+        match frag {
+            qmd.tokenizer.Fragment.Raw { start, len } => {
+                let raw: view str = text[start..start + len]
+                tokenize_session(v, cm, raw, mut output)
+            },
+            qmd.tokenizer.Fragment.Token { id } => {
+                output.push(id)
+            },
+        }
+    }
+    if opts.add_special && v.add_eos {
+        if v.eos_id is .Some(eos) {
+            output.push(eos)
+        }
+    }
+    output
+}

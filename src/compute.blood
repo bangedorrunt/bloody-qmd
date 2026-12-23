@@ -1,0 +1,435 @@
+namespace qmd.compute
+
+// Pure f32 compute primitives for the GGUF inference graphs: SIMD dot and
+// matvec/matmul (f32 and quantized weights), RMSNorm/LayerNorm, GELU/SiLU/
+// SwiGLU, softmax, NEOX RoPE, GQA attention with causal/SWA masks, mean
+// pooling, and the BERT cls head. Layouts follow llama.cpp: a weight tensor
+// with GGUF dims `[in, out]` is row-major with `out` rows of `in` elements.
+
+/// Dot product of two f32 slices, using `f32x8` lanes with a scalar tail.
+pub fn dot_f32(a: [f32], b: [f32]) -> f32 {
+    let n: u64 = if a.len() < b.len() { a.len() } else { b.len() }
+    let acc: simd<f32, 8> = std.simd.f32x8.splat(0.0f32)
+    let i: u64 = 0u64
+    while i + 8u64 <= n {
+        let va: simd<f32, 8> = std.simd.f32x8.load_slice(a, i)
+        let vb: simd<f32, 8> = std.simd.f32x8.load_slice(b, i)
+        acc = std.simd.f32x8.fma(va, vb, acc)
+        i += 8u64
+    }
+    let sum: f32 = std.simd.f32x8.reduce_add(acc)
+    while i < n {
+        sum += a[i] * b[i]
+        i += 1u64
+    }
+    sum
+}
+
+/// Scalar dot product (reference for property tests).
+pub fn dot_f32_naive(a: [f32], b: [f32]) -> f32 {
+    let n: u64 = if a.len() < b.len() { a.len() } else { b.len() }
+    let sum: f32 = 0.0f32
+    for i in 0..n {
+        sum += a[i] * b[i]
+    }
+    sum
+}
+
+/// Matrix-vector product `out = w * x` for row-major `w` of shape `[out_dim, in_dim]`.
+pub fn matvec_f32(w: [f32], x: [f32], mut out: [f32]) -> bool {
+    let in_dim: u64 = x.len()
+    if in_dim == 0u64 || out.len() == 0u64 {
+        return false
+    }
+    if w.len() < out.len() * in_dim {
+        return false
+    }
+    for r in 0..out.len() {
+        let row: [f32] = w[r * in_dim..r * in_dim + in_dim]
+        out[r] = dot_f32(row, x)
+    }
+    true
+}
+
+/// Matrix-matrix product `out = w * x` for `x` of shape `[batch, in_dim]` and
+/// `out` of shape `[batch, out_dim]`.
+pub fn matmul_f32(w: [f32], x: [f32], mut out: [f32], in_dim: u64, out_dim: u64, batch: u64) -> bool {
+    if in_dim == 0u64 || out_dim == 0u64 || batch == 0u64 {
+        return false
+    }
+    if x.len() < batch * in_dim || out.len() < batch * out_dim || w.len() < out_dim * in_dim {
+        return false
+    }
+    for b in 0..batch {
+        let xb: [f32] = x[b * in_dim..b * in_dim + in_dim]
+        if !matvec_f32(w, xb, mut out[b * out_dim..b * out_dim + out_dim]) {
+            return false
+        }
+    }
+    true
+}
+
+/// Quantized matrix-vector product `out = dequant(w) * x` for a GGUF tensor of
+/// shape `[in_dim, out_dim]` stored as `out_dim` rows of `in_dim` elements.
+/// `in_dim` must be a multiple of the type's block size.
+pub fn matvec_quant(ggml_type: u32, w_bytes: [u8], in_dim: u64, out_dim: u64, x: [f32], mut out: [f32]) -> bool {
+    let .Some(be) = qmd.dequant.block_elements(ggml_type) else { return false }
+    let .Some(bb) = qmd.dequant.block_bytes(ggml_type) else { return false }
+    if in_dim == 0u64 || out_dim == 0u64 || in_dim % be != 0u64 {
+        return false
+    }
+    if x.len() < in_dim || out.len() < out_dim {
+        return false
+    }
+    let n_blocks: u64 = in_dim / be
+    let row_bytes: u64 = n_blocks * bb
+    if w_bytes.len() < out_dim * row_bytes {
+        return false
+    }
+    let scratch: Vec<f32> = Vec.with_capacity(in_dim)
+    for _ in 0..in_dim {
+        scratch.push(0.0f32)
+    }
+    let scratch_slice: [f32] = scratch.slice_mut(0u64, in_dim)
+    for r in 0..out_dim {
+        let row_at: u64 = r * row_bytes
+        let row: [u8] = w_bytes[row_at..row_at + row_bytes]
+        if !qmd.dequant.dequant_row(ggml_type, row, in_dim, mut scratch_slice) {
+            return false
+        }
+        out[r] = dot_f32(scratch_slice, x)
+    }
+    true
+}
+
+/// Quantized matrix-matrix product over `batch` input vectors.
+pub fn matmul_quant(ggml_type: u32, w_bytes: [u8], in_dim: u64, out_dim: u64, x: [f32], mut out: [f32], batch: u64) -> bool {
+    if in_dim == 0u64 || out_dim == 0u64 || batch == 0u64 {
+        return false
+    }
+    if x.len() < batch * in_dim || out.len() < batch * out_dim {
+        return false
+    }
+    for b in 0..batch {
+        let xb: [f32] = x[b * in_dim..b * in_dim + in_dim]
+        if !matvec_quant(ggml_type, w_bytes, in_dim, out_dim, xb, mut out[b * out_dim..b * out_dim + out_dim]) {
+            return false
+        }
+    }
+    true
+}
+
+/// RMSNorm: `out[i] = x[i] * weight[i] / sqrt(mean(x^2) + eps)`.
+pub fn rms_norm(x: [f32], weight: [f32], eps: f32, mut out: [f32]) -> bool {
+    let n: u64 = x.len()
+    if n == 0u64 || weight.len() < n || out.len() < n {
+        return false
+    }
+    let sum_sq: f32 = dot_f32(x, x)
+    let mean_sq: f32 = sum_sq / n.to_f32()
+    let scale: f32 = 1.0f32 / std.f32.sqrt(mean_sq + eps)
+    for i in 0..n {
+        out[i] = x[i] * scale * weight[i]
+    }
+    true
+}
+
+/// LayerNorm with weight and bias: `out[i] = ((x[i] - mean) / sqrt(var + eps)) * weight[i] + bias[i]`.
+pub fn layer_norm(x: [f32], weight: [f32], bias: [f32], eps: f32, mut out: [f32]) -> bool {
+    let n: u64 = x.len()
+    if n == 0u64 || weight.len() < n || bias.len() < n || out.len() < n {
+        return false
+    }
+    let mean: f32 = 0.0f32
+    for i in 0..n {
+        mean += x[i]
+    }
+    mean = mean / n.to_f32()
+    let var: f32 = 0.0f32
+    for i in 0..n {
+        let d: f32 = x[i] - mean
+        var += d * d
+    }
+    var = var / n.to_f32()
+    let scale: f32 = 1.0f32 / std.f32.sqrt(var + eps)
+    for i in 0..n {
+        out[i] = (x[i] - mean) * scale * weight[i] + bias[i]
+    }
+    true
+}
+
+/// Logistic sigmoid.
+pub fn sigmoid(x: f32) -> f32 {
+    1.0f32 / (1.0f32 + std.f32.exp(-x))
+}
+
+/// GELU with the tanh approximation used by llama.cpp (`LLM_FFN_GELU`).
+pub fn gelu_tanh(x: f32) -> f32 {
+    let k: f32 = 0.7978845608028654f32
+    let inner: f32 = k * (x + 0.044715f32 * x * x * x)
+    0.5f32 * x * (1.0f32 + std.f32.tanh(inner))
+}
+
+/// SiLU / Swish: `x * sigmoid(x)`.
+pub fn silu(x: f32) -> f32 {
+    x * sigmoid(x)
+}
+
+/// SwiGLU: `out[i] = silu(gate[i]) * up[i]`.
+pub fn swiglu(gate: [f32], up: [f32], mut out: [f32]) -> bool {
+    let n: u64 = gate.len()
+    if up.len() < n || out.len() < n {
+        return false
+    }
+    for i in 0..n {
+        out[i] = silu(gate[i]) * up[i]
+    }
+    true
+}
+
+/// In-place numerically stable softmax.
+pub fn softmax_in_place(mut x: [f32]) -> bool {
+    let n: u64 = x.len()
+    if n == 0u64 {
+        return false
+    }
+    let max_v: f32 = x[0]
+    for i in 1..n {
+        if x[i] > max_v {
+            max_v = x[i]
+        }
+    }
+    let sum: f32 = 0.0f32
+    for i in 0..n {
+        let e: f32 = std.f32.exp(x[i] - max_v)
+        x[i] = e
+        sum += e
+    }
+    if sum == 0.0f32 {
+        return false
+    }
+    for i in 0..n {
+        x[i] = x[i] / sum
+    }
+    true
+}
+
+/// Apply NEOX RoPE to one token's `[n_heads, head_dim]` vector at position `pos`.
+pub fn rope_neox_at(mut x: [f32], pos: u64, n_heads: u64, head_dim: u64, base: f32) -> bool {
+    if head_dim == 0u64 || head_dim % 2u64 != 0u64 || x.len() < n_heads * head_dim {
+        return false
+    }
+    let half: u64 = head_dim / 2u64
+    let theta_scale: f32 = std.f32.pow(base, -2.0f32 / head_dim.to_f32())
+    for h in 0..n_heads {
+        let off: u64 = h * head_dim
+        let theta: f32 = pos.to_f32()
+        for i in 0..half {
+            let (sin_t, cos_t) = std.f32.sin_cos(theta)
+            let x0: f32 = x[off + i]
+            let x1: f32 = x[off + i + half]
+            x[off + i] = x0 * cos_t - x1 * sin_t
+            x[off + i + half] = x0 * sin_t + x1 * cos_t
+            theta *= theta_scale
+        }
+    }
+    true
+}
+
+/// Apply NEOX RoPE to a sequence `[seq_len, n_heads, head_dim]` starting at `start_pos`.
+pub fn rope_neox_seq(mut x: [f32], seq_len: u64, n_heads: u64, head_dim: u64, base: f32, start_pos: u64) -> bool {
+    if seq_len == 0u64 || head_dim == 0u64 || head_dim % 2u64 != 0u64 || x.len() < seq_len * n_heads * head_dim {
+        return false
+    }
+    for t in 0..seq_len {
+        let off: u64 = t * n_heads * head_dim
+        if !rope_neox_at(mut x[off..off + n_heads * head_dim], start_pos + t, n_heads, head_dim, base) {
+            return false
+        }
+    }
+    true
+}
+
+/// Sliding-window attention mask kind, matching llama.cpp's `llama_swa_type`.
+@derive(Copy, Eq, Show)
+pub enum SwaType {
+    None,
+    Standard,
+    Symmetric,
+    Chunked,
+}
+
+/// Attention mask parameters.
+@derive(Copy, Eq, Show)
+pub struct AttentionMask {
+    pub causal: bool
+    pub swa: SwaType
+    pub window: u64
+}
+
+/// Whether key position `p0` is visible from query position `p1`.
+pub fn mask_allows(mask: AttentionMask, p0: u64, p1: u64) -> bool {
+    if mask.causal && p0 > p1 {
+        return false
+    }
+    match mask.swa {
+        SwaType.None => true,
+        SwaType.Standard => {
+            if p1 >= p0 && p1 - p0 >= mask.window {
+                return false
+            }
+            true
+        },
+        SwaType.Symmetric => {
+            let half: u64 = mask.window / 2u64
+            if p1 >= p0 {
+                p1 - p0 <= half
+            } else {
+                p0 - p1 <= half
+            }
+        },
+        SwaType.Chunked => {
+            if mask.window == 0u64 {
+                return true
+            }
+            let chunk_start: u64 = (p1 / mask.window) * mask.window
+            p0 >= chunk_start
+        },
+    }
+}
+
+/// GQA attention over `q` `[seq, n_heads, head_dim]`, `k`/`v` `[seq, n_kv_heads, head_dim]`,
+/// writing `out` `[seq, n_heads, head_dim]`. `scale` is applied to each score.
+pub fn attention(
+    q: [f32],
+    k: [f32],
+    v: [f32],
+    seq_len: u64,
+    n_heads: u64,
+    n_kv_heads: u64,
+    head_dim: u64,
+    scale: f32,
+    mask: AttentionMask,
+    mut out: [f32],
+) -> bool {
+    if seq_len == 0u64 || n_heads == 0u64 || n_kv_heads == 0u64 || head_dim == 0u64 {
+        return false
+    }
+    if n_heads % n_kv_heads != 0u64 {
+        return false
+    }
+    let q_len: u64 = seq_len * n_heads * head_dim
+    let kv_len: u64 = seq_len * n_kv_heads * head_dim
+    if q.len() < q_len || k.len() < kv_len || v.len() < kv_len || out.len() < q_len {
+        return false
+    }
+    let group: u64 = n_heads / n_kv_heads
+    let scores: Vec<f32> = Vec.with_capacity(seq_len)
+    for _ in 0..seq_len {
+        scores.push(0.0f32)
+    }
+    for i in 0..seq_len {
+        for h in 0..n_heads {
+            let kv_h: u64 = h / group
+            let q_off: u64 = (i * n_heads + h) * head_dim
+            let qv: [f32] = q[q_off..q_off + head_dim]
+            let max_score: f32 = -std.f32.INFINITY
+            let any: bool = false
+            for j in 0..seq_len {
+                if !mask_allows(mask, j, i) {
+                    scores[j] = -std.f32.INFINITY
+                    continue
+                }
+                let k_off: u64 = (j * n_kv_heads + kv_h) * head_dim
+                let kv: [f32] = k[k_off..k_off + head_dim]
+                let s: f32 = dot_f32(qv, kv) * scale
+                scores[j] = s
+                if s > max_score {
+                    max_score = s
+                }
+                any = true
+            }
+            let o_off: u64 = q_off
+            for d in 0..head_dim {
+                out[o_off + d] = 0.0f32
+            }
+            if !any {
+                continue
+            }
+            let sum: f32 = 0.0f32
+            for j in 0..seq_len {
+                if scores[j] == -std.f32.INFINITY {
+                    scores[j] = 0.0f32
+                } else {
+                    let e: f32 = std.f32.exp(scores[j] - max_score)
+                    scores[j] = e
+                    sum += e
+                }
+            }
+            if sum == 0.0f32 {
+                continue
+            }
+            for j in 0..seq_len {
+                let w: f32 = scores[j] / sum
+                if w == 0.0f32 {
+                    continue
+                }
+                let v_off: u64 = (j * n_kv_heads + kv_h) * head_dim
+                for d in 0..head_dim {
+                    out[o_off + d] += w * v[v_off + d]
+                }
+            }
+        }
+    }
+    true
+}
+
+/// Mean pool over `seq_len` rows of `hidden` `[seq_len, dim]`.
+pub fn mean_pool(hidden: [f32], seq_len: u64, dim: u64, mut out: [f32]) -> bool {
+    if seq_len == 0u64 || dim == 0u64 || hidden.len() < seq_len * dim || out.len() < dim {
+        return false
+    }
+    for d in 0..dim {
+        out[d] = 0.0f32
+    }
+    for t in 0..seq_len {
+        let off: u64 = t * dim
+        for d in 0..dim {
+            out[d] += hidden[off + d]
+        }
+    }
+    let inv: f32 = 1.0f32 / seq_len.to_f32()
+    for d in 0..dim {
+        out[d] = out[d] * inv
+    }
+    true
+}
+
+/// BERT cls head: take row 0 of `hidden` `[seq, dim]`, apply `cls_w` `[dim, dim]`
+/// + `cls_b`, `tanh`, then dot with `out_w` `[dim]` + `out_b[0]` -> logit.
+pub fn cls_head(
+    hidden: [f32],
+    dim: u64,
+    cls_w: [f32],
+    cls_b: [f32],
+    out_w: [f32],
+    out_b: [f32],
+) -> Option<f32> {
+    if dim == 0u64 || hidden.len() < dim || cls_w.len() < dim * dim || cls_b.len() < dim || out_w.len() < dim || out_b.len() < 1u64 {
+        return .None
+    }
+    let h0: [f32] = hidden[0..dim]
+    let mid: Vec<f32> = Vec.with_capacity(dim)
+    for _ in 0..dim {
+        mid.push(0.0f32)
+    }
+    let mid_slice: [f32] = mid.slice_mut(0u64, dim)
+    if !matvec_f32(cls_w, h0, mut mid_slice) {
+        return .None
+    }
+    for i in 0..dim {
+        mid[i] = std.f32.tanh(mid[i] + cls_b[i])
+    }
+    let logit: f32 = dot_f32(out_w, mid) + out_b[0]
+    .Some(logit)
+}

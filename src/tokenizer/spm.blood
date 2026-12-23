@@ -1,0 +1,218 @@
+namespace qmd.tokenizer.spm
+
+// SentencePiece-style merge tokenizer (`llama` model), ported from
+// llama.cpp `llm_tokenizer_spm_session`: split into UTF-8 chars, seed all
+// adjacent bigrams present in the vocab, repeatedly merge the highest-scoring
+// bigram, then resegment each symbol (direct token, else byte fallback).
+
+@derive(Copy)
+struct Symbol {
+    start: u64
+    n: u64
+    prev: i64
+    next: i64
+}
+
+@derive(Copy)
+struct Bigram {
+    left: i64
+    right: i64
+    score: f32
+    size: u64
+}
+
+priv fn better(a: Bigram, b: Bigram) -> bool {
+    a.score > b.score || (a.score == b.score && a.left < b.left)
+}
+
+priv fn heap_push(mut h: Vec<Bigram>, move x: Bigram) {
+    h.push(move x)
+    let i: u64 = h.len() - 1u64
+    while i > 0u64 {
+        let parent: u64 = (i - 1u64) / 2u64
+        if better(h[i], h[parent]) {
+            let tmp: Bigram = h[i]
+            h[i] = h[parent]
+            h[parent] = tmp
+            i = parent
+        } else {
+            break
+        }
+    }
+}
+
+priv fn heap_pop(mut h: Vec<Bigram>) -> Option<Bigram> {
+    if h.len() == 0u64 {
+        return .None
+    }
+    let top: Bigram = h[0]
+    let last: Bigram = h.pop() ?? top
+    if h.len() > 0u64 {
+        h[0] = last
+        let i: u64 = 0u64
+        loop {
+            let l: u64 = i * 2u64 + 1u64
+            let r: u64 = l + 1u64
+            let best: u64 = i
+            if l < h.len() && better(h[l], h[best]) {
+                best = l
+            }
+            if r < h.len() && better(h[r], h[best]) {
+                best = r
+            }
+            if best == i {
+                break
+            }
+            let tmp: Bigram = h[i]
+            h[i] = h[best]
+            h[best] = tmp
+            i = best
+        }
+    }
+    .Some(top)
+}
+
+priv fn try_add_bigram(
+    v: qmd.tokenizer.Vocab,
+    text: str,
+    symbols: [Symbol],
+    mut heap: Vec<Bigram>,
+    mut rev_merge: Map<str, (i64, i64)>,
+    left: i64,
+    right: i64,
+) {
+    if left < 0i64 || right < 0i64 {
+        return
+    }
+    let li: u64 = left.to_u64()
+    let ri: u64 = right.to_u64()
+    let total: u64 = symbols[li].n + symbols[ri].n
+    let start: u64 = symbols[li].start
+    let s: view str = text[start..start + total]
+    match v.token_to_id.lookup(s) {
+        .Some(id) => {
+            let score: f32 = if id < v.scores.len() { v.scores[id] } else { 0.0f32 }
+            heap_push(mut heap, Bigram { left, right, score, size: total })
+            rev_merge.insert("${s}", (left, right))
+        },
+        .None => {},
+    }
+}
+
+priv fn resegment(
+    v: qmd.tokenizer.Vocab,
+    text: str,
+    symbols: [Symbol],
+    rev_merge: Map<str, (i64, i64)>,
+    idx: i64,
+    mut output: Vec<u64>,
+) {
+    if idx < 0i64 {
+        return
+    }
+    let sym: Symbol = symbols[idx.to_u64()]
+    if sym.n == 0u64 {
+        return
+    }
+    let s: view str = text[sym.start..sym.start + sym.n]
+    match v.token_to_id.lookup(s) {
+        .Some(id) => {
+            output.push(id)
+            return
+        },
+        .None => {},
+    }
+    match rev_merge.lookup(s) {
+        .Some(pair) => {
+            let (l, r) = pair
+            resegment(v, text, symbols, rev_merge, l, mut output)
+            resegment(v, text, symbols, rev_merge, r, mut output)
+            return
+        },
+        .None => {},
+    }
+    for j in 0..sym.n {
+        let b: u8 = text.byte(sym.start + j)
+        match qmd.tokenizer.byte_to_token(v, b) {
+            .Some(id) => output.push(id),
+            .None => {},
+        }
+    }
+}
+
+priv fn tokenize_session(v: qmd.tokenizer.Vocab, text: str, mut output: Vec<u64>) {
+    let symbols: Vec<Symbol> = Vec.with_capacity(text.len())
+    let offs: u64 = 0u64
+    let index: i64 = 0i64
+    while offs < text.len() {
+        let len: u64 = std.num.min(qmd.tokenizer.utf8_len(text.byte(offs)), text.len() - offs)
+        let next: i64 = if offs + len == text.len() { -1i64 } else { index + 1i64 }
+        symbols.push(Symbol { start: offs, n: len, prev: index - 1i64, next })
+        offs += len
+        index += 1i64
+    }
+    let heap: Vec<Bigram> = []
+    let rev_merge: Map<str, (i64, i64)> = Map.new()
+    for i in 1..symbols.len() {
+        try_add_bigram(v, text, symbols, mut heap, mut rev_merge, i.to_i64() - 1i64, i.to_i64())
+    }
+    while heap.len() > 0u64 {
+        let .Some(bigram) = heap_pop(mut heap) else { break }
+        if bigram.left < 0i64 || bigram.right < 0i64 {
+            continue
+        }
+        let li: u64 = bigram.left.to_u64()
+        let ri: u64 = bigram.right.to_u64()
+        let left_sym: Symbol = symbols[li]
+        let right_sym: Symbol = symbols[ri]
+        if left_sym.n == 0u64 || right_sym.n == 0u64 || left_sym.n + right_sym.n != bigram.size {
+            continue
+        }
+        symbols[li].n = left_sym.n + right_sym.n
+        symbols[ri].n = 0u64
+        symbols[li].next = right_sym.next
+        if right_sym.next >= 0i64 {
+            symbols[right_sym.next.to_u64()].prev = bigram.left
+        }
+        try_add_bigram(v, text, symbols, mut heap, mut rev_merge, left_sym.prev, bigram.left)
+        try_add_bigram(v, text, symbols, mut heap, mut rev_merge, bigram.left, symbols[li].next)
+    }
+    let i: i64 = 0i64
+    while i != -1i64 {
+        resegment(v, text, symbols, rev_merge, i, mut output)
+        i = symbols[i.to_u64()].next
+    }
+}
+
+/// Tokenize `text` with the SPM merge algorithm.
+pub fn tokenize(v: qmd.tokenizer.Vocab, text: str, opts: qmd.tokenizer.TokenizeOptions) -> Vec<u64> {
+    let fragments: Vec<qmd.tokenizer.Fragment> = qmd.tokenizer.partition_special(text, v, opts.parse_special)
+    let output: Vec<u64> = []
+    let is_prev_special: bool = true
+    if opts.add_special && v.add_bos {
+        if v.bos_id is .Some(bos) {
+            output.push(bos)
+        }
+    }
+    for frag in fragments {
+        match frag {
+            qmd.tokenizer.Fragment.Raw { start, len } => {
+                let raw: str = "${text[start..start + len]}"
+                let escaped: str = qmd.tokenizer.escape_whitespace(raw)
+                let full: str = if v.add_space_prefix && is_prev_special { "▁${escaped}" } else { escaped }
+                tokenize_session(v, full, mut output)
+                is_prev_special = false
+            },
+            qmd.tokenizer.Fragment.Token { id } => {
+                output.push(id)
+                is_prev_special = true
+            },
+        }
+    }
+    if opts.add_special && v.add_eos {
+        if v.eos_id is .Some(eos) {
+            output.push(eos)
+        }
+    }
+    output
+}

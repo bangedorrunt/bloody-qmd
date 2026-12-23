@@ -1,0 +1,198 @@
+namespace qmd.tokenizer_tests
+
+priv fn read_ids(c: std.json.Cursor) -> Vec<u64> fails { std.json.Bad } {
+    let out: Vec<u64> = []
+    let it: std.json.Cursor = c
+    loop {
+        let next: Option<std.json.Cursor> = it.next_elem()?
+        match next {
+            .Some(e) => out.push(e.as_u64()?),
+            .None => break,
+        }
+    }
+    out
+}
+
+priv fn load_fixture_vocab(name: str) -> qmd.tokenizer.Vocab needs { std.sys.Fs } fails { std.sys.IoError, std.compress.deflate.Error, qmd.error.Error } {
+    let zpath: str = "fixtures/tokenizers/${name}-tokenizer.gguf.z"
+    let z: Vec<u8> = std.sys.Fs.read(zpath)?
+    let opts = std.compress.deflate.Options {
+        max_out: 16u64 * 1024u64 * 1024u64,
+        max_blocks: std.compress.deflate.DEFAULT_MAX_BLOCKS,
+        size_hint: 7_000_000u64,
+    }
+    let data: Vec<u8> = std.compress.deflate.inflate_zlib(z, opts)?
+    let info: gguf.Info = gguf.inspect(data, data.len())
+    assert info.is_ok()
+    qmd.tokenizer.load_vocab(data, info)?
+}
+
+priv fn check_model(name: str) needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed, std.json.Bad, std.compress.deflate.Error, qmd.error.Error } {
+    let vocab: qmd.tokenizer.Vocab = load_fixture_vocab(name)?
+    let jpath: str = "fixtures/tokenizers/${name}.json"
+    let text: str = std.sys.Fs.read_text(jpath)?
+    let bytes: [u8] = text
+    let root: std.json.Cursor = std.json.Cursor.new(bytes)
+    let cases: std.json.Cursor = root.field("cases")?
+    let it: std.json.Cursor = cases
+    let count: u64 = 0u64
+    loop {
+        let next: Option<std.json.Cursor> = it.next_elem()?
+        match next {
+            .Some(c) => {
+                let input: str = c.field("text")?.as_str()?
+                let want_default: Vec<u64> = read_ids(c.field("default")?)?
+                let want_no_bos: Vec<u64> = read_ids(c.field("no_bos")?)?
+                let want_no_parse: Vec<u64> = read_ids(c.field("no_parse")?)?
+                let got_default: Vec<u64> = qmd.tokenizer.tokenize(vocab, input, qmd.tokenizer.TokenizeOptions.default())
+                assert got_default == want_default
+                let got_no_bos: Vec<u64> = qmd.tokenizer.tokenize(vocab, input, qmd.tokenizer.TokenizeOptions.no_bos())
+                assert got_no_bos == want_no_bos
+                let got_no_parse: Vec<u64> = qmd.tokenizer.tokenize(vocab, input, qmd.tokenizer.TokenizeOptions.no_parse())
+                assert got_no_parse == want_no_parse
+                count += 1u64
+            },
+            .None => break,
+        }
+    }
+    assert count == 47u64
+}
+
+test "tokenizer: embeddinggemma SPM parity on fixture corpus" {
+    provide { std.sys.SystemFs } {
+        check_model("embeddinggemma")?
+    }
+}
+
+test "tokenizer: bge-reranker UGM parity on fixture corpus" {
+    provide { std.sys.SystemFs } {
+        check_model("bge-reranker")?
+    }
+}
+
+test "tokenizer: qwen3 BPE parity on fixture corpus" {
+    provide { std.sys.SystemFs } {
+        check_model("qwen3")?
+    }
+}
+
+test "tokenizer: gpt2 byte map roundtrip" {
+    for b in 0..256u64 {
+        let cp: u32 = qmd.tokenizer.gpt2_byte_to_codepoint(b.to_u8())
+        let back = qmd.tokenizer.gpt2_codepoint_to_byte(cp) ?? 255u8
+        assert back == b.to_u8()
+    }
+    assert qmd.tokenizer.gpt2_encode_byte(0x20u8) == "Ġ"
+    assert qmd.tokenizer.gpt2_encode_byte(0x0Au8) == "Ċ"
+    assert qmd.tokenizer.gpt2_encode_byte(0x41u8) == "A"
+}
+
+test "tokenizer: partition_special and byte tokens" {
+    provide { std.sys.SystemFs } {
+        let v: qmd.tokenizer.Vocab = load_fixture_vocab("embeddinggemma")?
+        let frags = qmd.tokenizer.partition_special("<bos>Hello<eos>", v, true)
+        assert frags.len() == 3u64
+        assert frags[0] == qmd.tokenizer.Fragment.Token { id: 2u64 }
+        assert frags[1] == qmd.tokenizer.Fragment.Raw { start: 5u64, len: 5u64 }
+        assert frags[2] == qmd.tokenizer.Fragment.Token { id: 1u64 }
+        let raw_only = qmd.tokenizer.partition_special("<bos>Hello<eos>", v, false)
+        assert raw_only.len() == 1u64
+        assert raw_only[0] == qmd.tokenizer.Fragment.Raw { start: 0u64, len: 15u64 }
+        for b in 0..256u64 {
+            let id = qmd.tokenizer.byte_to_token(v, b.to_u8()) ?? std.u64.MAX
+            assert id != std.u64.MAX
+            let back = qmd.tokenizer.token_to_byte(v, id) ?? 255u8
+            assert back == b.to_u8()
+        }
+    }
+}
+
+test "tokenizer: detokenize roundtrip on normal text" {
+    provide { std.sys.SystemFs } {
+        let e: qmd.tokenizer.Vocab = load_fixture_vocab("embeddinggemma")?
+        let ids_e = qmd.tokenizer.tokenize(e, "Hello world!", qmd.tokenizer.TokenizeOptions.default())
+        assert qmd.tokenizer.detokenize(e, ids_e, qmd.tokenizer.DetokenizeOptions.default()) == "Hello world!"
+        let b: qmd.tokenizer.Vocab = load_fixture_vocab("bge-reranker")?
+        let ids_b = qmd.tokenizer.tokenize(b, "Hello world!", qmd.tokenizer.TokenizeOptions.default())
+        assert qmd.tokenizer.detokenize(b, ids_b, qmd.tokenizer.DetokenizeOptions.default()) == " Hello world!"
+        let ids_b2 = qmd.tokenizer.tokenize(b, "Hello world!", qmd.tokenizer.TokenizeOptions.no_bos())
+        assert qmd.tokenizer.detokenize(b, ids_b2, qmd.tokenizer.DetokenizeOptions.default()) == "Hello world!"
+        let q: qmd.tokenizer.Vocab = load_fixture_vocab("qwen3")?
+        let ids_q = qmd.tokenizer.tokenize(q, "Hello world!", qmd.tokenizer.TokenizeOptions.default())
+        assert qmd.tokenizer.detokenize(q, ids_q, qmd.tokenizer.DetokenizeOptions.default()) == "Hello world!"
+        let ids_q2 = qmd.tokenizer.tokenize(q, "fn main() { println!(\"hello\"); }", qmd.tokenizer.TokenizeOptions.default())
+        assert qmd.tokenizer.detokenize(q, ids_q2, qmd.tokenizer.DetokenizeOptions.default()) == "fn main() { println!(\"hello\"); }"
+    }
+}
+
+test "tokenizer: chunk Tokenizer trait counts without special tokens" {
+    provide { std.sys.SystemFs } {
+        let v: qmd.tokenizer.Vocab = load_fixture_vocab("embeddinggemma")?
+        let tok = qmd.tokenizer.Tokenizer.new(move v)
+        let n: u64 = qmd.chunk.Tokenizer.count_tokens(tok, "Hello world!")?
+        assert n == 3u64
+    }
+}
+
+test "tokenizer property: determinism and count consistency" {
+    provide { std.sys.SystemFs } {
+        let models: [str] = ["embeddinggemma", "bge-reranker", "qwen3"]
+        for m in 0..models.len() {
+            let v: qmd.tokenizer.Vocab = load_fixture_vocab(models[m])?
+            verify.property(seed: 131u64 + m, trials: 40) { mut t =>
+                let n: u64 = t.uint_span(0u64, 32u64)
+                let s: str = ""
+                for _ in 0..n {
+                    let pick: u64 = t.uint_span(0u64, 12u64)
+                    if pick == 0u64 { s.push("a") }
+                    else if pick == 1u64 { s.push("Z") }
+                    else if pick == 2u64 { s.push("7") }
+                    else if pick == 3u64 { s.push(" ") }
+                    else if pick == 4u64 { s.push(".") }
+                    else if pick == 5u64 { s.push(",") }
+                    else if pick == 6u64 { s.push("\n") }
+                    else if pick == 7u64 { s.push("é") }
+                    else if pick == 8u64 { s.push("α") }
+                    else if pick == 9u64 { s.push("中") }
+                    else if pick == 10u64 { s.push("🦀") }
+                    else if pick == 11u64 { s.push("!") }
+                    else { s.push("<") }
+                }
+                let ids1: Vec<u64> = qmd.tokenizer.tokenize(v, s, qmd.tokenizer.TokenizeOptions.no_bos())
+                let ids2: Vec<u64> = qmd.tokenizer.tokenize(v, s, qmd.tokenizer.TokenizeOptions.no_bos())
+                let cnt: u64 = qmd.tokenizer.count_tokens(v, s)
+                ids1 == ids2 && cnt == ids1.len()
+            }
+        }
+    }
+}
+
+test "tokenizer property: clean text roundtrip" {
+    provide { std.sys.SystemFs } {
+        let models: [str] = ["embeddinggemma", "bge-reranker", "qwen3"]
+        for m in 0..models.len() {
+            let v: qmd.tokenizer.Vocab = load_fixture_vocab(models[m])?
+            verify.property(seed: 141u64 + m, trials: 40) { mut t =>
+                let words: u64 = t.uint_span(1u64, 6u64)
+                let s: str = ""
+                for w in 0..words {
+                    if w > 0u64 { s.push(" ") }
+                    let len: u64 = t.uint_span(1u64, 6u64)
+                    for _ in 0..len {
+                        let pick: u64 = t.uint_span(0u64, 6u64)
+                        if pick == 0u64 { s.push("a") }
+                        else if pick == 1u64 { s.push("Z") }
+                        else if pick == 2u64 { s.push("7") }
+                        else if pick == 3u64 { s.push("é") }
+                        else if pick == 4u64 { s.push("α") }
+                        else if pick == 5u64 { s.push("中") }
+                        else { s.push("b") }
+                    }
+                }
+                let ids: Vec<u64> = qmd.tokenizer.tokenize(v, s, qmd.tokenizer.TokenizeOptions.no_bos())
+                let det: str = qmd.tokenizer.detokenize(v, ids, qmd.tokenizer.DetokenizeOptions.default())
+                det == s
+            }
+        }
+    }
+}

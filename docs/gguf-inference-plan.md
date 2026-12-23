@@ -1,8 +1,45 @@
 # Pure-Blood GGUF inference plan
 
-Status: Phase 0 feasibility study (2026-12-23). This document covers the three
-GGUF models qmd v1.3.0 uses and the path to running them in pure Blood: no
-Rust, no C, no FFI, no llama.cpp.
+Status: Phase 0 feasibility study (2026-12-23); Phase 3a engine core
+implemented (2026-12-23). This document covers the three GGUF models qmd
+v1.3.0 uses and the path to running them in pure Blood: no Rust, no C, no FFI,
+no llama.cpp.
+
+## Phase 3a implementation status
+
+The engine core is implemented and tested in pure Blood:
+
+- **Loader** (`src/gguf_loader.blood`): `ModelMeta`, `Header`, `ModelFile`,
+  `parse_meta`, `parse_tensors`, KV array readers, `header_from_buf`,
+  `load_header_with` (growing 16 MiB prefix), `load_with` (whole file),
+  `find_tensor`, `tensor_data`, `read_tensor_with`, and
+  `read_tensor_rows_with`. `pkg/gguf` is now a package dependency.
+- **Dequant** (`src/dequant.blood`): F32, F16, Q4_0, Q4_1, Q5_0, Q5_1, Q8_0,
+  Q8_1, Q4_K, Q6_K block and row dequantization. `fixtures/dequant.json` has
+  46 reference cases (real model blocks plus synthetic edge cases); parity is
+  within 1e-5.
+- **Compute** (`src/compute.blood`, `src/compute_par.blood`): `f32x8` dot,
+  f32/quant matvec and matmul, RMSNorm/LayerNorm, GELU/SiLU/SwiGLU, softmax,
+  NEOX RoPE, GQA attention with causal/SWA masks, mean pooling, BERT cls head,
+  sigmoid, and row-parallel quantized matvec/matmul over
+  `std.tasks.par_for_chunks_mut`.
+- **Tokenizers** (`src/tokenizer.blood`, `src/tokenizer/{spm,ugm,bpe}.blood`):
+  GGUF vocab loading, token attributes with llama.cpp's EOG CONTROL override,
+  special-token partitioning, SPM merge (EmbeddingGemma), UGM Viterbi +
+  charsmap (BGE reranker), BPE qwen2 (Qwen3), GPT-2 byte map, detokenization,
+  and the `qmd.chunk.Tokenizer` adapter. `fixtures/tokenizers/` holds
+  tokenizer-only GGUFs and 47 corpus cases × 3 modes for all three models,
+  generated with `llama-tokenize`; parity is exact.
+- **Tests and benchmarks**: 276 tests pass (`blood check`, `blood test`,
+  `blood lint`, `blood build` green). `blood bench` runs the `-O3`
+  microbenchmarks; `src/bench_par_tests.blood` is the threading benchmark.
+  Property tests cover block layout vs `pkg/gguf.block_layout`, random block
+  dequantization/concatenation, dot/matmul vs naive, quant matvec vs
+  dequantized naive, attention-mask invariants, softmax, RoPE norm, and
+  tokenizer determinism/roundtrip.
+
+Remaining phases: embedding graph (3b), BERT rerank graph (3c), Qwen3
+generation graph + KV cache + sampler (3d), and engine/CLI/MCP integration.
 
 ## 1. What `pkg/gguf` gives us
 
@@ -270,6 +307,8 @@ From llama.cpp `src/models/qwen3.cpp`:
 Measured on Mikasa (Apple M4 Max, 36 GB, Blood 0.0.19, single thread) with
 `std.simd.f32x8` and dequantize-to-f32-scratch + SIMD dot:
 
+Phase 0 probe (200k reps / 200 matvecs):
+
 | Kernel | Time | Throughput |
 | --- | ---: | ---: |
 | f32 dot, 768 elements, scalar | 70.4 ms / 200k reps | 4.365 GFLOP/s |
@@ -277,6 +316,22 @@ Measured on Mikasa (Apple M4 Max, 36 GB, Blood 0.0.19, single thread) with
 | Q8_0 dequant + dot, 768×768 matvec × 200 | 13.3 ms | 17.760 GFLOP/s |
 | Q4_K dequant + dot, 768×768 matvec × 200 | 16.5 ms | 14.330 GFLOP/s |
 | Q6_K dequant + dot, 768×768 matvec × 200 | 22.6 ms | 10.420 GFLOP/s |
+
+Phase 3a `blood bench` (-O3, single thread, median ns/iter; 768×768 matvec):
+
+| Benchmark | Median ns/iter | Throughput |
+| --- | ---: | ---: |
+| `bench_dot_f32` (768 elements) | 53.7–59.6 | 25.8–28.6 GFLOP/s |
+| `bench_matvec_f32` | 42,942–50,202 | 23.5–27.5 GFLOP/s |
+| `bench_matvec_q8_0` | 82,467–86,536 | 13.6–14.3 GFLOP/s |
+| `bench_matvec_q4_k` | 106,256–117,811 | 10.0–11.1 GFLOP/s |
+| `bench_matvec_q6_k` | 122,063–126,904 | 9.3–9.7 GFLOP/s |
+| `bench_matmul_q8_0` (batch 8) | 685,542–756,875 | 12.5–13.8 GFLOP/s |
+
+The threading benchmark (`src/bench_par_tests.blood`, `std.tasks.PoolTasks`)
+shows ~3–4× speedup on 768×768 Q8_0 matvec (release test harness; `blood
+bench` does not provide `std.tasks.Tasks`). The single-thread Q8_0 gate
+(≥10 GFLOP/s) is met by `blood bench`.
 
 Rough single-thread estimates (ignoring norms/attention overhead):
 
@@ -327,12 +382,12 @@ Optimizations to try after correctness:
 
 ### 3.7 Phased plan
 
-1. **Phase 1 — engine core**: GGUF loader (header prefix + tensor spans +
-   `read_exact_at`), dequant F32/F16/Q8_0/Q4_K/Q6_K + fixtures, matmul/norm/
-   activation/RoPE/attention primitives, tokenizers SPM/UGM/BPE + fixtures,
-   microbenchmarks + threading benchmark. Gate: tokenizer parity on the
-   fixture corpus, dequant parity ≤ 1e-5, Q8_0 matmul ≥ 10 GFLOP/s
-   single-thread.
+1. **Phase 1 — engine core (done as Phase 3a)**: GGUF loader (header prefix +
+   tensor spans + `read_exact_at`), dequant F32/F16/Q8_0/Q4_K/Q6_K + fixtures,
+   matmul/norm/activation/RoPE/attention primitives, tokenizers SPM/UGM/BPE +
+   fixtures, microbenchmarks + threading benchmark. Gate: tokenizer parity on
+   the fixture corpus, dequant parity ≤ 1e-5, Q8_0 matmul ≥ 10 GFLOP/s
+   single-thread. All met; see the Phase 3a status section above.
 2. **Phase 2 — embedding**: EmbeddingGemma graph + mean pool + dense head;
    parity vs qmd embeddings (cosine > 0.999, dim 768); benchmark 512-token
    document.

@@ -20,6 +20,15 @@ Lock {
       path: "pkg/fuzzy"
     }
     LockedDep {
+      name: "gguf"
+      url: "https://github.com/anomalyco/blood.git"
+      version: "0.1.0"
+      ref: "refs/tags/v0.0.19"
+      commit: "2d107f137191b2c89b36998034017627a48fbf34"
+      hash: "blake3:ad16a6bc88ca7f396ef993355e8ee8d17a634dfdb8695bc2488ee7b269715192"
+      path: "pkg/gguf"
+    }
+    LockedDep {
       name: "http"
       url: "https://github.com/anomalyco/blood.git"
       version: "0.1.0"

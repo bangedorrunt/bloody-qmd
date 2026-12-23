@@ -1,0 +1,70 @@
+namespace qmd.compute_par
+
+/// Row-parallel quantized matvec: splits output rows into chunks and runs the
+/// dequant + SIMD dot per row on the task pool. Same contract as
+/// `qmd.compute.matvec_quant`.
+pub fn matvec_quant_par(
+    ggml_type: u32,
+    w_bytes: [u8],
+    in_dim: u64,
+    out_dim: u64,
+    x: [f32],
+    mut out: [f32],
+) -> bool needs { std.tasks.Tasks } {
+    let .Some(be) = qmd.dequant.block_elements(ggml_type) else { return false }
+    let .Some(bb) = qmd.dequant.block_bytes(ggml_type) else { return false }
+    if in_dim == 0u64 || out_dim == 0u64 || in_dim % be != 0u64 {
+        return false
+    }
+    if x.len() < in_dim || out.len() < out_dim {
+        return false
+    }
+    let n_blocks: u64 = in_dim / be
+    let row_bytes: u64 = n_blocks * bb
+    if w_bytes.len() < out_dim * row_bytes {
+        return false
+    }
+    let chunk: u64 = 16u64
+    std.tasks.par_for_chunks_mut(mut out[0..out_dim], chunk, |chunk_idx, mut rows| {
+        let scratch: Vec<f32> = Vec.with_capacity(in_dim)
+        for _ in 0..in_dim {
+            scratch.push(0.0f32)
+        }
+        let ss: [f32] = scratch.slice_mut(0u64, in_dim)
+        for i in 0..rows.len() {
+            let r: u64 = chunk_idx * chunk + i
+            let row: [u8] = w_bytes[r * row_bytes..r * row_bytes + row_bytes]
+            if qmd.dequant.dequant_row(ggml_type, row, in_dim, mut ss) {
+                rows[i] = qmd.compute.dot_f32(ss, x)
+            } else {
+                rows[i] = 0.0f32
+            }
+        }
+    })
+    true
+}
+
+/// Row-parallel quantized matmul over `batch` input vectors.
+pub fn matmul_quant_par(
+    ggml_type: u32,
+    w_bytes: [u8],
+    in_dim: u64,
+    out_dim: u64,
+    x: [f32],
+    mut out: [f32],
+    batch: u64,
+) -> bool needs { std.tasks.Tasks } {
+    if in_dim == 0u64 || out_dim == 0u64 || batch == 0u64 {
+        return false
+    }
+    if x.len() < batch * in_dim || out.len() < batch * out_dim {
+        return false
+    }
+    for b in 0..batch {
+        let xb: [f32] = x[b * in_dim..b * in_dim + in_dim]
+        if !matvec_quant_par(ggml_type, w_bytes, in_dim, out_dim, xb, mut out[b * out_dim..b * out_dim + out_dim]) {
+            return false
+        }
+    }
+    true
+}

@@ -1,0 +1,299 @@
+namespace qmd.compute_tests
+
+test "compute: dot_f32 matches naive" {
+    let a: Vec<f32> = []
+    let b: Vec<f32> = []
+    for i in 0..37u64 {
+        a.push((i.to_f32() * 0.25f32) - 3.0f32)
+        b.push((i.to_f32() * -0.125f32) + 1.5f32)
+    }
+    let got = qmd.compute.dot_f32(a, b)
+    let want = qmd.compute.dot_f32_naive(a, b)
+    assert std.f32.abs(got - want) < 1e-4f32
+}
+
+test "compute: matvec_f32 and matmul_f32" {
+    let w: [f32] = [1.0f32, 2.0f32, 3.0f32, 4.0f32, 5.0f32, 6.0f32]
+    let x: [f32] = [1.0f32, 0.5f32]
+    let out: Vec<f32> = [0.0f32, 0.0f32, 0.0f32]
+    let dst: [f32] = out.slice_mut(0u64, 3u64)
+    assert qmd.compute.matvec_f32(w, x, mut dst)
+    assert std.f32.abs(out[0] - 2.0f32) < 1e-5f32
+    assert std.f32.abs(out[1] - 5.0f32) < 1e-5f32
+    assert std.f32.abs(out[2] - 8.0f32) < 1e-5f32
+    let xb: [f32] = [1.0f32, 0.5f32, 2.0f32, 1.0f32]
+    let ob: Vec<f32> = [0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32]
+    let od: [f32] = ob.slice_mut(0u64, 6u64)
+    assert qmd.compute.matmul_f32(w, xb, mut od, 2u64, 3u64, 2u64)
+    assert std.f32.abs(ob[3] - 4.0f32) < 1e-5f32
+    assert std.f32.abs(ob[4] - 10.0f32) < 1e-5f32
+    assert std.f32.abs(ob[5] - 16.0f32) < 1e-5f32
+}
+
+test "compute: rms_norm and layer_norm" {
+    let x: [f32] = [1.0f32, 2.0f32, 3.0f32, 4.0f32]
+    let w: [f32] = [1.0f32, 1.0f32, 1.0f32, 1.0f32]
+    let out: Vec<f32> = [0.0f32, 0.0f32, 0.0f32, 0.0f32]
+    let dst: [f32] = out.slice_mut(0u64, 4u64)
+    assert qmd.compute.rms_norm(x, w, 1e-6f32, mut dst)
+    let rms: f32 = std.f32.sqrt((1.0f32 + 4.0f32 + 9.0f32 + 16.0f32) / 4.0f32)
+    assert std.f32.abs(out[0] - 1.0f32 / rms) < 1e-5f32
+    let b: [f32] = [0.0f32, 0.0f32, 0.0f32, 0.0f32]
+    let out2: Vec<f32> = [0.0f32, 0.0f32, 0.0f32, 0.0f32]
+    let dst2: [f32] = out2.slice_mut(0u64, 4u64)
+    assert qmd.compute.layer_norm(x, w, b, 1e-5f32, mut dst2)
+    assert std.f32.abs(out2[0] + out2[3]) < 1e-5f32
+    assert std.f32.abs(out2[0] - (-1.3416408f32)) < 1e-4f32
+}
+
+test "compute: activations and softmax" {
+    assert std.f32.abs(qmd.compute.sigmoid(0.0f32) - 0.5f32) < 1e-6f32
+    assert std.f32.abs(qmd.compute.silu(0.0f32)) < 1e-6f32
+    assert std.f32.abs(qmd.compute.gelu_tanh(0.0f32)) < 1e-6f32
+    assert std.f32.abs(qmd.compute.gelu_tanh(1.0f32) - 0.841192f32) < 1e-4f32
+    let g: [f32] = [1.0f32, -1.0f32]
+    let u: [f32] = [2.0f32, 3.0f32]
+    let out: Vec<f32> = [0.0f32, 0.0f32]
+    let dst: [f32] = out.slice_mut(0u64, 2u64)
+    assert qmd.compute.swiglu(g, u, mut dst)
+    assert std.f32.abs(out[0] - 2.0f32 * qmd.compute.silu(1.0f32)) < 1e-6f32
+    let s: Vec<f32> = [1.0f32, 2.0f32, 3.0f32]
+    let sd: [f32] = s.slice_mut(0u64, 3u64)
+    assert qmd.compute.softmax_in_place(mut sd)
+    assert std.f32.abs(s[0] + s[1] + s[2] - 1.0f32) < 1e-5f32
+    assert s[2] > s[1] && s[1] > s[0]
+}
+
+test "compute: rope_neox_at rotates pairs and preserves norm" {
+    let x: Vec<f32> = [1.0f32, 0.0f32, 0.0f32, 0.0f32]
+    let xs: [f32] = x.slice_mut(0u64, 4u64)
+    assert qmd.compute.rope_neox_at(mut xs, 1u64, 1u64, 4u64, 10000.0f32)
+    let n0: f32 = x[0] * x[0] + x[1] * x[1] + x[2] * x[2] + x[3] * x[3]
+    assert std.f32.abs(n0 - 1.0f32) < 1e-5f32
+    assert std.f32.abs(x[0] - std.f32.cos(1.0f32)) < 1e-5f32
+    assert std.f32.abs(x[2] - std.f32.sin(1.0f32)) < 1e-5f32
+}
+
+test "compute: attention causal and bidirectional masks" {
+    let q: [f32] = [1.0f32, 0.0f32, 1.0f32, 0.0f32]
+    let k: [f32] = [1.0f32, 0.0f32, 0.0f32, 1.0f32]
+    let v: [f32] = [1.0f32, 2.0f32, 3.0f32, 4.0f32]
+    let out: Vec<f32> = [0.0f32, 0.0f32, 0.0f32, 0.0f32]
+    let dst: [f32] = out.slice_mut(0u64, 4u64)
+    let causal = qmd.compute.AttentionMask { causal: true, swa: qmd.compute.SwaType.None, window: 0u64 }
+    assert qmd.compute.attention(q, k, v, 2u64, 1u64, 1u64, 2u64, 1.0f32, causal, mut dst)
+    assert std.f32.abs(out[0] - 1.0f32) < 1e-5f32
+    assert std.f32.abs(out[1] - 2.0f32) < 1e-5f32
+    let out2: Vec<f32> = [0.0f32, 0.0f32, 0.0f32, 0.0f32]
+    let dst2: [f32] = out2.slice_mut(0u64, 4u64)
+    let bidir = qmd.compute.AttentionMask { causal: false, swa: qmd.compute.SwaType.None, window: 0u64 }
+    assert qmd.compute.attention(q, k, v, 2u64, 1u64, 1u64, 2u64, 1.0f32, bidir, mut dst2)
+    assert out2[0] > 1.0f32 && out2[0] < 3.0f32
+}
+
+test "compute: mask_allows swa variants" {
+    let std_mask = qmd.compute.AttentionMask { causal: true, swa: qmd.compute.SwaType.Standard, window: 4u64 }
+    assert qmd.compute.mask_allows(std_mask, 0u64, 3u64)
+    assert !qmd.compute.mask_allows(std_mask, 0u64, 4u64)
+    assert !qmd.compute.mask_allows(std_mask, 5u64, 4u64)
+    let sym = qmd.compute.AttentionMask { causal: false, swa: qmd.compute.SwaType.Symmetric, window: 4u64 }
+    assert qmd.compute.mask_allows(sym, 0u64, 2u64)
+    assert !qmd.compute.mask_allows(sym, 0u64, 3u64)
+    assert qmd.compute.mask_allows(sym, 3u64, 1u64)
+    assert !qmd.compute.mask_allows(sym, 4u64, 1u64)
+}
+
+test "compute: mean_pool and cls_head" {
+    let h: [f32] = [1.0f32, 2.0f32, 3.0f32, 4.0f32]
+    let out: Vec<f32> = [0.0f32, 0.0f32]
+    let dst: [f32] = out.slice_mut(0u64, 2u64)
+    assert qmd.compute.mean_pool(h, 2u64, 2u64, mut dst)
+    assert out[0] == 2.0f32 && out[1] == 3.0f32
+    let cls_w: [f32] = [1.0f32, 0.0f32, 0.0f32, 1.0f32]
+    let cls_b: [f32] = [0.0f32, 0.0f32]
+    let out_w: [f32] = [1.0f32, 1.0f32]
+    let out_b: [f32] = [0.5f32]
+    let logit = qmd.compute.cls_head(h, 2u64, cls_w, cls_b, out_w, out_b) ?? 0.0f32
+    let want: f32 = std.f32.tanh(1.0f32) + std.f32.tanh(2.0f32) + 0.5f32
+    assert std.f32.abs(logit - want) < 1e-5f32
+}
+
+test "compute property: dot_f32 matches naive" {
+    verify.property(seed: 121, trials: 100) { mut t =>
+        let n: u64 = t.uint_span(0u64, 64u64)
+        let a: Vec<f32> = []
+        let b: Vec<f32> = []
+        for _ in 0..n {
+            let x: i64 = t.int_span(-1000i64, 1000i64)
+            let y: i64 = t.int_span(-1000i64, 1000i64)
+            a.push(x.to_f32() / 100.0f32)
+            b.push(y.to_f32() / 100.0f32)
+        }
+        let got: f32 = qmd.compute.dot_f32(a, b)
+        let want: f32 = qmd.compute.dot_f32_naive(a, b)
+        std.f32.abs(got - want) <= 1e-3f32 * (1.0f32 + std.f32.abs(want))
+    }
+}
+
+test "compute property: matmul_f32 matches naive" {
+    verify.property(seed: 122, trials: 60) { mut t =>
+        let in_dim: u64 = t.uint_span(1u64, 8u64)
+        let out_dim: u64 = t.uint_span(1u64, 8u64)
+        let batch: u64 = t.uint_span(1u64, 4u64)
+        let w: Vec<f32> = []
+        for _ in 0..(out_dim * in_dim) {
+            w.push((t.int_span(-200i64, 200i64)).to_f32() / 100.0f32)
+        }
+        let x: Vec<f32> = []
+        for _ in 0..(batch * in_dim) {
+            x.push((t.int_span(-200i64, 200i64)).to_f32() / 100.0f32)
+        }
+        let out: Vec<f32> = []
+        for _ in 0..(batch * out_dim) { out.push(0.0f32) }
+        let dst: [f32] = out.slice_mut(0u64, batch * out_dim)
+        let ok: bool = qmd.compute.matmul_f32(w, x, mut dst, in_dim, out_dim, batch)
+        let good: bool = ok
+        for b in 0..batch {
+            for o in 0..out_dim {
+                let want: f32 = 0.0f32
+                for k in 0..in_dim {
+                    want += w[o * in_dim + k] * x[b * in_dim + k]
+                }
+                if std.f32.abs(out[b * out_dim + o] - want) > 1e-4f32 * (1.0f32 + std.f32.abs(want)) {
+                    good = false
+                }
+            }
+        }
+        good
+    }
+}
+
+test "compute property: matvec_quant matches dequantized naive dot" {
+    verify.property(seed: 123, trials: 50) { mut t =>
+        let types: [u32] = [2u32, 3u32, 6u32, 7u32, 8u32, 9u32, 12u32, 14u32]
+        let ty: u32 = types[t.uint_span(0u64, 7u64)]
+        let be: u64 = qmd.dequant.block_elements(ty) ?? 0u64
+        let bb: u64 = qmd.dequant.block_bytes(ty) ?? 0u64
+        let n_blocks: u64 = t.uint_span(1u64, 2u64)
+        let in_dim: u64 = n_blocks * be
+        let out_dim: u64 = t.uint_span(1u64, 3u64)
+        let row_bytes: u64 = n_blocks * bb
+        let total: u64 = out_dim * row_bytes
+        let raw: Vec<u8> = t.bytes(total)
+        let w: Vec<u8> = []
+        for i in 0..total {
+            if i < raw.len() { w.push(raw[i]) } else { w.push(0u8) }
+        }
+        for r in 0..out_dim {
+            for b in 0..n_blocks {
+                let off: u64 = r * row_bytes + b * bb
+                let block: Vec<u8> = []
+                for j in 0..bb { block.push(w[off + j]) }
+                qmd.dequant_tests.mask_finite(ty, mut block)
+                for j in 0..bb { w[off + j] = block[j] }
+            }
+        }
+        let x: Vec<f32> = []
+        for _ in 0..in_dim {
+            x.push((t.int_span(-200i64, 200i64)).to_f32() / 100.0f32)
+        }
+        let out: Vec<f32> = []
+        for _ in 0..out_dim { out.push(0.0f32) }
+        let dst: [f32] = out.slice_mut(0u64, out_dim)
+        let ok: bool = qmd.compute.matvec_quant(ty, w, in_dim, out_dim, x, mut dst)
+        let good: bool = ok
+        for r in 0..out_dim {
+            let row: [u8] = w[r * row_bytes..r * row_bytes + row_bytes]
+            let deq = qmd.dequant.dequantize(ty, row, in_dim)
+            let .Some(drow) = deq else { return false }
+            let want: f32 = 0.0f32
+            for k in 0..in_dim { want += drow[k] * x[k] }
+            if std.f32.abs(out[r] - want) > 1e-3f32 * (1.0f32 + std.f32.abs(want)) {
+                good = false
+            }
+        }
+        good
+    }
+}
+
+test "compute property: attention mask invariants" {
+    verify.property(seed: 124, trials: 150) { mut t =>
+        let causal: bool = t.bool()
+        let swa_pick: u64 = t.uint_span(0u64, 3u64)
+        let swa: qmd.compute.SwaType = if swa_pick == 0u64 {
+            qmd.compute.SwaType.None
+        } else if swa_pick == 1u64 {
+            qmd.compute.SwaType.Standard
+        } else if swa_pick == 2u64 {
+            qmd.compute.SwaType.Symmetric
+        } else {
+            qmd.compute.SwaType.Chunked
+        }
+        let window: u64 = t.uint_span(0u64, 8u64)
+        let p0: u64 = t.uint_span(0u64, 12u64)
+        let p1: u64 = t.uint_span(0u64, 12u64)
+        let mask = qmd.compute.AttentionMask { causal, swa, window }
+        let got: bool = qmd.compute.mask_allows(mask, p0, p1)
+        let want: bool = if causal && p0 > p1 {
+            false
+        } else {
+            match swa {
+                qmd.compute.SwaType.None => true,
+                qmd.compute.SwaType.Standard => !(p1 >= p0 && p1 - p0 >= window),
+                qmd.compute.SwaType.Symmetric => if p1 >= p0 { p1 - p0 <= window / 2u64 } else { p0 - p1 <= window / 2u64 },
+                qmd.compute.SwaType.Chunked => if window == 0u64 { true } else { p0 >= (p1 / window) * window },
+            }
+        }
+        got == want
+    }
+}
+
+test "compute property: softmax normalizes finite vectors" {
+    verify.property(seed: 125, trials: 80) { mut t =>
+        let n: u64 = t.uint_span(1u64, 16u64)
+        let x: Vec<f32> = []
+        for _ in 0..n {
+            x.push((t.int_span(-500i64, 500i64)).to_f32() / 100.0f32)
+        }
+        let xs: [f32] = x.slice_mut(0u64, n)
+        let ok: bool = qmd.compute.softmax_in_place(mut xs)
+        let sum: f32 = 0.0f32
+        let nonneg: bool = true
+        for i in 0..n {
+            sum += x[i]
+            if x[i] < 0.0f32 || x[i] != x[i] { nonneg = false }
+        }
+        ok && nonneg && std.f32.abs(sum - 1.0f32) < 1e-4f32
+    }
+}
+
+test "compute property: rope preserves pair norms" {
+    verify.property(seed: 126, trials: 80) { mut t =>
+        let head_dim: u64 = 2u64 * t.uint_span(1u64, 8u64)
+        let n_heads: u64 = t.uint_span(1u64, 3u64)
+        let pos: u64 = t.uint_span(0u64, 100u64)
+        let n: u64 = n_heads * head_dim
+        let x: Vec<f32> = []
+        for _ in 0..n {
+            x.push((t.int_span(-200i64, 200i64)).to_f32() / 100.0f32)
+        }
+        let before: Vec<f32> = []
+        for i in 0..n { before.push(x[i] * x[i]) }
+        let xs: [f32] = x.slice_mut(0u64, n)
+        let ok: bool = qmd.compute.rope_neox_at(mut xs, pos, n_heads, head_dim, 10000.0f32)
+        let good: bool = ok
+        let half: u64 = head_dim / 2u64
+        for h in 0..n_heads {
+            for j in 0..half {
+                let i0: u64 = h * head_dim + j
+                let i1: u64 = i0 + half
+                let old_n: f32 = before[i0] + before[i1]
+                let new_n: f32 = x[i0] * x[i0] + x[i1] * x[i1]
+                if std.f32.abs(old_n - new_n) > 1e-3f32 * (1.0f32 + old_n) {
+                    good = false
+                }
+            }
+        }
+        good
+    }
+}

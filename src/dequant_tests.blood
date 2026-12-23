@@ -1,0 +1,175 @@
+namespace qmd.dequant_tests
+
+test "dequant: f16 and f32 scalar blocks" {
+    let f32_bytes: [u8] = [0x00u8, 0x00u8, 0x80u8, 0x3fu8]
+    let out: Vec<f32> = [0.0f32]
+    let dst: [f32] = out.slice_mut(0u64, 1u64)
+    assert qmd.dequant.dequant_block(0u32, f32_bytes, mut dst)
+    assert out[0] == 1.0f32
+    let f16_bytes: [u8] = [0x00u8, 0x3cu8]
+    let out2: Vec<f32> = [0.0f32]
+    let dst2: [f32] = out2.slice_mut(0u64, 1u64)
+    assert qmd.dequant.dequant_block(1u32, f16_bytes, mut dst2)
+    assert out2[0] == 1.0f32
+}
+
+test "dequant: q8_0 block" {
+    let block: Vec<u8> = []
+    block.push(0x00u8)
+    block.push(0x3cu8)
+    for i in 0..32u64 {
+        block.push(i.to_u8())
+    }
+    let out: Vec<f32> = []
+    for _ in 0..32u64 { out.push(0.0f32) }
+    let dst: [f32] = out.slice_mut(0u64, 32u64)
+    assert qmd.dequant.dequant_block(8u32, block, mut dst)
+    assert out[0] == 0.0f32
+    assert out[1] == 1.0f32
+    assert out[31] == 31.0f32
+}
+
+test "dequant: unsupported type returns none" {
+    assert qmd.dequant.dequantize(99u32, [], 1u64) == .None
+    assert qmd.dequant.dequantize(8u32, [], 32u64) == .None
+    assert qmd.dequant.dequantize(8u32, [], 33u64) == .None
+}
+
+priv fn hex_nibble(c: u8) -> u8 {
+    if c >= 0x30u8 && c <= 0x39u8 { c - 0x30u8 }
+    else if c >= 0x61u8 && c <= 0x66u8 { c - 0x61u8 + 10u8 }
+    else if c >= 0x41u8 && c <= 0x46u8 { c - 0x41u8 + 10u8 }
+    else { 0u8 }
+}
+
+priv fn hex_decode(s: str) -> Vec<u8> {
+    let out: Vec<u8> = []
+    let n: u64 = s.len() / 2u64
+    for i in 0..n {
+        let hi: u8 = hex_nibble(s.byte(i * 2u64))
+        let lo: u8 = hex_nibble(s.byte(i * 2u64 + 1u64))
+        out.push((hi << 4u8) | lo)
+    }
+    out
+}
+
+priv fn close_enough(got: f32, want: f32) -> bool {
+    let diff: f32 = std.f32.abs(got - want)
+    if diff <= 1e-5f32 { return true }
+    let scale: f32 = std.f32.max(std.f32.abs(want), 1.0f32)
+    diff <= 1e-5f32 * scale
+}
+
+test "dequant: fixture parity against ggml reference blocks" {
+    provide { std.sys.SystemFs } {
+        let text: str = std.sys.Fs.read_text("fixtures/dequant.json")?
+        let bytes: [u8] = text
+        let root: std.json.Cursor = std.json.Cursor.new(bytes)
+        let cases: std.json.Cursor = root.field("cases")?
+        let it: std.json.Cursor = cases
+        let count: u64 = 0u64
+        loop {
+            let next: Option<std.json.Cursor> = it.next_elem()?
+            match next {
+                .Some(c) => {
+                    let ty: u64 = c.field("type")?.as_u64()?
+                    let block_hex: str = c.field("block_hex")?.as_str()?
+                    let expected_hex: str = c.field("expected_hex")?.as_str()?
+                    let block: Vec<u8> = hex_decode(block_hex)
+                    let expected: Vec<u8> = hex_decode(expected_hex)
+                    let .Some(be) = qmd.dequant.block_elements(ty.to_u32()) else {
+                        fail qmd.error.Error.Model("unsupported fixture type")
+                    }
+                    let out: Vec<f32> = []
+                    for _ in 0..be { out.push(0.0f32) }
+                    let dst: [f32] = out.slice_mut(0u64, be)
+                    assert qmd.dequant.dequant_block(ty.to_u32(), block, mut dst)
+                    assert expected.len() == be * 4u64
+                    for j in 0..be {
+                        let want: f32 = qmd.dequant.read_f32_le(expected, j * 4u64)
+                        assert close_enough(out[j], want)
+                    }
+                    count += 1u64
+                },
+                .None => break,
+            }
+        }
+        assert count == 46u64
+    }
+}
+
+test "dequant property: block layout matches gguf package" {
+    let types: [u32] = [0u32, 1u32, 2u32, 3u32, 6u32, 7u32, 8u32, 9u32, 12u32, 14u32]
+    for i in 0..types.len() {
+        let ty: u32 = types[i]
+        let layout = gguf.block_layout(ty)
+        let .Some(l) = layout else {
+            assert false
+            return
+        }
+        let elems: u64 = qmd.dequant.block_elements(ty) ?? 0u64
+        let bytes: u64 = qmd.dequant.block_bytes(ty) ?? 0u64
+        assert elems == l.elements
+        assert bytes == l.bytes
+        assert qmd.dequant.is_supported(ty)
+    }
+    assert !qmd.dequant.is_supported(10u32)
+    assert qmd.dequant.block_elements(10u32) == .None
+    assert qmd.dequant.block_bytes(10u32) == .None
+}
+
+pub fn mask_finite(ty: u32, mut block: Vec<u8>) {
+    if ty == 0u32 {
+        if block.len() > 3u64 { block[3] = block[3] & 0x3fu8 }
+    } else if ty == 1u32 {
+        if block.len() > 1u64 { block[1] = block[1] & 0x03u8 }
+    } else if ty == 2u32 || ty == 6u32 || ty == 8u32 || ty == 9u32 {
+        if block.len() > 1u64 { block[1] = block[1] & 0x03u8 }
+    } else if ty == 3u32 || ty == 7u32 || ty == 12u32 {
+        if block.len() > 1u64 { block[1] = block[1] & 0x03u8 }
+        if block.len() > 3u64 { block[3] = block[3] & 0x03u8 }
+    } else if ty == 14u32 {
+        if block.len() > 209u64 { block[209] = block[209] & 0x03u8 }
+    }
+}
+
+test "dequant property: random blocks dequantize and concatenate" {
+    verify.property(seed: 111, trials: 80) { mut t =>
+        let types: [u32] = [0u32, 1u32, 2u32, 3u32, 6u32, 7u32, 8u32, 9u32, 12u32, 14u32]
+        let ty: u32 = types[t.uint_span(0u64, 9u64)]
+        let elems: u64 = qmd.dequant.block_elements(ty) ?? 0u64
+        let bbytes: u64 = qmd.dequant.block_bytes(ty) ?? 0u64
+        let raw: Vec<u8> = t.bytes(bbytes)
+        let block: Vec<u8> = []
+        for i in 0..bbytes {
+            if i < raw.len() { block.push(raw[i]) } else { block.push(0u8) }
+        }
+        mask_finite(ty, mut block)
+        let raw2: Vec<u8> = t.bytes(bbytes)
+        let block2: Vec<u8> = []
+        for i in 0..bbytes {
+            if i < raw2.len() { block2.push(raw2[i]) } else { block2.push(0u8) }
+        }
+        mask_finite(ty, mut block2)
+        let single = qmd.dequant.dequantize(ty, block, elems)
+        let .Some(one) = single else { return false }
+        let both_bytes: Vec<u8> = []
+        both_bytes.push_bytes(block)
+        both_bytes.push_bytes(block2)
+        let double = qmd.dequant.dequantize(ty, both_bytes, elems * 2u64)
+        let .Some(two) = double else { return false }
+        let row_out: Vec<f32> = []
+        for _ in 0..(elems * 2u64) { row_out.push(0.0f32) }
+        let rdst: [f32] = row_out.slice_mut(0u64, elems * 2u64)
+        let row_ok: bool = qmd.dequant.dequant_row(ty, both_bytes, elems * 2u64, mut rdst)
+        let good: bool = one.len() == elems && two.len() == elems * 2u64 && row_ok
+        for i in 0..elems {
+            if one[i] != two[i] { good = false }
+            if one[i] != row_out[i] { good = false }
+        }
+        for i in 0..elems {
+            if two[i + elems] != row_out[i + elems] { good = false }
+        }
+        good
+    }
+}

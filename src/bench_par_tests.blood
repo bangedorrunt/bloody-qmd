@@ -1,0 +1,37 @@
+namespace qmd.bench_par_tests
+
+test "bench: q8_0 matvec threading speedup" {
+    provide { std.tasks.PoolTasks } {
+        let in_dim: u64 = 768u64
+        let out_dim: u64 = 768u64
+        let w: Vec<u8> = qmd.bench.make_q8_0(out_dim, in_dim)
+        let x: Vec<f32> = qmd.bench.make_x(in_dim)
+        let seq: Vec<f32> = qmd.bench.make_zeros(out_dim)
+        let par: Vec<f32> = qmd.bench.make_zeros(out_dim)
+        let sd: [f32] = seq.slice_mut(0u64, out_dim)
+        let pd: [f32] = par.slice_mut(0u64, out_dim)
+        assert qmd.compute.matvec_quant(8u32, w, in_dim, out_dim, x, mut sd)
+        assert qmd.compute_par.matvec_quant_par(8u32, w, in_dim, out_dim, x, mut pd)
+        for i in 0..out_dim {
+            assert std.f32.abs(sd[i] - pd[i]) < 1e-4f32
+        }
+        let reps: u64 = 20u64
+        let t0: u64 = std.perf.now_ns()
+        for _ in 0..reps {
+            assert qmd.compute.matvec_quant(8u32, w, in_dim, out_dim, x, mut sd)
+        }
+        let t1: u64 = std.perf.now_ns()
+        let t2: u64 = std.perf.now_ns()
+        for _ in 0..reps {
+            assert qmd.compute_par.matvec_quant_par(8u32, w, in_dim, out_dim, x, mut pd)
+        }
+        let t3: u64 = std.perf.now_ns()
+        let flops: f64 = 2.0 * in_dim.to_f64() * out_dim.to_f64() * reps.to_f64()
+        let seq_g: f64 = flops / (t1 - t0).to_f64()
+        let par_g: f64 = flops / (t3 - t2).to_f64()
+        let speedup: f64 = (t1 - t0).to_f64() / (t3 - t2).to_f64()
+        let _x = dbg("q8_0 matvec 768x768 threading: seq ${seq_g} GFLOP/s, par ${par_g} GFLOP/s, speedup ${speedup}x")
+        assert seq_g > 0.0f64
+        assert par_g > 0.0f64
+    }
+}

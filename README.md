@@ -2,27 +2,28 @@
 
 A pure-Blood port of [qmd](https://github.com/bangedorrunt/qmd) v1.3.0 — a
 local-first knowledge-base search engine. No Rust, no C, no FFI: the library,
-CLI, verification harness, and (planned) GGUF inference engine are all Blood.
+CLI, verification harness, and GGUF inference engine core are all Blood.
 
-**Status: Phase 2 — LLM drivers, engine interfaces, and hybrid search
-orchestration.** The pure core, the SQLite-backed store, the remote LLM drivers
-(Ollama and OpenAI-compatible embed/chat, plus a llama.cpp-style `/rerank`
-client), the embedding/rerank/generation engine interfaces, and the hybrid
-search pipeline (query expansion, RRF fusion, score normalization, rerank
-blend, limit, context attachment, and the CLI search/embed flows) are ported
-and tested. The CLI is still a version/usage stub; GGUF inference, the full
-CLI command surface, and the MCP server land in later phases. The offline gates
-(`blood check`, `blood test`, `blood lint`, `blood build`) are green.
+**Status: Phase 3a — GGUF engine core.** The pure core, the SQLite-backed
+store, the remote LLM drivers (Ollama and OpenAI-compatible embed/chat, plus a
+llama.cpp-style `/rerank` client), the embedding/rerank/generation engine
+interfaces, the hybrid search pipeline, and the GGUF engine core (loader,
+dequantization, compute kernels, tokenizers, fixtures, property tests, and
+benchmarks) are ported and tested. The CLI is still a version/usage stub;
+embedding/rerank/generation graphs, the full CLI command surface, and the MCP
+server land in later phases. The offline gates (`blood check`, `blood test`,
+`blood lint`, `blood build`) are green.
 
 ## Requirements
 
 - Blood 0.0.19 (`export PATH="$HOME/.blood/bin:$PATH"`).
 - No other runtime dependencies. `pkg/yaml`, `pkg/verify`, `pkg/bsqlite`,
-  `pkg/fuzzy`, and `pkg/http` are resolved from the Blood package registry
-  (cached under `.blood/pkgs/`). `http` carries the network/process caps and
-  grants declared in `package.blood`.
-- The cached GGUF models under `~/.cache/qmd/models/` are only needed by the
-  future inference engine; Phase 0 does not load them.
+  `pkg/fuzzy`, `pkg/http`, and `pkg/gguf` are resolved from the Blood package
+  registry (cached under `.blood/pkgs/`). `http` carries the network/process
+  caps and grants declared in `package.blood`.
+- The engine-core tests run offline from committed fixtures under `fixtures/`.
+  The cached GGUF models under `~/.cache/qmd/models/` are only needed to
+  regenerate fixtures or run manual parity probes; see `fixtures/README.md`.
 
 ## Build, test, lint
 
@@ -30,10 +31,12 @@ CLI command surface, and the MCP server land in later phases. The offline gates
 export PATH="$HOME/.blood/bin:$PATH"
 
 blood check          # type/ownership/effect check
-blood test           # 239 tests (unit, property, model conformance, mutation)
+blood test           # 276 tests (unit, property, fixture, model conformance, mutation)
 blood lint src cli/src   # 0 findings
 blood build          # builds ./qmd
 ./qmd --version      # qmd 1.3.0
+blood bench          # -O3 microbenchmarks (dot, matvec, quant matvec, batch matmul)
+blood test --release src/bench_par_tests.blood   # threading benchmark/correctness
 ```
 
 `blood test` exits 2 when no test matches a filter; use `blood test --list` to
@@ -84,6 +87,17 @@ do not invent new behavior.
 | `src/models/manager.blood` | `MODEL_LIST`, mirror priority, `ModelManager` (paths, list, download URL, remove, clean). |
 | `src/hardware.blood` | macOS `sysctl` / Linux `/proc/meminfo` parsers and `total_memory`. |
 | `src/doctor.blood` | `Level`, `Check`, `PathForm`, path classification, collection checks, model-pin check. |
+| `src/gguf_loader.blood` | GGUF header/KV/tensor-table parsing, `ModelMeta`, `Header`, `ModelFile`, tensor lookup, whole-file and row-range reads (`load_header_with`, `load_with`, `read_tensor_with`, `read_tensor_rows_with`). |
+| `src/dequant.blood` | GGML block/row dequantization for F32, F16, Q4_0, Q4_1, Q5_0, Q5_1, Q8_0, Q8_1, Q4_K, Q6_K; block layout helpers. |
+| `src/compute.blood` | `f32x8` dot, f32/quant matvec and matmul, RMSNorm/LayerNorm, GELU/SiLU/SwiGLU, softmax, NEOX RoPE, GQA attention with causal/SWA masks, mean pool, cls head, sigmoid. |
+| `src/compute_par.blood` | Row-parallel quantized matvec/matmul over `std.tasks.par_for_chunks_mut`. |
+| `src/tokenizer.blood` | GGUF vocab loading, token attributes (including EOG CONTROL override), special-token partitioning, GPT-2 byte map, detokenize, `qmd.chunk.Tokenizer` adapter. |
+| `src/tokenizer/spm.blood` | SentencePiece merge tokenizer (EmbeddingGemma). |
+| `src/tokenizer/ugm.blood` | UGM Viterbi tokenizer + XCDA charsmap normalizer (BGE reranker). |
+| `src/tokenizer/bpe.blood` | BPE qwen2 pre-tokenizer + merges (Qwen3). |
+| `src/bench.blood` | `blood bench` microbenchmarks: dot, f32/Q8_0/Q4_K/Q6_K matvec, Q8_0 batch matmul. |
+| `src/bench_par_tests.blood` | Threading benchmark and correctness check for `qmd.compute_par`. |
+| `fixtures/` | Dequant reference blocks, `tiny.gguf`, tokenizer-only GGUFs and `llama-tokenize` corpora. |
 | `src/verify/chunk_model.blood` | `pkg/verify` model of `SmartChunker` line chunking: state invariants, conformance SUT, broken SUTs. |
 | `src/verify/store_model.blood` | `pkg/verify` model of the store protocol: document/content/vector/cache/FTS invariants, conformance SUT over `qmd.store_state`, broken SUTs. |
 | `src/verify/search_model.blood` | `pkg/verify` model of the hybrid search pipeline: expansion, list fusion, normalization, rerank, limit, ordering invariants, conformance SUT over `qmd.search`/`qmd.rerank`, broken SUTs. |
@@ -145,21 +159,53 @@ heuristics, formatting, tokenizers) uses property tests and fixtures in the
 sibling test files. `src/store_tests.blood` includes a BM25 fixture whose scores
 are checked against SQLite FTS5's `bm25()` reference values.
 
-## GGUF inference plan (summary)
+Engine-core verification:
 
-`docs/gguf-inference-plan.md` is the Phase 0 feasibility study for replacing
-llama.cpp with pure Blood on the three qmd models:
+- `src/dequant_tests.blood` checks 46 reference blocks (real model blocks plus
+  synthetic edge cases) against `fixtures/dequant.json` within 1e-5, and
+  property-tests block layout against `pkg/gguf.block_layout`, random block
+  dequantization, concatenation, and row dequantization.
+- `src/compute_tests.blood` property-tests `dot_f32`/`matmul_f32` against naive
+  loops, quantized matvec against dequantized naive dot, attention-mask
+  invariants, softmax normalization, and RoPE pair-norm preservation.
+- `src/tokenizer_tests.blood` checks 47 corpus cases × 3 modes (default,
+  `no_bos`, `no_parse`) for all three models against `llama-tokenize` output,
+  plus GPT-2 byte-map roundtrip, special-token partitioning, detokenization,
+  and property tests for determinism, count consistency, and clean-text
+  roundtrip.
+- `src/gguf_loader_tests.blood` checks metadata, tensor lookup, whole-file and
+  row-range reads on `fixtures/tiny.gguf`, and clean failures on invalid input.
+- `src/compute_par_tests.blood` checks row-parallel matvec/matmul against the
+  sequential kernels; `src/bench_par_tests.blood` is the threading benchmark.
 
-- `pkg/gguf` gives zero-copy header/KV/tensor-table validation, tensor spans,
-  and block geometry, but no dequantization, tokenizers, graphs, or sampling.
-- Models: EmbeddingGemma 300M (`gemma-embedding`, Q8_0, SPM tokenizer),
-  BGE reranker v2 m3 (`bert`, Q4_K/Q6_K, UGM tokenizer, cls head), Qwen3 1.7B
-  (`qwen3`, Q4_K/Q6_K, BPE `qwen2` tokenizer).
-- Measured single-thread pure-Blood throughput on Mikasa (M4 Max): 27.1
-  GFLOP/s f32 dot with `f32x8`; 17.8 / 14.3 / 10.4 GFLOP/s for Q8_0 / Q4_K /
-  Q6_K dequant+dot. Embedding and rerank are feasible with SIMD + row-parallel
-  matmul; Qwen3 query expansion needs threading and fused kernels to be
-  interactive.
+## GGUF engine core (Phase 3a)
+
+`docs/gguf-inference-plan.md` is the Phase 0 feasibility study; Phase 3a
+implements its engine core in pure Blood:
+
+- `pkg/gguf` (added as a dependency) validates headers/KV/tensor tables and
+  provides block geometry; `qmd.gguf_loader` adds model metadata, tensor
+  lookup, whole-file and row-range reads, and a growing 16 MiB header prefix
+  for large models.
+- `qmd.dequant` ports F32/F16/Q4_0/Q4_1/Q5_0/Q5_1/Q8_0/Q8_1/Q4_K/Q6_K block
+  and row dequantization; `qmd.compute` provides `f32x8` dot, matvec/matmul,
+  RMSNorm/LayerNorm, GELU/SiLU/SwiGLU, softmax, NEOX RoPE, GQA attention with
+  causal/SWA masks, mean pooling, and the BERT cls head. `qmd.compute_par`
+  adds row-parallel quantized matvec/matmul over
+  `std.tasks.par_for_chunks_mut`.
+- `qmd.tokenizer` ports SPM (EmbeddingGemma), UGM Viterbi + charsmap
+  (BGE reranker), and BPE qwen2 (Qwen3) tokenizers, special-token
+  partitioning (including llama.cpp's EOG CONTROL override), GPT-2 byte maps,
+  detokenization, and the `qmd.chunk.Tokenizer` adapter.
+- Fixtures: `fixtures/dequant.json` (46 reference blocks), `fixtures/tiny.gguf`
+  (loader metadata/tensor test), and `fixtures/tokenizers/*.gguf.z` + `*.json`
+  (47 corpus cases × 3 modes × 3 models from `llama-tokenize`).
+- Measured on Mikasa (M4 Max, Blood 0.0.19, `blood bench` -O3, single thread):
+  28.6 GFLOP/s f32 dot (768), 27.5 GFLOP/s f32 matvec (768×768), 13.6 GFLOP/s
+  Q8_0 matvec, 11.1 GFLOP/s Q4_K matvec, 9.7 GFLOP/s Q6_K matvec, and
+  13.6 GFLOP/s Q8_0 batch-8 matmul. The threading benchmark
+  (`src/bench_par_tests.blood`, `std.tasks.PoolTasks`) shows ~3–4× speedup on
+  768×768 Q8_0 matvec.
 - **Upstream finding:** Rust qmd v1.3.0 `rerank.rs` uses a Qwen3 chat template
   and yes/no logits, but the cached model is a BERT cross-encoder with a
   `cls.*` head. The pure-Blood rerank engine should implement the BERT
@@ -274,12 +320,51 @@ llama.cpp with pure Blood on the three qmd models:
   `http/schedule`, `http/tls`, and `http/tls.io`; `cli/package.blood` expands
   the `qmd` dependency caps to match the CLI's future needs.
 
+## GGUF engine core notes and differences
+
+- **Dependency.** `package.blood` adds `Dep { name: "gguf", source: .Blood }`;
+  `package.lock` pins it. `pkg/gguf` supplies header/KV/tensor-table validation
+  and `block_layout`; `qmd.gguf_loader` adds the model metadata and tensor
+  read helpers.
+- **Loader.** `load_header_with` grows a 16 MiB prefix until `gguf.inspect`
+  succeeds, so large models are not read whole just to parse the header.
+  `load_with` reads the whole file for small models; `read_tensor_with` and
+  `read_tensor_rows_with` read exact byte ranges for large tensors.
+- **Dequant.** Supported types are F32, F16, Q4_0, Q4_1, Q5_0, Q5_1, Q8_0,
+  Q8_1, Q4_K, and Q6_K. Unsupported types return `None`/`false`; the three
+  cached qmd models use only supported types. Row dequantization has fast
+  paths for F32/F16/Q8_0/Q4_K/Q6_K and a generic block loop for the rest.
+- **Compute.** `dot_f32` uses `std.simd.f32x8`; `matvec_quant` dequantizes one
+  row into a reusable f32 scratch buffer and dots it. `compute_par` splits
+  output rows into chunks of 16 and runs the same row kernel on
+  `std.tasks.par_for_chunks_mut` (the callback's first argument is the chunk
+  index, not the row offset).
+- **Tokenizers.** `qmd.tokenizer.tokenize` dispatches on `tokenizer.ggml.model`
+  (`llama` → SPM, `t5` → UGM, `gpt2` → BPE). `TokenizeOptions` and
+  `DetokenizeOptions` group the llama.cpp flags. Special-token partitioning
+  mirrors `tokenizer_st_partition`; EOG token texts (including `</s>`) get the
+  CONTROL attribute added even when the GGUF type is NORMAL, matching
+  llama.cpp. BPE implements the qwen2 pre-tokenizer (sufficient for Qwen3);
+  other BPE pre-tokenizers are not ported. UGM uses the precompiled charsmap
+  when present and `std.text` Unicode classification for the rest.
+- **Benchmarks.** `blood bench` discovers pure `bench_*` functions in
+  `src/bench.blood` and reports median ns/iter at `-O3`. The threading
+  benchmark lives in `src/bench_par_tests.blood` because `blood bench` does
+  not provide `std.tasks.Tasks`; run it with
+  `blood test --release src/bench_par_tests.blood`. Kernels are not yet fused
+  (Q8_0/Q4_K/Q6_K dequantize to f32 scratch before the dot), and each row
+  allocates no heap in the sequential path but the parallel path allocates one
+  scratch buffer per chunk.
+
 ## Seams for next threads
 
-- **GGUF engine (Phase 3)**: `docs/gguf-inference-plan.md`; implement
-  `EmbeddingEngine`, `RerankEngine`, and `GenerationEngine` as layers over the
-  pure GGUF kernels, and `qmd.chunk.Tokenizer` for the tokenizer. The BERT
-  cls-head rerank path is the parity target (see the upstream finding above).
+- **GGUF graphs (Phase 3b–3d)**: the engine core is in place; build
+  EmbeddingGemma (mean pool + dense head), BGE BERT cls-head rerank, and Qwen3
+  generation (KV cache + sampler) as layers over `qmd.gguf_loader`,
+  `qmd.dequant`, `qmd.compute`, and `qmd.tokenizer`, then implement
+  `EmbeddingEngine`, `RerankEngine`, and `GenerationEngine`. The BERT cls-head
+  rerank path is the parity target (see the upstream finding above). Fused
+  quantized dot and f16 KV cache are the next performance steps.
 - **CLI + MCP (Phase 4)**: `cli/src/main.blood` is the `qmd.main` entry; wire
   flags to `qmd.search_flows.*`, `qmd.store.Store`, `qmd.formatter.*`, and the
   engine layers. The root `qmd` package is a library; `verify` is a regular
