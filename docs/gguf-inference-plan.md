@@ -189,10 +189,18 @@ and tested in pure Blood:
   (CLI/JSON/MD/CSV/XML/files/explain), and startup config validation. Search
   and vsearch run an engine-free FTS phase; GGUF layers load only for
   semantic/deep/embed paths.
-- **MCP** (`src/cli/mcp.blood`): stdio JSON-RPC (`qmd mcp`, `qmd serve`) and
-  HTTP (`qmd mcp --http`, `GET /health`, `POST /`), plus `qmd mcp stop`.
-  Stdio exposes 4 tools; HTTP exposes 7 tools. Response key order matches
-  serde_json sorted maps (HTTP) and struct field order (stdio).
+- **MCP** (`src/cli/mcp.blood`): built on the `mcp` package (blood-mcp,
+  pinned commit `c1156f21a7ea6545b9ad6497167c2f9b8931a1b5`). Stdio
+  (`qmd mcp`, `qmd serve`) uses `mcp.serve_stdio` with a `StdioTools` layer
+  exposing 4 tools; HTTP (`qmd mcp --http`, `GET /health`, `POST /`) uses
+  `mcp.serve_http_with` with an `HttpTools` layer exposing 7 tools and an
+  `mcp.HttpRoutes` `/health` route, plus `qmd mcp stop`. `McpEmbed` layers
+  provide local GGUF, remote, or noop query embeddings; `McpGate` /
+  `SerialMcpGate` serialize store access across blood-mcp's worker pool.
+  Tool payload text matches Rust qmd; `qmd_get_file` file/title, HTTP
+  `qmd_collections` collections, and HTTP `qmd_status` fields are delivered
+  in `structuredContent`. Protocol-level differences vs Rust qmd's minimal
+  2024-11-05 server are documented in the README Phase 5 section.
 - **Models** (`src/models/manager.blood`, `src/cli/models_cmds.blood`):
   streaming `http.Client` downloads to `.tmp` then rename, mirror fallback
   (`hf-mirror.com`, `huggingface.co`), existing-model skip, list/clean, and
@@ -208,23 +216,30 @@ The parity audit and verification hardening are complete:
   combined short flags, inline `=` values, dash values, `--help=`/`--version=`,
   dynamic usage for supplied options), gitignore-aware collection scanning
   (`.gitignore`, `.ignore`, nested ignores, negation, `.git/info/exclude`),
-  ingest deactivation-guard warning parity, strict serde_json-compatible MCP
-  request parsing (`src/cli/json_strict.blood`), MCP HTTP routing/404/405/
-  Allow/415/400/trailing-JSON parity, malformed/empty FTS query errors in MCP
-  tools, and missing-embedding model errors for HTTP `qmd_query`/`qmd_vsearch`.
+  ingest deactivation-guard warning parity, malformed/empty FTS query errors
+  in MCP tools, and missing-embedding model errors for HTTP
+  `qmd_query`/`qmd_vsearch`.
+- **MCP on blood-mcp**: replaced the hand-written JSON-RPC parser/handlers
+  (`src/cli/json_strict.blood` removed) with blood-mcp's
+  `mcp.Server`/`mcp.Tools`/`mcp.HttpRoutes`. Tool names, descriptions, input
+  schemas, payload text, and tool-level errors match Rust qmd; protocol-level
+  differences vs Rust qmd's minimal 2024-11-05 server are documented in the
+  README Phase 5 section.
 - **Verification hardening**: two new `pkg/verify` models with conformance
   SUTs, broken SUTs, `verify.breaks` mutant checks, and honest `Survives`
   checks: `src/verify/cli_model.blood` (12 CLI fixtures, 9 mutants, 15 tests)
-  and `src/verify/mcp_model.blood` (20 MCP fixtures, 14 mutants, 21 tests).
-  The existing chunk/store/search/generate models remain green; their
-  `verify.breaks` planted-bug checks and conformance SUTs were audited.
+  and `src/verify/mcp_model.blood` (20 MCP fixtures, 14 mutants, 5 broken
+  SUTs, 21 tests, pure dispatch/health model). The existing
+  chunk/store/search/generate models remain green; their `verify.breaks`
+  planted-bug checks and conformance SUTs were audited.
 - **Differential and real-model coverage**: `QMD_DIFF=1` now runs three tests
-  (105 CLI cases, MCP stdio corpus, MCP HTTP probe); `QMD_PARITY_REAL=1`
-  checks Blood and Rust agree on add/embed/status/search/vsearch files/query
-  files/deep files with the cached models. Remaining divergences are listed in
-  the README Phase 5 section (SQL error detail, snapshot size, float last
-  digit, empty HTTP 404/405 content-type header, tiny embedding/rerank score
-  differences, glob order, pull error text, global git excludes).
+  (105 CLI cases, MCP stdio semantic parity, MCP HTTP semantic parity);
+  `QMD_PARITY_REAL=1` checks Blood and Rust agree on
+  add/embed/status/search/vsearch files/query files/deep files with the
+  cached models. Remaining divergences are listed in the README Phase 5
+  section (MCP protocol envelope, SQL error detail, snapshot size, float last
+  digit, tiny embedding/rerank score differences, glob order, pull error
+  text, global git excludes).
 - **Docs**: README rewritten for final status, module map, verification
   models, parity results and known divergences.
 

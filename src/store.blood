@@ -572,6 +572,21 @@ pub fn Store.open_path_with(db_path: str, cfg: qmd.collections.Config, busy_ms: 
     Store.open_with(db_path, qmd.collections.ConfigManager.new(qmd.collections.DEFAULT_INDEX), cfg, busy_ms)?
 }
 
+/// Open an existing database read-only for concurrent MCP tool calls.
+pub fn Store.open_readonly(
+    db_path: str,
+    config: qmd.collections.ConfigManager,
+    cfg: qmd.collections.Config,
+    home: Option<str>,
+    busy_ms: u64,
+) -> Store needs { std.sys.Fs } fails { qmd.error.Error } {
+    let db = try { bsqlite.Database.open(db_path)? } catch { e => fail db_err(e) }
+    if busy_ms > 0u64 {
+        db.set_busy_timeout(std.time.millis(busy_ms.to_i64()))
+    }
+    Store { db, db_path: db_path.clone(), config: config.clone(), cfg: cfg.clone(), home: home.clone() }
+}
+
 pub fn busy_timeout_from_env() -> u64 needs { std.sys.Env } {
     match std.sys.Env.var("QMD_SQLITE_BUSY_TIMEOUT") {
         .Some(s) => {
@@ -2395,4 +2410,78 @@ needs { std.sys.Fs, qmd.embed.EmbeddingEngine, qmd.rerank.RerankEngine } {
         .Err(_) => [],
     }
     Store.execute_search_pipeline(mut store, query, queries, initial_fts, limit, collection, opts)
+}
+
+/// Search with pre-expanded queries and precomputed embeddings, skipping reranking.
+/// `embeddings` has one entry per query; lex queries use an empty vector.
+pub fn Store.search_with_embeddings(
+    mut store: Store,
+    query: str,
+    queries: Vec<qmd.search.Query>,
+    embeddings: Vec<Vec<f32>>,
+    limit: u64,
+    collection: Option<str>,
+) -> Vec<qmd.document.SearchResult> needs { std.sys.Fs } {
+    let fetch_limit: u64 = std.u64.saturating_mul(limit, 3u64)
+    let initial_fts: Vec<qmd.document.SearchResult> = match try {
+        Store.search_fts(mut store, query, fetch_limit, collection)?
+    } {
+        .Ok(hits) => hits,
+        .Err(_) => [],
+    }
+    let all_lists: Vec<Vec<str>> = []
+    let all_weights: Vec<f64> = []
+    let result_map: Map<str, qmd.document.SearchResult> = Map.new<str, qmd.document.SearchResult>()
+    collect_search_results(initial_fts, 1.0, mut all_lists, mut all_weights, mut result_map)
+    let has_vecs: bool = match try { Store.has_vectors(mut store)? } {
+        .Ok(v) => v,
+        .Err(_) => false,
+    }
+    for i in 0..queries.len() {
+        let q: qmd.search.Query = queries[i].clone()
+        match q.kind {
+            .Lex => {
+                match try { Store.search_fts(mut store, q.text, fetch_limit, collection)? } {
+                    .Ok(hits) => collect_search_results(hits, 0.8, mut all_lists, mut all_weights, mut result_map),
+                    .Err(_) => (),
+                }
+            },
+            .Vec | .Hyde => {
+                if has_vecs && i < embeddings.len() {
+                    let emb: Vec<f32> = embeddings[i].clone()
+                    if emb.len() > 0u64 {
+                        match try { Store.search_vec(mut store, emb, fetch_limit, collection)? } {
+                            .Ok(hits) => collect_search_results(hits, 1.0, mut all_lists, mut all_weights, mut result_map),
+                            .Err(_) => (),
+                        }
+                    }
+                }
+            },
+        }
+    }
+    let fused: Vec<qmd.search.RrfHit> = qmd.search.rrf(all_lists, .Some(all_weights), 60u64)
+    let results: Vec<qmd.document.SearchResult> = []
+    for hit in fused {
+        let key: str = hit.key.clone()
+        let score: f64 = hit.score
+        match result_map.remove(key) {
+            .Some(r) => {
+                r.score = score
+                results.push(r)
+            },
+            .None => (),
+        }
+    }
+    let rrf_scores: Vec<f64> = []
+    for r in results {
+        rrf_scores.push(r.score)
+    }
+    let normalized: Vec<f64> = qmd.search.normalize_scores(rrf_scores)
+    for i in 0..results.len() {
+        let r: qmd.document.SearchResult = results[i].clone()
+        r.score = normalized[i]
+        results[i] = r
+    }
+    results.truncate(limit)
+    Store.attach_context(store, results)
 }

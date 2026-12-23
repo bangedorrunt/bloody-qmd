@@ -5,5 +5,6 @@ Package {
     entry: "qmd.main"
     deps: [
         Dep { name: "qmd", source: .Path { path: ".." }, caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio] }
+        Dep { name: "mcp", source: .Git { url: "https://github.com/jamesward/blood-mcp", branch: "main" }, caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio] }
     ]
 }

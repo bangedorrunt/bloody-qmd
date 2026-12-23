@@ -10,11 +10,14 @@ Package {
         Dep { name: "fuzzy", source: .Blood }
         Dep { name: "http", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
         Dep { name: "gguf", source: .Blood }
+        Dep { name: "mcp", source: .Git { url: "https://github.com/jamesward/blood-mcp", branch: "main" }, caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio] }
     ]
     grants: [
         Grant { via: ["http", "schedule"], caps: [.Clock] }
         Grant { via: ["http", "tls"], caps: [.Fs] }
         Grant { via: ["http", "tls.io"], caps: [.Fs, .Net] }
+        Grant { via: ["mcp", "http.tls"], caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+        Grant { via: ["mcp", "jose"], caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
     ]
     batches: [
         Batch { name: "qmd", include: ["src/"], exclude: ["src/*_tests.blood", "src/**/*_tests.blood"] }

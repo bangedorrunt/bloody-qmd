@@ -187,7 +187,23 @@ pub fn main() -> u8 {
                                 },
                             }
                         },
-                        .McpHttp { port, daemon, db_path, index, busy_ms } => {
+                        .McpStdio { db_path, index, cfg, home, busy_ms } => {
+                            provide {
+                                mcp.Sessions.Memory,
+                                qmd.cli.mcp.McpGate = qmd.cli.mcp.SerialMcpGate,
+                                qmd.cli.mcp.NoopMcpEmbed,
+                                qmd.cli.mcp.StdioTools(db_path, index, cfg, home, busy_ms),
+                                mcp.Resources.None,
+                                mcp.Prompts.None,
+                                mcp.Completions.None,
+                                mcp.Events.None,
+                                mcp.Webhooks.None,
+                            } {
+                                mcp.serve_stdio(qmd.cli.mcp.server(), 4u64)
+                            }
+                            0u8
+                        },
+                        .McpHttp { port, daemon, db_path, index, cfg, home, busy_ms } => {
                             let build_res: Result<qmd.cli.main.EngineBuild, qmd.error.Error> = try {
                                 .Ok(qmd.cli.main.build_mcp_http()?)
                             } catch {
@@ -195,46 +211,77 @@ pub fn main() -> u8 {
                             }
                             match build_res {
                                 .Err(e) => qmd.cli.main.report_error(e),
-                                .Ok(build) => match build.embed {
-                                    .Local(model) => {
-                                        provide { qmd.cli.mcp.McpHttpApp(db_path, index, busy_ms, build.embed_error.clone()), qmd.embed.GgufEmbeddingSeq(model), qmd.rerank.NoopRerank } {
-                                            let run_res: Result<(), qmd.error.Error> = try {
-                                                .Ok(qmd.cli.mcp.run_http(port, daemon)?)
-                                            } catch {
-                                                e => .Err(e),
-                                            }
-                                            match run_res {
-                                                .Ok(_) => 0u8,
-                                                .Err(e) => qmd.cli.main.report_error(e),
-                                            }
+                                .Ok(build) => {
+                                    let embed_error: str = build.embed_error.clone()
+                                    let setup_res: Result<std.os.Fd, qmd.error.Error> = try {
+                                        qmd.cli.mcp.print_http_startup(port, daemon)?
+                                        .Ok(qmd.cli.mcp.bind_local(port)?)
+                                    } catch {
+                                        e => .Err(e),
+                                    }
+                                    match setup_res {
+                                        .Err(e) => qmd.cli.main.report_error(e),
+                                        .Ok(listener) => {
+                                            defer std.sys.Net.close_quiet(move listener)
+                                            match build.embed {
+                                            .Local(model) => {
+                                                provide {
+                                                    mcp.Sessions.Memory,
+                                                    qmd.cli.mcp.McpGate = qmd.cli.mcp.SerialMcpGate,
+                                                    qmd.cli.mcp.HttpTools(db_path, index, cfg, home, busy_ms, embed_error.clone()),
+                                                    qmd.cli.mcp.LocalMcpEmbed(model),
+                                                    mcp.Resources.None,
+                                                    mcp.Prompts.None,
+                                                    mcp.Completions.None,
+                                                    mcp.Events.None,
+                                                    mcp.Webhooks.None,
+                                                    mcp.TokenVerifier.None,
+                                                    qmd.cli.mcp.HealthRoutes,
+                                                } {
+                                                    mcp.serve_http_with(qmd.cli.mcp.server(), mcp.HttpConfig { path: "/" }, .None, listener)
+                                                }
+                                                0u8
+                                            },
+                                            .Remote(driver) => {
+                                                provide {
+                                                    mcp.Sessions.Memory,
+                                                    qmd.cli.mcp.McpGate = qmd.cli.mcp.SerialMcpGate,
+                                                    qmd.cli.mcp.HttpTools(db_path, index, cfg, home, busy_ms, embed_error.clone()),
+                                                    qmd.cli.mcp.RemoteMcpEmbed(driver),
+                                                    qmd.models.engine.HttpTransport,
+                                                    mcp.Resources.None,
+                                                    mcp.Prompts.None,
+                                                    mcp.Completions.None,
+                                                    mcp.Events.None,
+                                                    mcp.Webhooks.None,
+                                                    mcp.TokenVerifier.None,
+                                                    qmd.cli.mcp.HealthRoutes,
+                                                } {
+                                                    mcp.serve_http_with(qmd.cli.mcp.server(), mcp.HttpConfig { path: "/" }, .None, listener)
+                                                }
+                                                0u8
+                                            },
+                                            .None => {
+                                                provide {
+                                                    mcp.Sessions.Memory,
+                                                    qmd.cli.mcp.McpGate = qmd.cli.mcp.SerialMcpGate,
+                                                    qmd.cli.mcp.HttpTools(db_path, index, cfg, home, busy_ms, embed_error.clone()),
+                                                    qmd.cli.mcp.NoopMcpEmbed,
+                                                    mcp.Resources.None,
+                                                    mcp.Prompts.None,
+                                                    mcp.Completions.None,
+                                                    mcp.Events.None,
+                                                    mcp.Webhooks.None,
+                                                    mcp.TokenVerifier.None,
+                                                    qmd.cli.mcp.HealthRoutes,
+                                                } {
+                                                    mcp.serve_http_with(qmd.cli.mcp.server(), mcp.HttpConfig { path: "/" }, .None, listener)
+                                                }
+                                                0u8
+                                            },
                                         }
-                                    },
-                                    .Remote(driver) => {
-                                        provide { qmd.cli.mcp.McpHttpApp(db_path, index, busy_ms, build.embed_error.clone()), qmd.embed.RemoteEmbedding(driver), qmd.rerank.NoopRerank, qmd.models.engine.HttpTransport } {
-                                            let run_res: Result<(), qmd.error.Error> = try {
-                                                .Ok(qmd.cli.mcp.run_http(port, daemon)?)
-                                            } catch {
-                                                e => .Err(e),
-                                            }
-                                            match run_res {
-                                                .Ok(_) => 0u8,
-                                                .Err(e) => qmd.cli.main.report_error(e),
-                                            }
-                                        }
-                                    },
-                                    .None => {
-                                        provide { qmd.cli.mcp.McpHttpApp(db_path, index, busy_ms, build.embed_error.clone()), qmd.embed.NoopEmbedding, qmd.rerank.NoopRerank } {
-                                            let run_res: Result<(), qmd.error.Error> = try {
-                                                .Ok(qmd.cli.mcp.run_http(port, daemon)?)
-                                            } catch {
-                                                e => .Err(e),
-                                            }
-                                            match run_res {
-                                                .Ok(_) => 0u8,
-                                                .Err(e) => qmd.cli.main.report_error(e),
-                                            }
-                                        }
-                                    },
+                                        },
+                                    }
                                 },
                             }
                         },
