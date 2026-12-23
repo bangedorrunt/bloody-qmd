@@ -3,6 +3,7 @@ Package {
     version: "1.3.0"
     entry: "qmd.main"
     src: "src"
+    ffi: Ffi {}
     deps: [
         Dep { name: "yaml", source: .Blood }
         Dep { name: "verify", source: .Blood }
