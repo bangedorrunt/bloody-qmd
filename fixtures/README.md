@@ -63,3 +63,43 @@ commit the cached models.
   `embed_text`/`embed_title` with `qmd.chunk.prepare_document_chunks` and
   compare cosine > 0.999, and compare query embeddings against the recorded
   `vsearch` scores within 1e-4.
+
+## `rerank/`
+
+- `tiny_bert.gguf`: synthetic 2-layer `bert` model (embd 16, 2 heads, head
+  dim 8, FFN 32, context 32, F32 weights, UGM/t5 vocab 105) used for offline
+  graph and service tests. It exercises token/position/token-type embeddings,
+  LayerNorm, bidirectional attention, exact GELU FFN, the `cls` head, and the
+  HF XLM-Roberta pair template.
+- `tiny_bert.json`: 10 reference cases (query, document, token IDs, logit,
+  probability) from an independent Python implementation of the same graph
+  over the dequantized weights with exact erf GELU. `src/rerank_graph_tests.blood`
+  checks token IDs and logit/probability parity within 1e-4 (measured max
+  logit diff 1.19e-7).
+- `parity.json`: 20 query/document pairs (4 queries × 5 documents) with the
+  HF XLM-Roberta pair token IDs and four reference logits:
+  - `logit_hf` / `prob_hf`: HF `XLMRobertaForSequenceClassification`
+    (transformers 5.27.1, torch 2.16.0, float32) with the cached GGUF
+    Q4_K_M weights dequantized to f32 and the HF `XLMRobertaTokenizer` pair
+    template (`<s> query </s></s> doc </s>`). This is the primary parity
+    target (same weights as the pure-Blood engine, exact erf GELU).
+  - `logit_hf_orig`: the same HF model with its original f32 weights (shows
+    the Q4_K_M weight-quantization effect).
+  - `logit_llama_f32`: llama.cpp server 0.9.0 (build 12110) `/v1/rerank`
+    with `--embedding --pooling rank -fa off` on an F32-dequantized copy of
+    the GGUF, one document per request. llama.cpp uses a single `</s>`
+    between query and document for this UGM tokenizer (`add_sep=false`) and
+    the tanh GELU approximation, so these scores diverge from HF.
+  - `logit_llama_q4`: the same llama.cpp server on the cached Q4_K_M GGUF
+    (also quantizes activations to Q8_K for quantized matmul).
+  `src/rerank_graph_tests.blood` checks the pure-Blood logit against
+  `logit_hf` within 1e-3 (measured max diff 6.68e-6 over all 20 pairs) and
+  records the llama.cpp divergence (max 1.34).
+
+To regenerate the HF reference, load `BAAI/bge-reranker-v2-m3` with
+`transformers`, overwrite its state dict with the GGUF tensors dequantized to
+f32 (position embeddings shifted by 2 rows; GGUF row 0 equals HF row 2), and
+run the HF tokenizer/model on each pair. The llama.cpp references were
+generated with `llama-server --embedding --pooling rank --rerank -fa off`
+using one document per request (multi-document requests batch sequences and
+shift scores slightly). Do not commit the cached models or the F32 copy.

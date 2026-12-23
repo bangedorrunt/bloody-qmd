@@ -1,9 +1,9 @@
 namespace qmd.compute
 
 // Pure f32 compute primitives for the GGUF inference graphs: SIMD dot and
-// matvec/matmul (f32 and quantized weights), RMSNorm/LayerNorm, GELU/SiLU/
-// SwiGLU, softmax, NEOX RoPE, GQA attention with causal/SWA masks, mean
-// pooling, and the BERT cls head. Layouts follow llama.cpp: a weight tensor
+// matvec/matmul (f32 and quantized weights), RMSNorm/LayerNorm, GELU (tanh
+// and exact erf)/SiLU/SwiGLU, softmax, NEOX RoPE, GQA attention with
+// causal/SWA masks, mean pooling, and the BERT cls head. Layouts follow llama.cpp: a weight tensor
 // with GGUF dims `[in, out]` is row-major with `out` rows of `in` elements.
 
 /// Dot product of two f32 slices, using `f32x8` lanes with a scalar tail.
@@ -168,6 +168,11 @@ pub fn gelu_tanh(x: f32) -> f32 {
     let k: f32 = 0.7978845608028654f32
     let inner: f32 = k * (x + 0.044715f32 * x * x * x)
     0.5f32 * x * (1.0f32 + std.f32.tanh(inner))
+}
+
+/// Exact GELU (erf-based), matching HF/XLM-Roberta `hidden_act = "gelu"`.
+pub fn gelu_exact(x: f32) -> f32 {
+    0.5f32 * x * (1.0f32 + std.f32.erf(x * 0.7071067811865476f32))
 }
 
 /// SiLU / Swish: `x * sigmoid(x)`.

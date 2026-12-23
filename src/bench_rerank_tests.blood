@@ -1,0 +1,78 @@
+namespace qmd.bench_rerank_tests
+
+test "bench_rerank: 20 candidates sequential vs row-parallel" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.tasks.PoolTasks } {
+        let gate: Option<str> = std.sys.Env.var("QMD_BENCH")
+        if gate != .Some("1") {
+            assert gate != .Some("1")
+            return
+        }
+        let home: str = std.sys.Env.var("HOME") ?? ""
+        let path: str = "${home}/.cache/qmd/models/bge-reranker-v2-m3-Q4_K_M.gguf"
+        let exists: bool = try { std.sys.Fs.exists(path)? } catch { std.sys.IoError { .. } => false }
+        if !exists {
+            return
+        }
+        let model = qmd.rerank_graph.load_bert_with(path)?
+        let width: u64 = std.tasks.Tasks.width()
+        let query: str = "How does hybrid retrieval rank search results?"
+        let texts: [str; 20] = [
+            "Hybrid retrieval combines BM25 keyword matching with dense vector similarity. Reciprocal rank fusion merges keyword and semantic result lists.",
+            "The store keeps documents, chunks, vectors, and an FTS5 index in SQLite. Vectors are searched by brute-force cosine similarity.",
+            "A cross-encoder reranker scores each query-document pair and blends its relevance probability with the original RRF position.",
+            "Markdown documents are chunked at scored break points with overlap, and each chunk carries its heading path and title.",
+            "Query expansion asks a small language model for lex, vec, and hyde variants before the search pipeline runs.",
+            "The model cache stores GGUF files under the qmd cache directory and honors environment overrides for alternate paths.",
+            "BM25 scores are normalized to the unit interval before fusion so keyword and semantic lists are comparable.",
+            "The CLI formats search results as JSON, CSV, XML, Markdown, files, or a terminal table with hyperlinks.",
+            "EmbeddingGemma produces 768-dimensional embeddings from a mean-pooled transformer graph with a dense projection head.",
+            "The BERT reranker reads token, position, and token-type embeddings, runs 24 bidirectional layers, and applies a cls head.",
+            "A snippet extractor centers the reranker input on query terms and caps the text at roughly four thousand characters.",
+            "Collections map names to directories and glob patterns; context resolution attaches folder and collection metadata.",
+            "The daemon worker drives durable jobs and cron ticks, reclaiming expired leases after a crash.",
+            "SQLite FTS5 uses the porter and unicode61 tokenizers; bsqlite lacks bm25() so BM25 is computed in Blood.",
+            "Model downloads use HuggingFace URIs and a pin state machine tracks cache entries across processes.",
+            "The doctor command checks paths, collections, and model pins and reports issues with severity levels.",
+            "Search results carry document metadata, scores, snippets, and source labels for keyword and vector hits.",
+            "The chunker respects code fences and ATX headings so markdown structure is preserved in chunk boundaries.",
+            "Vector search deduplicates by content hash and breaks score ties deterministically before sorting.",
+            "The MCP server exposes compact search, read, and write tools at parity with the CLI commands.",
+        ]
+        let candidates: Vec<qmd.rerank.RerankCandidate> = Vec.with_capacity(20u64)
+        for i in 0..20u64 {
+            candidates.push(qmd.rerank.RerankCandidate {
+                key: "doc-${i}",
+                text: texts[i].clone(),
+                title: .Some("Document ${i}"),
+            })
+        }
+        let tokens: Vec<u64> = qmd.rerank_graph.tokenize_pair_with_max(
+            model,
+            query,
+            qmd.rerank.candidate_document(candidates[0]),
+            0u64,
+        )?
+        let n_tokens: u64 = tokens.len()
+        let _warm: Vec<qmd.rerank.Scored> = qmd.rerank.rerank_with_model(model, query, candidates)?
+        let t0: u64 = std.perf.now_ns()
+        let seq: Vec<qmd.rerank.Scored> = qmd.rerank.rerank_with_model(model, query, candidates)?
+        let t1: u64 = std.perf.now_ns()
+        let par: Vec<qmd.rerank.Scored> = qmd.rerank.rerank_with_model_par(model, query, candidates)?
+        let t2: u64 = std.perf.now_ns()
+        assert seq.len() == 20u64 && par.len() == 20u64
+        let max_diff: f32 = 0.0f32
+        for i in 0..20u64 {
+            let d: f32 = std.f32.abs(seq[i].score - par[i].score)
+            if d > max_diff { max_diff = d }
+        }
+        assert max_diff < 1e-4f32
+        let seq_ms: f64 = (t1 - t0).to_f64() / 1_000_000.0
+        let par_ms: f64 = (t2 - t1).to_f64() / 1_000_000.0
+        let seq_per: f64 = seq_ms / 20.0
+        let par_per: f64 = par_ms / 20.0
+        let speedup: f64 = seq_ms / par_ms
+        let msg: str = "threads=${width}\n20 candidates (first pair ${n_tokens} tokens): sequential ${seq_ms} ms (${seq_per} ms/pair), row-parallel ${par_ms} ms (${par_per} ms/pair), speedup ${speedup}x, max score diff ${max_diff}\n"
+        std.sys.write_text("/tmp/qmd_rerank_bench.txt", msg)?
+        let _x = dbg(msg)
+    }
+}
