@@ -43,3 +43,23 @@ each cached GGUF, run `llama-tokenize -m <model> --stdin --ids` (plus
 `--no-bos` / `--no-parse-special`) over the corpus, and re-run the dequant
 reference over sampled blocks. Keep the fixtures small and offline; do not
 commit the cached models.
+
+## `embed/`
+
+- `tiny_embed.gguf`: synthetic 6-layer `gemma-embedding` model (embd 32,
+  4 query heads / 1 KV head, head dim 8, FFN 64, SWA window 4, RoPE bases
+  1e4 / 1e3, Q8_0 matrices, F32 norms, SPM vocab 268) used for offline graph
+  tests. It exercises both SWA layers (`il % 6 < 5`) and a global layer
+  (`il = 5`).
+- `tiny_embed.json`: 9 reference cases (text, token IDs, 32-dim vector) from
+  an independent Python implementation of the same graph over the dequantized
+  weights. `src/embed_graph_tests.blood` checks token IDs and cosine > 0.9999
+  (measured min cosine 0.9999998).
+- `parity.json`: Rust qmd v1.3.0 reference embeddings for a 7-doc corpus
+  (`arch.md`, `code.md`, `hello.md`, `long.md` 3 chunks, `medium.md`,
+  `search.md`, `unicode.md`; 9 chunks total, 768-dim) plus 5 `qmd vsearch
+  --json` cosine score maps. Generated with the Rust qmd binary (`qmd embed`,
+  `qmd vsearch`) on a temporary collection; the tests reconstruct each chunk's
+  `embed_text`/`embed_title` with `qmd.chunk.prepare_document_chunks` and
+  compare cosine > 0.999, and compare query embeddings against the recorded
+  `vsearch` scores within 1e-4.

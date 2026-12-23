@@ -1,9 +1,10 @@
 # Pure-Blood GGUF inference plan
 
 Status: Phase 0 feasibility study (2026-12-23); Phase 3a engine core
-implemented (2026-12-23). This document covers the three GGUF models qmd
-v1.3.0 uses and the path to running them in pure Blood: no Rust, no C, no FFI,
-no llama.cpp.
+implemented (2026-12-23); Phase 3b EmbeddingGemma graph + GGUF embedding
+engine implemented (2026-12-23). This document covers the three GGUF models
+qmd v1.3.0 uses and the path to running them in pure Blood: no Rust, no C, no
+FFI, no llama.cpp.
 
 ## Phase 3a implementation status
 
@@ -38,8 +39,46 @@ The engine core is implemented and tested in pure Blood:
   dequantized naive, attention-mask invariants, softmax, RoPE norm, and
   tokenizer determinism/roundtrip.
 
-Remaining phases: embedding graph (3b), BERT rerank graph (3c), Qwen3
-generation graph + KV cache + sampler (3d), and engine/CLI/MCP integration.
+## Phase 3b implementation status
+
+The EmbeddingGemma graph and GGUF embedding engine are implemented and tested
+in pure Blood:
+
+- **Graph** (`src/embed_graph.blood`): `GemmaModel`/`load_gemma_with`,
+  token embedding lookup + `sqrt(n_embd)` scaling, 24-layer forward pass with
+  per-layer SWA 5:1 pattern (`il % 6 < 5` SWA, `il % 6 == 5` global), per-layer
+  RoPE base (1e4 SWA / 1e6 full), per-head Q/K RMSNorm, NEOX RoPE table, GQA
+  bidirectional attention with symmetric SWA window 512, RMSNorm, GEGLU FFN,
+  post-attention/post-FFN RMSNorm before residual add, final RMSNorm, mean
+  pool over all tokens, `dense_2` → `dense_3` with no activation, 768-dim raw
+  output. Batched quantized matmul (`matmul_quant_rows`) dequantizes each row
+  once and dots all tokens; `matmul_quant_rows_par` parallelizes over token
+  chunks.
+- **Service layer** (`src/embed.blood`): `load_default_gguf` honors
+  `QMD_EMBED_MODEL`, `QMD_MAX_TOKENS`, and the model cache path helpers;
+  `GgufEmbedding` (row-parallel) and `GgufEmbeddingSeq` (sequential) implement
+  the Phase 2 `EmbeddingEngine` service (`embed_document` via `fmt_document`,
+  `embed_query` via `fmt_query`). `RemoteEmbedding`/`NoopEmbedding` unchanged.
+- **Fixtures** (`fixtures/embed/`): `tiny_embed.gguf` + `tiny_embed.json`
+  (6-layer synthetic `gemma-embedding` model, 9 reference cases, min cosine
+  0.9999998) and `parity.json` (Rust qmd reference embeddings for a 7-doc
+  corpus, 9 chunks, plus 5 `qmd vsearch` query-score cases).
+- **Parity**: real model full corpus 9 chunks min cosine 0.9999988 (dim 768);
+  5 queries max `vsearch` score diff 6.48e-5; sequential vs row-parallel
+  cosine 0.9999999. The default `blood test` runs a 2-doc/2-query subset
+  (min cosine 0.9999995, max score diff 3.44e-5); `QMD_PARITY_FULL=1` runs the
+  full corpus.
+- **Benchmark** (Mikasa M4 Max, 14 threads, release, 512-token document):
+  tokenize 121 ms; graph single-thread 5.66 s (90.5 tok/s); row-parallel
+  1.24 s (414 tok/s), total 1.36 s including tokenization; cosine 1.0. Short
+  query: 150 ms sequential, 81 ms parallel.
+- **Tests**: 297 tests pass (`blood check`, `blood test`, `blood lint`,
+  `blood build` green). `src/embed_graph_tests.blood` covers graph components,
+  property tests, tiny-model parity, gated real-model parity, and loader/env
+  behavior; `src/bench_embed_tests.blood` is the gated benchmark.
+
+Remaining phases: BERT rerank graph (3c), Qwen3 generation graph + KV cache +
+sampler (3d), and engine/CLI/MCP integration.
 
 ## 1. What `pkg/gguf` gives us
 
@@ -388,9 +427,11 @@ Optimizations to try after correctness:
    fixtures, microbenchmarks + threading benchmark. Gate: tokenizer parity on
    the fixture corpus, dequant parity ≤ 1e-5, Q8_0 matmul ≥ 10 GFLOP/s
    single-thread. All met; see the Phase 3a status section above.
-2. **Phase 2 — embedding**: EmbeddingGemma graph + mean pool + dense head;
-   parity vs qmd embeddings (cosine > 0.999, dim 768); benchmark 512-token
-   document.
+2. **Phase 2 — embedding (done as Phase 3b)**: EmbeddingGemma graph + mean
+   pool + dense head; parity vs qmd embeddings (cosine > 0.999, dim 768);
+   benchmark 512-token document. Results: min cosine 0.9999988, dim 768;
+   5.66 s single-thread / 1.24 s row-parallel (14 threads) for 512 tokens;
+   see the Phase 3b status section above.
 3. **Phase 3 — rerank**: BERT graph + cls head + sigmoid; parity vs llama.cpp
    server `/v1/rerank`; document the qmd rerank mismatch; benchmark 20
    candidates.
@@ -405,9 +446,11 @@ Optimizations to try after correctness:
 - **Rerank mismatch (high)**: qmd's Qwen3 template/yes-no logits vs the BERT
   `bge-reranker-v2-m3` model. Decide the parity target (llama.cpp server or
   HF) and document the divergence.
-- **EmbeddingGemma details**: dense_2/dense_3 activation (llama.cpp has none),
-  mean pooling over all tokens, `sqrt(n_embd)` input scaling, 5:1 SWA pattern,
-  bidirectional attention, per-layer RoPE base. Verify against qmd output.
+- **EmbeddingGemma details (resolved in Phase 3b)**: dense_2/dense_3 have no
+  activation, mean pooling is over all tokens, input embeddings are scaled by
+  `sqrt(n_embd)`, SWA pattern is `il % 6 < 5` with symmetric window 512,
+  attention is bidirectional, and per-layer RoPE base is 1e4 (SWA) / 1e6
+  (global). Verified against Rust qmd output (min cosine 0.9999988).
 - **Tokenizer parity**: SPM merge algorithm (not Viterbi), UGM normalization
   (no charsmap in this GGUF; `add_space_prefix`), BPE qwen2 regex lookahead.
   Generate reference fixtures from llama.cpp.

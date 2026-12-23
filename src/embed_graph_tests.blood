@@ -1,0 +1,648 @@
+namespace qmd.embed_graph_tests
+
+priv fn read_u64_array(c: std.json.Cursor) -> Vec<u64> fails { std.json.Bad } {
+    let out: Vec<u64> = []
+    let it: std.json.Cursor = c
+    loop {
+        let next: Option<std.json.Cursor> = it.next_elem()?
+        match next {
+            .Some(e) => out.push(e.as_u64()?),
+            .None => break,
+        }
+    }
+    out
+}
+
+priv fn read_f32_array(c: std.json.Cursor) -> Vec<f32> fails { std.json.Bad } {
+    let out: Vec<f32> = []
+    let it: std.json.Cursor = c
+    loop {
+        let next: Option<std.json.Cursor> = it.next_elem()?
+        match next {
+            .Some(e) => out.push(e.as_f64()?.to_f32()),
+            .None => break,
+        }
+    }
+    out
+}
+
+priv fn read_f32_matrix(c: std.json.Cursor) -> Vec<Vec<f32>> fails { std.json.Bad } {
+    let out: Vec<Vec<f32>> = []
+    let it: std.json.Cursor = c
+    loop {
+        let next: Option<std.json.Cursor> = it.next_elem()?
+        match next {
+            .Some(e) => out.push(read_f32_array(e)?),
+            .None => break,
+        }
+    }
+    out
+}
+
+priv fn tiny_cfg() -> qmd.embed_graph.GemmaConfig {
+    qmd.embed_graph.GemmaConfig {
+        block_count: 24u64,
+        embd: 768u64,
+        ffn: 1152u64,
+        n_heads: 3u64,
+        n_kv_heads: 1u64,
+        head_dim: 256u64,
+        context_length: 2048u64,
+        rope_base: 1000000.0f32,
+        rope_base_swa: 10000.0f32,
+        rms_eps: 1e-6f32,
+        sliding_window: 512u64,
+        dense_2_in: 768u64,
+        dense_2_out: 3072u64,
+        dense_3_in: 3072u64,
+        dense_3_out: 768u64,
+    }
+}
+
+test "embed_graph: SWA pattern, per-layer rope base, and attention mask" {
+    let cfg = tiny_cfg()
+    for il in 0..24u64 {
+        let swa: bool = il % 6u64 < 5u64
+        assert qmd.embed_graph.is_swa_layer(il) == swa
+        let base: f32 = qmd.embed_graph.layer_rope_base(cfg, il)
+        if swa {
+            assert base == 10000.0f32
+        } else {
+            assert base == 1000000.0f32
+        }
+        let mask = qmd.embed_graph.layer_mask(cfg, il)
+        assert !mask.causal
+        if swa {
+            assert mask.swa == qmd.compute.SwaType.Symmetric
+            assert mask.window == 512u64
+            assert qmd.compute.mask_allows(mask, 0u64, 256u64)
+            assert !qmd.compute.mask_allows(mask, 0u64, 257u64)
+            assert qmd.compute.mask_allows(mask, 512u64, 300u64)
+            assert !qmd.compute.mask_allows(mask, 512u64, 255u64)
+        } else {
+            assert mask.swa == qmd.compute.SwaType.None
+            assert qmd.compute.mask_allows(mask, 0u64, 2047u64)
+            assert qmd.compute.mask_allows(mask, 2047u64, 0u64)
+        }
+    }
+}
+
+test "embed_graph: rope table matches rope_neox_seq" {
+    let seq: u64 = 7u64
+    let heads: u64 = 3u64
+    let head_dim: u64 = 8u64
+    let n: u64 = seq * heads * head_dim
+    let a: Vec<f32> = []
+    let b: Vec<f32> = []
+    for i in 0..n {
+        let v: f32 = (i.to_f32() * 0.13f32) - 1.7f32
+        a.push(v)
+        b.push(v)
+    }
+    let table = qmd.embed_graph.build_rope_table(10000.0f32, seq, head_dim)
+    let ad: [f32] = a.slice_mut(0u64, n)
+    assert qmd.embed_graph.apply_rope_table(mut ad, seq, heads, head_dim, table)
+    let bd: [f32] = b.slice_mut(0u64, n)
+    assert qmd.compute.rope_neox_seq(mut bd, seq, heads, head_dim, 10000.0f32, 0u64)
+    for i in 0..n {
+        assert std.f32.abs(a[i] - b[i]) < 1e-4f32
+    }
+}
+
+test "embed_graph: rms_norm_in_place matches rms_norm" {
+    let n: u64 = 37u64
+    let x: Vec<f32> = []
+    let w: Vec<f32> = []
+    for i in 0..n {
+        x.push((i.to_f32() * 0.07f32) - 1.2f32)
+        w.push(0.5f32 + (i.to_f32() * 0.03f32))
+    }
+    let out: Vec<f32> = qmd.embed_graph.zeros_f32(n)
+    let dst: [f32] = out.slice_mut(0u64, n)
+    assert qmd.compute.rms_norm(x, w, 1e-6f32, mut dst)
+    let copy: Vec<f32> = x.clone()
+    let cd: [f32] = copy.slice_mut(0u64, n)
+    assert qmd.embed_graph.rms_norm_in_place(mut cd, w, 1e-6f32)
+    for i in 0..n {
+        assert std.f32.abs(out[i] - copy[i]) < 1e-5f32
+    }
+}
+
+test "embed_graph: geglu matches gelu_tanh * up" {
+    let gate: [f32] = [-2.0f32, -0.5f32, 0.0f32, 0.7f32, 3.0f32]
+    let up: [f32] = [1.0f32, 2.0f32, -1.0f32, 0.5f32, 4.0f32]
+    let out: Vec<f32> = qmd.embed_graph.zeros_f32(5u64)
+    let dst: [f32] = out.slice_mut(0u64, 5u64)
+    assert qmd.embed_graph.geglu(gate, up, mut dst)
+    for i in 0..5u64 {
+        let want: f32 = qmd.compute.gelu_tanh(gate[i]) * up[i]
+        assert std.f32.abs(out[i] - want) < 1e-6f32
+    }
+}
+
+test "embed_graph: matmul_quant_rows matches matmul_quant" {
+    let in_dim: u64 = 128u64
+    let out_dim: u64 = 24u64
+    let batch: u64 = 5u64
+    let w: Vec<u8> = qmd.bench.make_q8_0(out_dim, in_dim)
+    let x: Vec<f32> = []
+    for i in 0..(batch * in_dim) {
+        x.push((i.to_f32() * 0.011f32) - 0.7f32)
+    }
+    let want: Vec<f32> = qmd.embed_graph.zeros_f32(batch * out_dim)
+    let got: Vec<f32> = qmd.embed_graph.zeros_f32(batch * out_dim)
+    let wd: [f32] = want.slice_mut(0u64, batch * out_dim)
+    let gd: [f32] = got.slice_mut(0u64, batch * out_dim)
+    assert qmd.compute.matmul_quant(8u32, w, in_dim, out_dim, x, mut wd, batch)
+    assert qmd.embed_graph.matmul_quant_rows(8u32, w, in_dim, out_dim, x, mut gd, batch)
+    for i in 0..(batch * out_dim) {
+        assert std.f32.abs(want[i] - got[i]) < 1e-4f32
+    }
+}
+
+test "embed_graph: matmul_quant_rows_par matches sequential" {
+    provide { std.tasks.PoolTasks } {
+        let in_dim: u64 = 128u64
+        let out_dim: u64 = 24u64
+        let batch: u64 = 40u64
+        let w: Vec<u8> = qmd.bench.make_q8_0(out_dim, in_dim)
+        let x: Vec<f32> = []
+        for i in 0..(batch * in_dim) {
+            x.push((i.to_f32() * 0.009f32) - 0.5f32)
+        }
+        let seq: Vec<f32> = qmd.embed_graph.zeros_f32(batch * out_dim)
+        let par: Vec<f32> = qmd.embed_graph.zeros_f32(batch * out_dim)
+        let sd: [f32] = seq.slice_mut(0u64, batch * out_dim)
+        let pd: [f32] = par.slice_mut(0u64, batch * out_dim)
+        assert qmd.embed_graph.matmul_quant_rows(8u32, w, in_dim, out_dim, x, mut sd, batch)
+        assert qmd.embed_graph.matmul_quant_rows_par(8u32, w, in_dim, out_dim, x, mut pd, batch)
+        for i in 0..(batch * out_dim) {
+            assert std.f32.abs(seq[i] - par[i]) < 1e-4f32
+        }
+    }
+}
+
+test "embed_graph: token limit resolution" {
+    assert qmd.embed_graph.hardware_safe_ctx(36_000_000_000u64) > 29000u64
+    assert qmd.embed_graph.hardware_safe_ctx(36_000_000_000u64) < 31000u64
+    assert qmd.embed_graph.hardware_safe_ctx(0u64) == 1u64
+    assert qmd.embed_graph.default_max_tokens(2048u64, 30000u64) == 2048u64
+    assert qmd.embed_graph.default_max_tokens(0u64, 30000u64) == 2048u64
+    assert qmd.embed_graph.default_max_tokens(2048u64, 512u64) == 512u64
+    assert qmd.embed_graph.resolve_max_tokens(2048u64, 30000u64, .Some("1024")) == 1024u64
+    assert qmd.embed_graph.resolve_max_tokens(2048u64, 30000u64, .Some("bad")) == 2048u64
+    assert qmd.embed_graph.resolve_max_tokens(2048u64, 30000u64, .None) == 2048u64
+}
+
+test "embed_graph: tiny model matches reference vectors" {
+    provide { std.sys.SystemFs } {
+        let model = qmd.embed_graph.load_gemma_with("fixtures/embed/tiny_embed.gguf")?
+        assert model.cfg.block_count == 6u64
+        assert model.cfg.embd == 32u64
+        assert model.cfg.ffn == 64u64
+        assert model.cfg.n_heads == 4u64
+        assert model.cfg.n_kv_heads == 1u64
+        assert model.cfg.head_dim == 8u64
+        assert model.cfg.sliding_window == 4u64
+        assert model.cfg.rope_base == 10000.0f32
+        assert model.cfg.rope_base_swa == 1000.0f32
+        assert model.cfg.dense_2_out == 64u64
+        assert model.cfg.dense_3_out == 32u64
+        assert model.layers.len() == 6u64
+        assert model.max_tokens == 64u64
+        let text: str = std.sys.Fs.read_text("fixtures/embed/tiny_embed.json")?
+        let bytes: [u8] = text
+        let root: std.json.Cursor = std.json.Cursor.new(bytes)
+        let cases: std.json.Cursor = root.field("cases")?
+        let it: std.json.Cursor = cases
+        let count: u64 = 0u64
+        let min_cos: f32 = 1.0f32
+        loop {
+            let next: Option<std.json.Cursor> = it.next_elem()?
+            match next {
+                .Some(c) => {
+                    let input: str = c.field("text")?.as_str()?
+                    let want_tokens: Vec<u64> = read_u64_array(c.field("tokens")?)?
+                    let want_vec: Vec<f32> = read_f32_array(c.field("vector")?)?
+                    let got_tokens: Vec<u64> = qmd.embed_graph.tokenize_for_embed(model, input, 0u64)?
+                    assert got_tokens == want_tokens
+                    let got: Vec<f32> = qmd.embed_graph.embed_tokens(model, got_tokens)?
+                    assert got.len() == 32u64
+                    let cos: f32 = qmd.embed.cosine_similarity(got, want_vec)
+                    assert cos > 0.9999f32
+                    if cos < min_cos { min_cos = cos }
+                    count += 1u64
+                },
+                .None => break,
+            }
+        }
+        assert count == 9u64
+        let _x = dbg("tiny model: ${count} cases, min cosine ${min_cos}")
+    }
+}
+
+test "embed_graph: tiny model parallel matches sequential" {
+    provide { std.sys.SystemFs, std.tasks.PoolTasks } {
+        let model = qmd.embed_graph.load_gemma_with("fixtures/embed/tiny_embed.gguf")?
+        let tokens: Vec<u64> = qmd.embed_graph.tokenize_for_embed(model, "hello world test hello", 0u64)?
+        let seq: Vec<f32> = qmd.embed_graph.embed_tokens(model, tokens)?
+        let par: Vec<f32> = qmd.embed_graph.embed_tokens_par(model, tokens)?
+        assert seq.len() == 32u64 && par.len() == 32u64
+        for i in 0..32u64 {
+            assert std.f32.abs(seq[i] - par[i]) < 1e-4f32
+        }
+    }
+}
+
+test "embed_graph: document and query prefixes" {
+    provide { std.sys.SystemFs } {
+        let model = qmd.embed_graph.load_gemma_with("fixtures/embed/tiny_embed.gguf")?
+        let doc: Vec<f32> = qmd.embed_graph.embed_document(model, "hello world", .Some("Title"))?
+        let want_doc: Vec<f32> = qmd.embed_graph.embed_formatted(model, "title: Title | text: hello world")?
+        assert qmd.embed.cosine_similarity(doc, want_doc) > 0.9999f32
+        let q: Vec<f32> = qmd.embed_graph.embed_query(model, "hello world")?
+        let want_q: Vec<f32> = qmd.embed_graph.embed_formatted(model, "task: search result | query: hello world")?
+        assert qmd.embed.cosine_similarity(q, want_q) > 0.9999f32
+        assert qmd.embed_graph.count_tokens(model, "hello world") == 11u64
+    }
+}
+
+test "embed_graph: invalid inputs fail cleanly" {
+    provide { std.sys.SystemFs } {
+        let model = qmd.embed_graph.load_gemma_with("fixtures/embed/tiny_embed.gguf")?
+        let empty_ok: bool = try {
+            let _v = qmd.embed_graph.embed_tokens(model, [])?
+            true
+        } catch {
+            qmd.error.Error.Model(_) => false
+            _ => ?
+        }
+        assert !empty_ok
+        let oob_ok: bool = try {
+            let _v = qmd.embed_graph.embed_tokens(model, [999999u64])?
+            true
+        } catch {
+            qmd.error.Error.Model(_) => false
+            _ => ?
+        }
+        assert !oob_ok
+        let arch_ok: bool = try {
+            let _m = qmd.embed_graph.load_gemma_with("fixtures/tiny.gguf")?
+            true
+        } catch {
+            qmd.error.Error.Model(_) => false
+            _ => ?
+        }
+        assert !arch_ok
+    }
+}
+
+test "embed_graph: GGUF embedding service layer matches direct calls" {
+    provide { std.sys.SystemFs, std.tasks.PoolTasks } {
+        let model = qmd.embed_graph.load_gemma_with("fixtures/embed/tiny_embed.gguf")?
+        let direct_doc: Vec<f32> = qmd.embed_graph.embed_document(model, "hello world", .Some("T"))?
+        let direct_q: Vec<f32> = qmd.embed_graph.embed_query(model, "hello world")?
+        provide { qmd.embed.GgufEmbedding(model) } {
+            let via_doc: Vec<f32> = qmd.embed.EmbeddingEngine.embed_document("hello world", .Some("T"))?
+            let via_q: Vec<f32> = qmd.embed.EmbeddingEngine.embed_query("hello world")?
+            assert qmd.embed.cosine_similarity(direct_doc, via_doc) > 0.9999f32
+            assert qmd.embed.cosine_similarity(direct_q, via_q) > 0.9999f32
+        }
+        provide { qmd.embed.GgufEmbeddingSeq(model) } {
+            let via_doc: Vec<f32> = qmd.embed.EmbeddingEngine.embed_document("hello world", .Some("T"))?
+            let via_q: Vec<f32> = qmd.embed.EmbeddingEngine.embed_query("hello world")?
+            assert qmd.embed.cosine_similarity(direct_doc, via_doc) > 0.9999f32
+            assert qmd.embed.cosine_similarity(direct_q, via_q) > 0.9999f32
+        }
+    }
+}
+
+struct ParityDoc {
+    path: str
+    title: str
+    body: str
+    vectors: Vec<Vec<f32>>
+}
+
+priv fn cached_embed_model_path() -> Option<str> needs { std.sys.Env, std.sys.Fs } {
+    let home: str = match std.sys.Env.var("HOME") {
+        .Some(h) => h
+        .None => return .None
+    }
+    let path: str = "${home}/.cache/qmd/models/embeddinggemma-300M-Q8_0.gguf"
+    let exists: bool = try { std.sys.Fs.exists(path)? } catch { std.sys.IoError { .. } => false }
+    if exists { .Some(path) } else { .None }
+}
+
+priv fn parse_parity_docs(root: std.json.Cursor) -> Vec<ParityDoc> fails { std.json.Bad } {
+    let docs: Vec<ParityDoc> = []
+    let it: std.json.Cursor = root.field("docs")?
+    loop {
+        let next: Option<std.json.Cursor> = it.next_elem()?
+        match next {
+            .Some(c) => {
+                let path: str = c.field("path")?.as_str()?
+                let title: str = c.field("title")?.as_str()?
+                let body: str = c.field("body")?.as_str()?
+                let vectors: Vec<Vec<f32>> = read_f32_matrix(c.field("vectors")?)?
+                docs.push(ParityDoc { path, title, body, vectors })
+            },
+            .None => break,
+        }
+    }
+    docs
+}
+
+priv fn allowed_contains(allowed: Vec<str>, name: str) -> bool {
+    for a in allowed {
+        if a == name {
+            return true
+        }
+    }
+    false
+}
+
+priv fn check_parity_docs(model: qmd.embed_graph.GemmaModel, docs: Vec<ParityDoc>, allowed: Vec<str>) -> (u64, f32) needs { std.tasks.Tasks } fails { qmd.error.Error } {
+    let chunker = qmd.chunk.Chunker.default()
+    let checked: u64 = 0u64
+    let min_cos: f32 = 1.0f32
+    for d in docs {
+        if !allowed_contains(allowed, d.path) {
+            continue
+        }
+        let ctx = qmd.chunk.DocumentContext.new("ref", d.path, d.title, .None)
+        let prepared = qmd.chunk.prepare_document_chunks(chunker, ctx, d.body)
+        assert prepared.len() == d.vectors.len()
+        for i in 0..prepared.len() {
+            let et: str = prepared[i].embed_text.clone()
+            let ti: str = prepared[i].embed_title.clone()
+            let got: Vec<f32> = qmd.embed_graph.embed_document_par(model, et, .Some(ti))?
+            assert got.len() == 768u64
+            let want: Vec<f32> = d.vectors[i].clone()
+            let cos: f32 = qmd.embed.cosine_similarity(got, want)
+            assert cos > 0.999f32
+            if cos < min_cos { min_cos = cos }
+            checked += 1u64
+        }
+    }
+    (checked, min_cos)
+}
+
+priv fn check_parity_queries(model: qmd.embed_graph.GemmaModel, root: std.json.Cursor, docs: Vec<ParityDoc>, allowed: Vec<str>) -> (u64, f32) needs { std.tasks.Tasks } fails { qmd.error.Error, std.json.Bad } {
+    let qit: std.json.Cursor = root.field("queries")?
+    let qcount: u64 = 0u64
+    let max_diff: f32 = 0.0f32
+    loop {
+        let next: Option<std.json.Cursor> = qit.next_elem()?
+        match next {
+            .Some(qc) => {
+                let query: str = qc.field("query")?.as_str()?
+                if !allowed_contains(allowed, query) {
+                    continue
+                }
+                let qvec: Vec<f32> = qmd.embed_graph.embed_query_par(model, query)?
+                assert qvec.len() == 768u64
+                let scores: std.json.Cursor = qc.field("scores")?
+                let sit: std.json.Cursor = scores
+                loop {
+                    let fnext: Option<std.json.Field> = sit.next_field()?
+                    match fnext {
+                        .Some(f) => {
+                            let path: str = f.key_str()?
+                            let want_score: f32 = f.value.as_f64()?.to_f32()
+                            let found: bool = false
+                            let best: f32 = -2.0f32
+                            for d in docs {
+                                if d.path == path {
+                                    found = true
+                                    for v in d.vectors {
+                                        let c: f32 = qmd.embed.cosine_similarity(qvec, v)
+                                        if c > best { best = c }
+                                    }
+                                }
+                            }
+                            assert found
+                            let diff: f32 = std.f32.abs(best - want_score)
+                            assert diff < 1e-4f32
+                            if diff > max_diff { max_diff = diff }
+                        },
+                        .None => break,
+                    }
+                }
+                qcount += 1u64
+            },
+            .None => break,
+        }
+    }
+    (qcount, max_diff)
+}
+
+test "embed_graph parity: real model vs Rust qmd (subset)" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.tasks.PoolTasks } {
+        let text: str = std.sys.Fs.read_text("fixtures/embed/parity.json")?
+        let bytes: [u8] = text
+        let root: std.json.Cursor = std.json.Cursor.new(bytes)
+        let docs: Vec<ParityDoc> = parse_parity_docs(root)?
+        assert docs.len() == 7u64
+        if cached_embed_model_path() is .Some(model_path) {
+            let model = qmd.embed_graph.load_gemma_with(model_path)?
+            let (checked, min_cos) = check_parity_docs(model, docs, ["hello.md", "unicode.md"])?
+            assert checked == 2u64
+            let (qcount, max_diff) = check_parity_queries(model, root, docs, ["quick brown fox", "café résumé 日本語"])?
+            assert qcount == 2u64
+            let _x = dbg("parity subset: ${checked} docs min cosine ${min_cos}; ${qcount} queries max score diff ${max_diff}")
+        } else {
+            assert cached_embed_model_path() == .None
+        }
+    }
+}
+
+test "embed_graph parity: full corpus (QMD_PARITY_FULL=1)" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.tasks.PoolTasks } {
+        let text: str = std.sys.Fs.read_text("fixtures/embed/parity.json")?
+        let bytes: [u8] = text
+        let root: std.json.Cursor = std.json.Cursor.new(bytes)
+        let docs: Vec<ParityDoc> = parse_parity_docs(root)?
+        assert docs.len() == 7u64
+        let gate: Option<str> = std.sys.Env.var("QMD_PARITY_FULL")
+        if gate == .Some("1") {
+            if cached_embed_model_path() is .Some(model_path) {
+                let model = qmd.embed_graph.load_gemma_with(model_path)?
+                let all_docs: Vec<str> = ["arch.md", "code.md", "hello.md", "long.md", "medium.md", "search.md", "unicode.md"]
+                let (checked, min_cos) = check_parity_docs(model, docs, all_docs)?
+                assert checked == 9u64
+                let all_queries: Vec<str> = ["quick brown fox", "hybrid retrieval ranking", "café résumé 日本語", "sqlite storage architecture", "hello world"]
+                let (qcount, max_diff) = check_parity_queries(model, root, docs, all_queries)?
+                assert qcount == 5u64
+                let seq: Vec<f32> = qmd.embed_graph.embed_query(model, "quick brown fox")?
+                let par: Vec<f32> = qmd.embed_graph.embed_query_par(model, "quick brown fox")?
+                let seq_par_cos: f32 = qmd.embed.cosine_similarity(seq, par)
+                assert seq_par_cos > 0.99999f32
+                let msg: str = "parity full: ${checked} chunks min cosine ${min_cos}; ${qcount} queries max score diff ${max_diff}; seq/par cosine ${seq_par_cos}"
+                std.sys.write_text("/tmp/qmd_parity_full.txt", msg)?
+                let _x = dbg(msg)
+            } else {
+                assert cached_embed_model_path() == .None
+            }
+        } else {
+            assert gate != .Some("1")
+        }
+    }
+}
+
+test "embed_graph: token embedding lookup matches dequantized row" {
+    provide { std.sys.SystemFs } {
+        let model = qmd.embed_graph.load_gemma_with("fixtures/embed/tiny_embed.gguf")?
+        let out: Vec<f32> = qmd.embed_graph.zeros_f32(32u64)
+        let dst: [f32] = out.slice_mut(0u64, 32u64)
+        assert qmd.embed_graph.lookup_token_embedding(model, 5u64, mut dst)
+        let span = model.token_embd
+        let all: [u8] = model.file.data.view_of()
+        let row_bytes: u64 = 34u64
+        let row: [u8] = all[span.offset + 5u64 * row_bytes..span.offset + 5u64 * row_bytes + row_bytes]
+        let want: Vec<f32> = qmd.embed_graph.zeros_f32(32u64)
+        let wd: [f32] = want.slice_mut(0u64, 32u64)
+        assert qmd.dequant.dequant_row(span.ggml_type, row, 32u64, mut wd)
+        let scale: f32 = std.f32.sqrt(32.0f32)
+        for i in 0..32u64 {
+            assert std.f32.abs(out[i] - want[i] * scale) < 1e-5f32
+        }
+        let bad: Vec<f32> = qmd.embed_graph.zeros_f32(32u64)
+        let bd: [f32] = bad.slice_mut(0u64, 32u64)
+        assert !qmd.embed_graph.lookup_token_embedding(model, 999999u64, mut bd)
+    }
+}
+
+test "embed_graph: dense head matches manual matvec" {
+    provide { std.sys.SystemFs } {
+        let model = qmd.embed_graph.load_gemma_with("fixtures/embed/tiny_embed.gguf")?
+        let pooled: Vec<f32> = []
+        for i in 0..32u64 {
+            pooled.push((i.to_f32() * 0.03f32) - 0.4f32)
+        }
+        let got: Vec<f32> = qmd.embed_graph.apply_dense_head(model, pooled)?
+        assert got.len() == 32u64
+        let zero_span = qmd.embed_graph.TensorSpan { offset: 0u64, len: 0u64, ggml_type: 0u32, n_dims: 0u32, dims: [0u64; 4] }
+        let d2_span = model.dense_2 ?? zero_span
+        let d3_span = model.dense_3 ?? zero_span
+        assert d2_span.len > 0u64 && d3_span.len > 0u64
+        let all: [u8] = model.file.data.view_of()
+        let mid: Vec<f32> = qmd.embed_graph.zeros_f32(64u64)
+        let md: [f32] = mid.slice_mut(0u64, 64u64)
+        let d2_w: [u8] = all[d2_span.offset..d2_span.offset + d2_span.len]
+        assert qmd.compute.matvec_quant(d2_span.ggml_type, d2_w, 32u64, 64u64, pooled, mut md)
+        let want: Vec<f32> = qmd.embed_graph.zeros_f32(32u64)
+        let wd: [f32] = want.slice_mut(0u64, 32u64)
+        let d3_w: [u8] = all[d3_span.offset..d3_span.offset + d3_span.len]
+        assert qmd.compute.matvec_quant(d3_span.ggml_type, d3_w, 64u64, 32u64, mid, mut wd)
+        for i in 0..32u64 {
+            assert std.f32.abs(got[i] - want[i]) < 1e-5f32
+        }
+    }
+}
+
+test "embed_graph: mean pool averages token rows" {
+    let h: [f32] = [1.0f32, 2.0f32, 3.0f32, 4.0f32, 5.0f32, 6.0f32, 7.0f32, 8.0f32, 9.0f32, 10.0f32, 11.0f32, 12.0f32]
+    let out: Vec<f32> = qmd.embed_graph.zeros_f32(4u64)
+    let dst: [f32] = out.slice_mut(0u64, 4u64)
+    assert qmd.compute.mean_pool(h, 3u64, 4u64, mut dst)
+    assert out[0] == 5.0f32 && out[1] == 6.0f32 && out[2] == 7.0f32 && out[3] == 8.0f32
+}
+
+test "embed_graph: matmul_quant_rows property over shapes" {
+    let shapes: [(u64, u64, u64); 4] = [(32u64, 8u64, 1u64), (64u64, 16u64, 3u64), (128u64, 24u64, 7u64), (32u64, 4u64, 9u64)]
+    for si in 0..shapes.len() {
+        let in_dim: u64 = shapes[si].0
+        let out_dim: u64 = shapes[si].1
+        let batch: u64 = shapes[si].2
+        let w: Vec<u8> = qmd.bench.make_q8_0(out_dim, in_dim)
+        let x: Vec<f32> = []
+        for i in 0..(batch * in_dim) {
+            x.push(((i * 37u64) % 101u64).to_f32() * 0.01f32 - 0.5f32)
+        }
+        let want: Vec<f32> = qmd.embed_graph.zeros_f32(batch * out_dim)
+        let got: Vec<f32> = qmd.embed_graph.zeros_f32(batch * out_dim)
+        let wd: [f32] = want.slice_mut(0u64, batch * out_dim)
+        let gd: [f32] = got.slice_mut(0u64, batch * out_dim)
+        assert qmd.compute.matmul_quant(8u32, w, in_dim, out_dim, x, mut wd, batch)
+        assert qmd.embed_graph.matmul_quant_rows(8u32, w, in_dim, out_dim, x, mut gd, batch)
+        for i in 0..(batch * out_dim) {
+            assert std.f32.abs(want[i] - got[i]) < 1e-4f32
+        }
+    }
+}
+
+test "embed_graph: rope table property over bases and shapes" {
+    let bases: [f32; 2] = [10000.0f32, 1000000.0f32]
+    let seqs: [u64; 2] = [1u64, 5u64]
+    let heads_list: [u64; 2] = [1u64, 3u64]
+    let dims: [u64; 2] = [4u64, 8u64]
+    for bi in 0..bases.len() {
+        for si in 0..seqs.len() {
+            for hi in 0..heads_list.len() {
+                for di in 0..dims.len() {
+                    let base: f32 = bases[bi]
+                    let seq: u64 = seqs[si]
+                    let heads: u64 = heads_list[hi]
+                    let head_dim: u64 = dims[di]
+                    let n: u64 = seq * heads * head_dim
+                    let a: Vec<f32> = []
+                    let b: Vec<f32> = []
+                    for i in 0..n {
+                        let v: f32 = ((i * 13u64) % 29u64).to_f32() * 0.1f32 - 1.0f32
+                        a.push(v)
+                        b.push(v)
+                    }
+                    let table = qmd.embed_graph.build_rope_table(base, seq, head_dim)
+                    let ad: [f32] = a.slice_mut(0u64, n)
+                    assert qmd.embed_graph.apply_rope_table(mut ad, seq, heads, head_dim, table)
+                    let bd: [f32] = b.slice_mut(0u64, n)
+                    assert qmd.compute.rope_neox_seq(mut bd, seq, heads, head_dim, base, 0u64)
+                    for i in 0..n {
+                        assert std.f32.abs(a[i] - b[i]) < 1e-4f32
+                    }
+                }
+            }
+        }
+    }
+}
+
+
+test "embed_graph: load_default_gguf honors cache path and env overrides" {
+    provide { std.sys.SystemFs, std.sys.SystemProcess } {
+        let dir: str = "/tmp/qmd_embed_test_models"
+        std.sys.Fs.make_dir_all(dir)?
+        let data: Vec<u8> = std.sys.Fs.read("fixtures/embed/tiny_embed.gguf")?
+        std.sys.Fs.write("${dir}/embeddinggemma-300M-Q8_0.gguf", data)?
+        std.sys.Fs.write("${dir}/custom.gguf", data)?
+        let env = std.sys.EnvMap.empty().set("HOME", "/tmp")?.set("LLM_CACHE_DIR", dir)?
+        provide { std.sys.Env.Fixed(env) } {
+            let model = qmd.embed.load_default_gguf()?
+            assert model.cfg.embd == 32u64
+            assert model.max_tokens == 64u64
+        }
+        let env_override = std.sys.EnvMap.empty().set("HOME", "/tmp")?.set("LLM_CACHE_DIR", dir)?.set("QMD_EMBED_MODEL", "custom.gguf")?
+        provide { std.sys.Env.Fixed(env_override) } {
+            let model = qmd.embed.load_default_gguf()?
+            assert model.path.ends_with("custom.gguf")
+        }
+        let env_max = std.sys.EnvMap.empty().set("HOME", "/tmp")?.set("LLM_CACHE_DIR", dir)?.set("QMD_MAX_TOKENS", "32")?
+        provide { std.sys.Env.Fixed(env_max) } {
+            let model = qmd.embed.load_default_gguf()?
+            assert model.max_tokens == 32u64
+        }
+        let env_missing = std.sys.EnvMap.empty().set("HOME", "/tmp")?.set("LLM_CACHE_DIR", "/tmp/qmd_embed_missing_models")?
+        provide { std.sys.Env.Fixed(env_missing) } {
+            let ok: bool = try {
+                let _m = qmd.embed.load_default_gguf()?
+                true
+            } catch {
+                qmd.error.Error.Model(_) => false
+                _ => ?
+            }
+            assert !ok
+        }
+        std.sys.Fs.remove("${dir}/embeddinggemma-300M-Q8_0.gguf")?
+        std.sys.Fs.remove("${dir}/custom.gguf")?
+    }
+}

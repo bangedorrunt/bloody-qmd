@@ -65,3 +65,43 @@ pub layer NoopEmbedding: EmbeddingEngine {
     fn embed_document(_text: str, _title: Option<str>) -> Vec<f32> fails { qmd.error.Error } { [] }
     fn embed_query(_query: str) -> Vec<f32> fails { qmd.error.Error } { [] }
 }
+
+/// Load the default GGUF embedding model from the model cache.
+/// Honors `QMD_EMBED_MODEL` (filename override), `QMD_MAX_TOKENS`, and the
+/// model cache path helpers in `qmd.model`.
+pub fn load_default_gguf() -> qmd.embed_graph.GemmaModel needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { qmd.error.Error } {
+    let model_name: str = match std.sys.Env.var("QMD_EMBED_MODEL") {
+        .Some(v) => v,
+        .None => qmd.model.EMBED.filename.clone(),
+    }
+    let path: str = qmd.model.get_path(model_name)?
+    let model: qmd.embed_graph.GemmaModel = qmd.embed_graph.load_gemma_with(path)?
+    let mem: u64 = qmd.hardware.total_memory()
+    let hw_limit: u64 = qmd.embed_graph.hardware_safe_ctx(mem)
+    let override: Option<str> = std.sys.Env.var("QMD_MAX_TOKENS")
+    let limit: u64 = qmd.embed_graph.resolve_max_tokens(model.cfg.context_length, hw_limit, override)
+    model.max_tokens = limit
+    model
+}
+
+/// GGUF-backed embedding engine using the sequential graph.
+pub layer GgufEmbeddingSeq(engine: qmd.embed_graph.GemmaModel): EmbeddingEngine {
+    fn embed_document(text: str, title: Option<str>) -> Vec<f32> fails { qmd.error.Error } {
+        qmd.embed_graph.embed_document(engine, text, title)?
+    }
+
+    fn embed_query(query: str) -> Vec<f32> fails { qmd.error.Error } {
+        qmd.embed_graph.embed_query(engine, query)?
+    }
+}
+
+/// GGUF-backed embedding engine using row-parallel matmuls.
+pub layer GgufEmbedding(engine: qmd.embed_graph.GemmaModel): EmbeddingEngine needs { std.tasks.Tasks } {
+    fn embed_document(text: str, title: Option<str>) -> Vec<f32> fails { qmd.error.Error } {
+        qmd.embed_graph.embed_document_par(engine, text, title)?
+    }
+
+    fn embed_query(query: str) -> Vec<f32> fails { qmd.error.Error } {
+        qmd.embed_graph.embed_query_par(engine, query)?
+    }
+}

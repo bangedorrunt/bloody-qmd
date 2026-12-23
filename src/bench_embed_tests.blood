@@ -1,0 +1,52 @@
+namespace qmd.bench_embed_tests
+
+test "bench_embed: 512-token document and query latency" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.tasks.PoolTasks } {
+        let gate: Option<str> = std.sys.Env.var("QMD_BENCH")
+        if gate != .Some("1") {
+            assert gate != .Some("1")
+            return
+        }
+        let home: str = std.sys.Env.var("HOME") ?? ""
+        let path: str = "${home}/.cache/qmd/models/embeddinggemma-300M-Q8_0.gguf"
+        let exists: bool = try { std.sys.Fs.exists(path)? } catch { std.sys.IoError { .. } => false }
+        if !exists {
+            return
+        }
+        let model = qmd.embed_graph.load_gemma_with(path)?
+        let width: u64 = std.tasks.Tasks.width()
+        let para: str = "Hybrid retrieval combines BM25 keyword matching with dense vector similarity. Reciprocal rank fusion merges keyword and semantic result lists. The store keeps documents, chunks, and vectors in SQLite. "
+        let text: str = std.text.repeat(para, 40u64)
+        let tk0: u64 = std.perf.now_ns()
+        let tokens: Vec<u64> = qmd.embed_graph.tokenize_for_embed(model, text, 512u64)?
+        let tk1: u64 = std.perf.now_ns()
+        let tok_ms: f64 = (tk1 - tk0).to_f64() / 1_000_000.0
+        let n: u64 = tokens.len()
+        assert n == 512u64
+        let _warm: Vec<f32> = qmd.embed_graph.embed_tokens(model, tokens)?
+        let t0: u64 = std.perf.now_ns()
+        let seq: Vec<f32> = qmd.embed_graph.embed_tokens(model, tokens)?
+        let t1: u64 = std.perf.now_ns()
+        let par: Vec<f32> = qmd.embed_graph.embed_tokens_par(model, tokens)?
+        let t2: u64 = std.perf.now_ns()
+        let cos: f32 = qmd.embed.cosine_similarity(seq, par)
+        let seq_ms: f64 = (t1 - t0).to_f64() / 1_000_000.0
+        let par_ms: f64 = (t2 - t1).to_f64() / 1_000_000.0
+        let seq_tps: f64 = n.to_f64() / (seq_ms / 1000.0)
+        let par_tps: f64 = n.to_f64() / (par_ms / 1000.0)
+        let _warm_q: Vec<f32> = qmd.embed_graph.embed_query(model, "warmup")?
+        let q0: u64 = std.perf.now_ns()
+        let qseq: Vec<f32> = qmd.embed_graph.embed_query(model, "quick brown fox")?
+        let q1: u64 = std.perf.now_ns()
+        let qpar: Vec<f32> = qmd.embed_graph.embed_query_par(model, "quick brown fox")?
+        let q2: u64 = std.perf.now_ns()
+        let qcos: f32 = qmd.embed.cosine_similarity(qseq, qpar)
+        let qseq_ms: f64 = (q1 - q0).to_f64() / 1_000_000.0
+        let qpar_ms: f64 = (q2 - q1).to_f64() / 1_000_000.0
+        let msg: str = "threads=${width}\n512 tokens: tokenize ${tok_ms} ms; graph seq ${seq_ms} ms (${seq_tps} tok/s), par ${par_ms} ms (${par_tps} tok/s), total par ${tok_ms + par_ms} ms, cosine ${cos}\nquery: seq ${qseq_ms} ms, par ${qpar_ms} ms, cosine ${qcos}\n"
+        std.sys.write_text("/tmp/qmd_embed_bench.txt", msg)?
+        let _x = dbg(msg)
+        assert cos > 0.9999f32
+        assert qcos > 0.9999f32
+    }
+}
