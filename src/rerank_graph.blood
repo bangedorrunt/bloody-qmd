@@ -1,0 +1,768 @@
+namespace qmd.rerank_graph
+
+// Pure-Blood BERT cross-encoder reranker graph and GGUF model loader, ported
+// from llama.cpp `src/models/bert.cpp` and `src/llama-graph.cpp` (pooling
+// `RANK`). The graph runs on the Phase 3a kernels (`qmd.compute`,
+// `qmd.dequant`, `qmd.tokenizer`) and reuses `qmd.embed_graph`'s quantized
+// matmul and tensor-span helpers.
+//
+// Forward pass (matches llama.cpp's `bert` graph):
+// 1. token embedding + token type row 0 + position embedding;
+// 2. LayerNorm `token_embd_norm`;
+// 3. per layer: QKV with biases -> bidirectional attention (scale
+//    1/sqrt(head_dim)) -> `attn_output` with bias -> residual -> LayerNorm
+//    `attn_output_norm` -> `ffn_up` with bias -> GELU (tanh) -> `ffn_down`
+//    with bias -> residual -> LayerNorm `layer_output_norm`;
+// 4. pooling `RANK`: take the [CLS] token (position 0), apply `cls.weight` +
+//    `cls.bias`, `tanh`, then `cls.output.weight` + `cls.output.bias` -> one
+//    logit. The relevance probability is `sigmoid(logit)` (HF
+//    `compute_score(normalize=True)`); llama.cpp server `/v1/rerank` returns
+//    the raw logit.
+//
+// Input template (HF `XLMRobertaTokenizer` pair encoding):
+// `[bos] + query_tokens + [eos] + [eos] + doc_tokens + [eos]` when the
+// document is non-empty, and `[bos] + query_tokens + [eos]` when it is empty.
+// Query and document are tokenized separately with `add_special=false,
+// parse_special=false`. llama.cpp server `/v1/rerank` uses a single `[eos]`
+// between query and document for this UGM tokenizer (`add_sep=false`), and
+// llama.cpp's `LLM_FFN_GELU` uses the tanh approximation; both divergences
+// are documented in README.md.
+
+/// Maximum document tokens qmd feeds the reranker before truncation.
+pub const MAX_DOC_TOKENS: u64 = 1024u64
+
+/// Overhead tokens reserved for the template and query (qmd `rerank.rs`).
+pub const TEMPLATE_OVERHEAD: u64 = 200u64
+
+/// Default pair token limit (`MAX_DOC_TOKENS + TEMPLATE_OVERHEAD`).
+pub const MAX_PAIR_TOKENS: u64 = MAX_DOC_TOKENS + TEMPLATE_OVERHEAD
+
+/// Architecture dimensions read from the GGUF metadata.
+@derive(Eq, Show)
+pub struct BertConfig {
+    pub block_count: u64
+    pub embd: u64
+    pub ffn: u64
+    pub n_heads: u64
+    pub head_dim: u64
+    pub context_length: u64
+    pub layer_norm_eps: f32
+    pub n_cls_out: u64
+    pub token_type_count: u64
+}
+
+/// Per-layer tensor spans (quantized matrices) and dequantized vectors.
+pub struct BertLayerSpans {
+    pub attn_q: qmd.embed_graph.TensorSpan
+    pub attn_q_bias: Vec<f32>
+    pub attn_k: qmd.embed_graph.TensorSpan
+    pub attn_k_bias: Vec<f32>
+    pub attn_v: qmd.embed_graph.TensorSpan
+    pub attn_v_bias: Vec<f32>
+    pub attn_output: qmd.embed_graph.TensorSpan
+    pub attn_output_bias: Vec<f32>
+    pub attn_output_norm_weight: Vec<f32>
+    pub attn_output_norm_bias: Vec<f32>
+    pub ffn_up: qmd.embed_graph.TensorSpan
+    pub ffn_up_bias: Vec<f32>
+    pub ffn_down: qmd.embed_graph.TensorSpan
+    pub ffn_down_bias: Vec<f32>
+    pub layer_output_norm_weight: Vec<f32>
+    pub layer_output_norm_bias: Vec<f32>
+}
+
+/// Loaded BERT reranker model: GGUF file, tokenizer, config, and spans.
+pub struct BertModel {
+    pub path: str
+    pub file: qmd.gguf_loader.ModelFile
+    pub vocab: qmd.tokenizer.Vocab
+    pub cfg: BertConfig
+    pub max_tokens: u64
+    pub token_embd: qmd.embed_graph.TensorSpan
+    pub position_embd: qmd.embed_graph.TensorSpan
+    pub token_types: Vec<f32>
+    pub token_embd_norm_weight: Vec<f32>
+    pub token_embd_norm_bias: Vec<f32>
+    pub cls_weight: Option<qmd.embed_graph.TensorSpan>
+    pub cls_bias: Option<Vec<f32>>
+    pub cls_out_weight: Option<Vec<f32>>
+    pub cls_out_bias: Option<Vec<f32>>
+    pub layers: Vec<BertLayerSpans>
+}
+
+priv fn span_of(header: qmd.gguf_loader.Header, name: str) -> Option<qmd.embed_graph.TensorSpan> {
+    let .Some(t) = qmd.gguf_loader.find_tensor(header, name) else { return .None }
+    .Some(qmd.embed_graph.TensorSpan {
+        offset: header.info.data_offset + t.offset,
+        len: t.byte_len,
+        ggml_type: t.ggml_type,
+        n_dims: t.n_dims,
+        dims: t.dims,
+    })
+}
+
+priv fn require_span(header: qmd.gguf_loader.Header, name: str) -> qmd.embed_graph.TensorSpan fails { qmd.error.Error } {
+    match span_of(header, name) {
+        .Some(s) => s,
+        .None => fail qmd.error.Error.Model("missing tensor: ${name}"),
+    }
+}
+
+priv fn load_f32_tensor(all: [u8], span: qmd.embed_graph.TensorSpan, name: str) -> Vec<f32> fails { qmd.error.Error } {
+    let n: u64 = span.dims[0]
+    if n == 0u64 || span.offset + span.len > all.len() {
+        fail qmd.error.Error.Model("invalid tensor span: ${name}")
+    }
+    let out: Vec<f32> = qmd.embed_graph.zeros_f32(n)
+    let dst: [f32] = out.slice_mut(0u64, n)
+    let bytes: [u8] = all[span.offset..span.offset + span.len]
+    if !qmd.dequant.dequant_row(span.ggml_type, bytes, n, mut dst) {
+        fail qmd.error.Error.Model("failed to dequantize tensor: ${name}")
+    }
+    out
+}
+
+/// Default pair token limit for a model context length.
+pub fn default_pair_limit(context_length: u64) -> u64 {
+    if context_length > 0u64 {
+        std.num.min(context_length, MAX_PAIR_TOKENS)
+    } else {
+        MAX_PAIR_TOKENS
+    }
+}
+
+/// Resolve the pair token limit from `QMD_MAX_TOKENS` (if parseable) or the
+/// model default, clamped to the model context length.
+pub fn resolve_max_tokens(context_length: u64, default_limit: u64, override: Option<str>) -> u64 {
+    match override {
+        .Some(s) => {
+            let parsed: u64 = try { std.text.parse_u64(s.trim())? } catch {
+                std.Overflow { .. } => 0u64
+                std.Malformed { .. } => 0u64
+            }
+            if parsed > 0u64 {
+                if context_length > 0u64 {
+                    std.num.min(parsed, context_length)
+                } else {
+                    parsed
+                }
+            } else {
+                default_limit
+            }
+        },
+        .None => default_limit,
+    }
+}
+
+/// Load a BERT reranker GGUF model from `path`.
+pub fn load_bert_with(path: str) -> BertModel needs { std.sys.Fs } fails { qmd.error.Error } {
+    let file: qmd.gguf_loader.ModelFile = qmd.gguf_loader.load_with(path)?
+    let arch: str = file.header.meta.arch.clone()
+    if arch != "bert" {
+        fail qmd.error.Error.Model("unsupported architecture: ${arch}")
+    }
+    let vocab: qmd.tokenizer.Vocab = qmd.tokenizer.load_vocab(file.data, file.header.info)?
+    let embd: u64 = file.header.meta.embedding_length
+    let heads: u64 = file.header.meta.head_count
+    let head_dim: u64 = if file.header.meta.key_length > 0u64 {
+        file.header.meta.key_length
+    } else if heads > 0u64 {
+        embd / heads
+    } else {
+        0u64
+    }
+    let cls_out_bias_span: Option<qmd.embed_graph.TensorSpan> = span_of(file.header, "cls.output.bias")
+    let n_cls_out: u64 = match cls_out_bias_span {
+        .Some(s) => if s.dims[0] > 0u64 { s.dims[0] } else { 1u64 },
+        .None => 1u64,
+    }
+    let cfg: BertConfig = BertConfig {
+        block_count: file.header.meta.block_count,
+        embd,
+        ffn: file.header.meta.feed_forward_length,
+        n_heads: heads,
+        head_dim,
+        context_length: file.header.meta.context_length,
+        layer_norm_eps: file.header.meta.layer_norm_epsilon,
+        n_cls_out,
+        token_type_count: 1u64,
+    }
+    if cfg.block_count == 0u64 || cfg.embd == 0u64 || cfg.n_heads == 0u64 || cfg.head_dim == 0u64
+        || cfg.ffn == 0u64 || cfg.n_heads * cfg.head_dim != cfg.embd {
+        fail qmd.error.Error.Model("invalid bert dimensions")
+    }
+    let all: [u8] = file.data.view_of()
+    let token_embd: qmd.embed_graph.TensorSpan = require_span(file.header, "token_embd.weight")?
+    let position_embd: qmd.embed_graph.TensorSpan = require_span(file.header, "position_embd.weight")?
+    let token_embd_norm_weight_span: qmd.embed_graph.TensorSpan = require_span(file.header, "token_embd_norm.weight")?
+    let token_embd_norm_bias_span: qmd.embed_graph.TensorSpan = require_span(file.header, "token_embd_norm.bias")?
+    let token_types: Vec<f32> = match span_of(file.header, "token_types.weight") {
+        .Some(s) => load_f32_tensor(all, s, "token_types.weight")?,
+        .None => qmd.embed_graph.zeros_f32(embd),
+    }
+    let cls_weight: Option<qmd.embed_graph.TensorSpan> = span_of(file.header, "cls.weight")
+    let cls_bias: Option<Vec<f32>> = match span_of(file.header, "cls.bias") {
+        .Some(s) => .Some(load_f32_tensor(all, s, "cls.bias")?),
+        .None => .None,
+    }
+    let cls_out_weight: Option<Vec<f32>> = match span_of(file.header, "cls.output.weight") {
+        .Some(s) => .Some(load_f32_tensor(all, s, "cls.output.weight")?),
+        .None => .None,
+    }
+    let cls_out_bias: Option<Vec<f32>> = match cls_out_bias_span {
+        .Some(s) => .Some(load_f32_tensor(all, s, "cls.output.bias")?),
+        .None => .None,
+    }
+    let layers: Vec<BertLayerSpans> = Vec.with_capacity(cfg.block_count)
+    for il in 0..cfg.block_count {
+        let p: str = "blk.${il}."
+        let attn_q_bias_span: qmd.embed_graph.TensorSpan = require_span(file.header, "${p}attn_q.bias")?
+        let attn_k_bias_span: qmd.embed_graph.TensorSpan = require_span(file.header, "${p}attn_k.bias")?
+        let attn_v_bias_span: qmd.embed_graph.TensorSpan = require_span(file.header, "${p}attn_v.bias")?
+        let attn_output_bias_span: qmd.embed_graph.TensorSpan = require_span(file.header, "${p}attn_output.bias")?
+        let attn_output_norm_weight_span: qmd.embed_graph.TensorSpan = require_span(file.header, "${p}attn_output_norm.weight")?
+        let attn_output_norm_bias_span: qmd.embed_graph.TensorSpan = require_span(file.header, "${p}attn_output_norm.bias")?
+        let ffn_up_bias_span: qmd.embed_graph.TensorSpan = require_span(file.header, "${p}ffn_up.bias")?
+        let ffn_down_bias_span: qmd.embed_graph.TensorSpan = require_span(file.header, "${p}ffn_down.bias")?
+        let layer_output_norm_weight_span: qmd.embed_graph.TensorSpan = require_span(file.header, "${p}layer_output_norm.weight")?
+        let layer_output_norm_bias_span: qmd.embed_graph.TensorSpan = require_span(file.header, "${p}layer_output_norm.bias")?
+        layers.push(BertLayerSpans {
+            attn_q: require_span(file.header, "${p}attn_q.weight")?,
+            attn_q_bias: load_f32_tensor(all, attn_q_bias_span, "${p}attn_q.bias")?,
+            attn_k: require_span(file.header, "${p}attn_k.weight")?,
+            attn_k_bias: load_f32_tensor(all, attn_k_bias_span, "${p}attn_k.bias")?,
+            attn_v: require_span(file.header, "${p}attn_v.weight")?,
+            attn_v_bias: load_f32_tensor(all, attn_v_bias_span, "${p}attn_v.bias")?,
+            attn_output: require_span(file.header, "${p}attn_output.weight")?,
+            attn_output_bias: load_f32_tensor(all, attn_output_bias_span, "${p}attn_output.bias")?,
+            attn_output_norm_weight: load_f32_tensor(all, attn_output_norm_weight_span, "${p}attn_output_norm.weight")?,
+            attn_output_norm_bias: load_f32_tensor(all, attn_output_norm_bias_span, "${p}attn_output_norm.bias")?,
+            ffn_up: require_span(file.header, "${p}ffn_up.weight")?,
+            ffn_up_bias: load_f32_tensor(all, ffn_up_bias_span, "${p}ffn_up.bias")?,
+            ffn_down: require_span(file.header, "${p}ffn_down.weight")?,
+            ffn_down_bias: load_f32_tensor(all, ffn_down_bias_span, "${p}ffn_down.bias")?,
+            layer_output_norm_weight: load_f32_tensor(all, layer_output_norm_weight_span, "${p}layer_output_norm.weight")?,
+            layer_output_norm_bias: load_f32_tensor(all, layer_output_norm_bias_span, "${p}layer_output_norm.bias")?,
+        })
+    }
+    let max_tokens: u64 = default_pair_limit(cfg.context_length)
+    BertModel {
+        path: path.clone(),
+        file,
+        vocab,
+        cfg,
+        max_tokens,
+        token_embd,
+        position_embd,
+        token_types,
+        token_embd_norm_weight: load_f32_tensor(all, token_embd_norm_weight_span, "token_embd_norm.weight")?,
+        token_embd_norm_bias: load_f32_tensor(all, token_embd_norm_bias_span, "token_embd_norm.bias")?,
+        cls_weight,
+        cls_bias,
+        cls_out_weight,
+        cls_out_bias,
+        layers,
+    }
+}
+
+/// Tokenize a query/document pair with the XLM-Roberta pair template used by
+/// HF's `XLMRobertaTokenizer`: `[bos] query [eos][eos] doc [eos]` when the
+/// document is non-empty, and `[bos] query [eos]` when it is empty. Query and
+/// document are tokenized separately with `add_special=false,
+/// parse_special=false`. Truncates to `max_tokens` when nonzero.
+pub fn tokenize_pair_with_max(model: BertModel, query: str, doc: str, max_tokens: u64) -> Vec<u64> fails { qmd.error.Error } {
+    let opts: qmd.tokenizer.TokenizeOptions = qmd.tokenizer.TokenizeOptions.no_parse()
+    let q_tokens: Vec<u64> = qmd.tokenizer.tokenize(model.vocab, query, opts)
+    let d_tokens: Vec<u64> = qmd.tokenizer.tokenize(model.vocab, doc, opts)
+    let out: Vec<u64> = Vec.with_capacity(q_tokens.len() + d_tokens.len() + 4u64)
+    if model.vocab.add_bos {
+        if model.vocab.bos_id is .Some(bos) {
+            out.push(bos)
+        }
+    }
+    for t in q_tokens {
+        out.push(t)
+    }
+    if model.vocab.add_eos {
+        if model.vocab.eos_id is .Some(eos) {
+            out.push(eos)
+        }
+    }
+    if d_tokens.len() > 0u64 {
+        if model.vocab.add_eos {
+            if model.vocab.eos_id is .Some(eos) {
+                out.push(eos)
+            }
+        }
+        for t in d_tokens {
+            out.push(t)
+        }
+        if model.vocab.add_eos {
+            if model.vocab.eos_id is .Some(eos) {
+                out.push(eos)
+            }
+        }
+    }
+    if out.len() == 0u64 {
+        fail qmd.error.Error.Model("empty token sequence")
+    }
+    if max_tokens > 0u64 && out.len() > max_tokens {
+        out.truncate(max_tokens)
+    }
+    out
+}
+
+/// Tokenize a query/document pair using the model's token limit.
+pub fn tokenize_pair(model: BertModel, query: str, doc: str) -> Vec<u64> fails { qmd.error.Error } {
+    tokenize_pair_with_max(model, query, doc, model.max_tokens)?
+}
+
+/// Dequantize row `row` of a 2D tensor with `row_dim` elements per row.
+pub fn lookup_row(
+    all: [u8],
+    span: qmd.embed_graph.TensorSpan,
+    row: u64,
+    row_dim: u64,
+    mut out: [f32],
+) -> bool {
+    if out.len() < row_dim || row_dim == 0u64 {
+        return false
+    }
+    let .Some(be) = qmd.dequant.block_elements(span.ggml_type) else { return false }
+    let .Some(bb) = qmd.dequant.block_bytes(span.ggml_type) else { return false }
+    if row_dim % be != 0u64 {
+        return false
+    }
+    let row_bytes: u64 = (row_dim / be) * bb
+    let rows: u64 = if span.n_dims >= 2u32 { span.dims[1] } else if row == 0u64 { 1u64 } else { 0u64 }
+    if row >= rows {
+        return false
+    }
+    let at: u64 = span.offset + row * row_bytes
+    if at + row_bytes > all.len() {
+        return false
+    }
+    let bytes: [u8] = all[at..at + row_bytes]
+    qmd.dequant.dequant_row(span.ggml_type, bytes, row_dim, mut out)
+}
+
+/// Dequantize one token embedding row (no `sqrt(n_embd)` scaling).
+pub fn lookup_token_embedding(model: BertModel, token_id: u64, mut out: [f32]) -> bool {
+    let all: [u8] = model.file.data.view_of()
+    lookup_row(all, model.token_embd, token_id, model.cfg.embd, mut out)
+}
+
+/// Dequantize one position embedding row.
+pub fn lookup_position_embedding(model: BertModel, pos: u64, mut out: [f32]) -> bool {
+    let all: [u8] = model.file.data.view_of()
+    lookup_row(all, model.position_embd, pos, model.cfg.embd, mut out)
+}
+
+/// Add a per-column bias to every row of `x` `[batch, dim]`.
+pub fn add_bias_rows(mut x: [f32], bias: [f32], batch: u64, dim: u64) -> bool {
+    if dim == 0u64 || bias.len() < dim || x.len() < batch * dim {
+        return false
+    }
+    for t in 0..batch {
+        let off: u64 = t * dim
+        for i in 0..dim {
+            x[off + i] = x[off + i] + bias[i]
+        }
+    }
+    true
+}
+
+/// Apply LayerNorm to every row of `x` `[batch, dim]`.
+pub fn layer_norm_rows(
+    x: [f32],
+    weight: [f32],
+    bias: [f32],
+    eps: f32,
+    batch: u64,
+    dim: u64,
+    mut out: [f32],
+) -> bool {
+    if dim == 0u64 || x.len() < batch * dim || out.len() < batch * dim {
+        return false
+    }
+    for t in 0..batch {
+        let off: u64 = t * dim
+        let src: [f32] = x[off..off + dim]
+        if !qmd.compute.layer_norm(src, weight, bias, eps, mut out[off..off + dim]) {
+            return false
+        }
+    }
+    true
+}
+
+/// Row-parallel quantized matmul `out[batch, out_dim] = x[batch, in_dim] * W^T`.
+/// Unlike `qmd.embed_graph.matmul_quant_rows_par` (which splits token chunks
+/// and re-dequantizes every weight row per chunk), this splits output rows
+/// across tasks so each weight row is dequantized once for the whole batch.
+/// This is the right shape for rerank pairs, whose batches are small.
+pub fn matmul_quant_rows_par(
+    ggml_type: u32,
+    w_bytes: [u8],
+    in_dim: u64,
+    out_dim: u64,
+    x: [f32],
+    mut out: [f32],
+    batch: u64,
+) -> bool needs { std.tasks.Tasks } {
+    let .Some(be) = qmd.dequant.block_elements(ggml_type) else { return false }
+    let .Some(bb) = qmd.dequant.block_bytes(ggml_type) else { return false }
+    if in_dim == 0u64 || out_dim == 0u64 || batch == 0u64 || in_dim % be != 0u64 {
+        return false
+    }
+    if x.len() < batch * in_dim || out.len() < batch * out_dim {
+        return false
+    }
+    let n_blocks: u64 = in_dim / be
+    let row_bytes: u64 = n_blocks * bb
+    if w_bytes.len() < out_dim * row_bytes {
+        return false
+    }
+    let rows_per_chunk: u64 = if out_dim >= 64u64 { 16u64 } else { 1u64 }
+    let chunk_elems: u64 = rows_per_chunk * batch
+    let transposed: Vec<f32> = qmd.embed_graph.zeros_f32(out_dim * batch)
+    std.tasks.par_for_chunks_mut(mut transposed[0..out_dim * batch], chunk_elems, |chunk_idx, mut rows| {
+        let r0: u64 = chunk_idx * rows_per_chunk
+        let nr: u64 = rows.len() / batch
+        let scratch: Vec<f32> = qmd.embed_graph.zeros_f32(in_dim)
+        let ss: [f32] = scratch.slice_mut(0u64, in_dim)
+        for rr in 0..nr {
+            let r: u64 = r0 + rr
+            let row: [u8] = w_bytes[r * row_bytes..r * row_bytes + row_bytes]
+            if qmd.dequant.dequant_row(ggml_type, row, in_dim, mut ss) {
+                for t in 0..batch {
+                    let xb: [f32] = x[t * in_dim..t * in_dim + in_dim]
+                    rows[rr * batch + t] = qmd.compute.dot_f32(ss, xb)
+                }
+            } else {
+                for t in 0..batch {
+                    rows[rr * batch + t] = 0.0f32
+                }
+            }
+        }
+    })
+    for r in 0..out_dim {
+        for t in 0..batch {
+            out[t * out_dim + r] = transposed[r * batch + t]
+        }
+    }
+    true
+}
+
+/// Compute the BERT `RANK` head logit from the [CLS] hidden vector:
+/// `cls.weight * h + cls.bias`, `tanh`, then `cls.output.weight . mid +
+/// cls.output.bias`. Missing `cls` skips the projection/tanh; missing
+/// `cls.output` returns `mid[0]`.
+pub fn cls_head_logit(model: BertModel, hidden_cls: [f32]) -> f32 fails { qmd.error.Error } {
+    let embd: u64 = model.cfg.embd
+    if hidden_cls.len() < embd {
+        fail qmd.error.Error.Model("cls hidden too short")
+    }
+    let mid: Vec<f32> = qmd.embed_graph.zeros_f32(embd)
+    if model.cls_weight is .Some(span) {
+        let all: [u8] = model.file.data.view_of()
+        let w: [u8] = all[span.offset..span.offset + span.len]
+        let md: [f32] = mid.slice_mut(0u64, embd)
+        if !qmd.compute.matvec_quant(span.ggml_type, w, embd, embd, hidden_cls, mut md) {
+            fail qmd.error.Error.Model("cls matmul failed")
+        }
+        if model.cls_bias is .Some(b) {
+            for i in 0..embd {
+                mid[i] = mid[i] + b[i]
+            }
+        }
+        for i in 0..embd {
+            mid[i] = std.f32.tanh(mid[i])
+        }
+    } else {
+        for i in 0..embd {
+            mid[i] = hidden_cls[i]
+        }
+    }
+    if model.cls_out_weight is .Some(ow) {
+        let logit: f32 = qmd.compute.dot_f32(ow, mid)
+        if model.cls_out_bias is .Some(ob) {
+            return logit + ob[0]
+        }
+        return logit
+    }
+    mid[0]
+}
+
+/// Run the BERT graph over token IDs and return the raw `RANK` logit.
+/// `par` selects row-parallel matmuls (requires `std.tasks.Tasks`).
+pub fn score_tokens_impl(model: BertModel, tokens: [u64], par: bool) -> f32 needs { std.tasks.Tasks } fails { qmd.error.Error } {
+    let seq_len: u64 = tokens.len()
+    if seq_len == 0u64 {
+        fail qmd.error.Error.Model("empty token sequence")
+    }
+    let embd: u64 = model.cfg.embd
+    let ffn: u64 = model.cfg.ffn
+    let n_heads: u64 = model.cfg.n_heads
+    let head_dim: u64 = model.cfg.head_dim
+    let eps: f32 = model.cfg.layer_norm_eps
+    let block_count: u64 = model.cfg.block_count
+    let all: [u8] = model.file.data.view_of()
+    let q_dim: u64 = n_heads * head_dim
+
+    let hidden: Vec<f32> = qmd.embed_graph.zeros_f32(seq_len * embd)
+    let normed: Vec<f32> = qmd.embed_graph.zeros_f32(seq_len * embd)
+    let q: Vec<f32> = qmd.embed_graph.zeros_f32(seq_len * q_dim)
+    let k: Vec<f32> = qmd.embed_graph.zeros_f32(seq_len * q_dim)
+    let v: Vec<f32> = qmd.embed_graph.zeros_f32(seq_len * q_dim)
+    let attn_out: Vec<f32> = qmd.embed_graph.zeros_f32(seq_len * q_dim)
+    let proj: Vec<f32> = qmd.embed_graph.zeros_f32(seq_len * embd)
+    let res: Vec<f32> = qmd.embed_graph.zeros_f32(seq_len * embd)
+    let ffn_buf: Vec<f32> = qmd.embed_graph.zeros_f32(seq_len * ffn)
+
+    // 1. Token + token type + position embeddings.
+    let pos_row: Vec<f32> = qmd.embed_graph.zeros_f32(embd)
+    for t in 0..seq_len {
+        let id: u64 = tokens[t]
+        let dst: [f32] = hidden.slice_mut(t * embd, t * embd + embd)
+        if !lookup_token_embedding(model, id, mut dst) {
+            fail qmd.error.Error.Model("token embedding lookup failed for id ${id}")
+        }
+        let pd: [f32] = pos_row.slice_mut(0u64, embd)
+        if !lookup_position_embedding(model, t, mut pd) {
+            fail qmd.error.Error.Model("position embedding lookup failed for pos ${t}")
+        }
+        for d in 0..embd {
+            hidden[t * embd + d] = hidden[t * embd + d] + model.token_types[d] + pos_row[d]
+        }
+    }
+    // 2. Embedding LayerNorm. The layer input (and first residual) is the
+    // post-LayerNorm embedding, matching llama.cpp's `inpL = build_norm(...)`.
+    {
+        let nd: [f32] = normed.slice_mut(0u64, seq_len * embd)
+        if !layer_norm_rows(hidden, model.token_embd_norm_weight, model.token_embd_norm_bias, eps, seq_len, embd, mut nd) {
+            fail qmd.error.Error.Model("token_embd_norm failed")
+        }
+    }
+    for i in 0..seq_len * embd {
+        hidden[i] = normed[i]
+    }
+
+    let attn_scale: f32 = 1.0f32 / std.f32.sqrt(head_dim.to_f32())
+    let mask: qmd.compute.AttentionMask = qmd.compute.AttentionMask {
+        causal: false,
+        swa: qmd.compute.SwaType.None,
+        window: 0u64,
+    }
+
+    for il in 0..block_count {
+        let layer = model.layers[il]
+        // QKV projections with biases.
+        let q_span = layer.attn_q
+        let k_span = layer.attn_k
+        let v_span = layer.attn_v
+        let q_w: [u8] = all[q_span.offset..q_span.offset + q_span.len]
+        let k_w: [u8] = all[k_span.offset..k_span.offset + k_span.len]
+        let v_w: [u8] = all[v_span.offset..v_span.offset + v_span.len]
+        if par {
+            {
+                let qd: [f32] = q.slice_mut(0u64, seq_len * q_dim)
+                if !matmul_quant_rows_par(q_span.ggml_type, q_w, embd, q_dim, normed, mut qd, seq_len) {
+                    fail qmd.error.Error.Model("attn_q matmul failed")
+                }
+            }
+            {
+                let kd: [f32] = k.slice_mut(0u64, seq_len * q_dim)
+                if !matmul_quant_rows_par(k_span.ggml_type, k_w, embd, q_dim, normed, mut kd, seq_len) {
+                    fail qmd.error.Error.Model("attn_k matmul failed")
+                }
+            }
+            {
+                let vd: [f32] = v.slice_mut(0u64, seq_len * q_dim)
+                if !matmul_quant_rows_par(v_span.ggml_type, v_w, embd, q_dim, normed, mut vd, seq_len) {
+                    fail qmd.error.Error.Model("attn_v matmul failed")
+                }
+            }
+        } else {
+            {
+                let qd: [f32] = q.slice_mut(0u64, seq_len * q_dim)
+                if !qmd.embed_graph.matmul_quant_rows(q_span.ggml_type, q_w, embd, q_dim, normed, mut qd, seq_len) {
+                    fail qmd.error.Error.Model("attn_q matmul failed")
+                }
+            }
+            {
+                let kd: [f32] = k.slice_mut(0u64, seq_len * q_dim)
+                if !qmd.embed_graph.matmul_quant_rows(k_span.ggml_type, k_w, embd, q_dim, normed, mut kd, seq_len) {
+                    fail qmd.error.Error.Model("attn_k matmul failed")
+                }
+            }
+            {
+                let vd: [f32] = v.slice_mut(0u64, seq_len * q_dim)
+                if !qmd.embed_graph.matmul_quant_rows(v_span.ggml_type, v_w, embd, q_dim, normed, mut vd, seq_len) {
+                    fail qmd.error.Error.Model("attn_v matmul failed")
+                }
+            }
+        }
+        {
+            let qd: [f32] = q.slice_mut(0u64, seq_len * q_dim)
+            if !add_bias_rows(mut qd, layer.attn_q_bias, seq_len, q_dim) {
+                fail qmd.error.Error.Model("attn_q bias failed")
+            }
+        }
+        {
+            let kd: [f32] = k.slice_mut(0u64, seq_len * q_dim)
+            if !add_bias_rows(mut kd, layer.attn_k_bias, seq_len, q_dim) {
+                fail qmd.error.Error.Model("attn_k bias failed")
+            }
+        }
+        {
+            let vd: [f32] = v.slice_mut(0u64, seq_len * q_dim)
+            if !add_bias_rows(mut vd, layer.attn_v_bias, seq_len, q_dim) {
+                fail qmd.error.Error.Model("attn_v bias failed")
+            }
+        }
+        // Bidirectional self-attention.
+        {
+            let ad: [f32] = attn_out.slice_mut(0u64, seq_len * q_dim)
+            if !qmd.compute.attention(q, k, v, seq_len, n_heads, n_heads, head_dim, attn_scale, mask, mut ad) {
+                fail qmd.error.Error.Model("attention failed")
+            }
+        }
+        // attn_output + bias.
+        let wo_span = layer.attn_output
+        let wo_w: [u8] = all[wo_span.offset..wo_span.offset + wo_span.len]
+        if par {
+            let pd: [f32] = proj.slice_mut(0u64, seq_len * embd)
+            if !matmul_quant_rows_par(wo_span.ggml_type, wo_w, q_dim, embd, attn_out, mut pd, seq_len) {
+                fail qmd.error.Error.Model("attn_output matmul failed")
+            }
+        } else {
+            let pd: [f32] = proj.slice_mut(0u64, seq_len * embd)
+            if !qmd.embed_graph.matmul_quant_rows(wo_span.ggml_type, wo_w, q_dim, embd, attn_out, mut pd, seq_len) {
+                fail qmd.error.Error.Model("attn_output matmul failed")
+            }
+        }
+        {
+            let pd: [f32] = proj.slice_mut(0u64, seq_len * embd)
+            if !add_bias_rows(mut pd, layer.attn_output_bias, seq_len, embd) {
+                fail qmd.error.Error.Model("attn_output bias failed")
+            }
+        }
+        // residual + attn_output_norm
+        for i in 0..seq_len * embd {
+            res[i] = proj[i] + hidden[i]
+        }
+        {
+            let nd: [f32] = normed.slice_mut(0u64, seq_len * embd)
+            if !layer_norm_rows(res, layer.attn_output_norm_weight, layer.attn_output_norm_bias, eps, seq_len, embd, mut nd) {
+                fail qmd.error.Error.Model("attn_output_norm failed")
+            }
+        }
+        // FFN up + bias + GELU.
+        let up_span = layer.ffn_up
+        let up_w: [u8] = all[up_span.offset..up_span.offset + up_span.len]
+        if par {
+            let fd: [f32] = ffn_buf.slice_mut(0u64, seq_len * ffn)
+            if !matmul_quant_rows_par(up_span.ggml_type, up_w, embd, ffn, normed, mut fd, seq_len) {
+                fail qmd.error.Error.Model("ffn_up matmul failed")
+            }
+        } else {
+            let fd: [f32] = ffn_buf.slice_mut(0u64, seq_len * ffn)
+            if !qmd.embed_graph.matmul_quant_rows(up_span.ggml_type, up_w, embd, ffn, normed, mut fd, seq_len) {
+                fail qmd.error.Error.Model("ffn_up matmul failed")
+            }
+        }
+        {
+            let fd: [f32] = ffn_buf.slice_mut(0u64, seq_len * ffn)
+            if !add_bias_rows(mut fd, layer.ffn_up_bias, seq_len, ffn) {
+                fail qmd.error.Error.Model("ffn_up bias failed")
+            }
+        }
+        for i in 0..seq_len * ffn {
+            ffn_buf[i] = qmd.compute.gelu_exact(ffn_buf[i])
+        }
+        // FFN down + bias.
+        let down_span = layer.ffn_down
+        let down_w: [u8] = all[down_span.offset..down_span.offset + down_span.len]
+        if par {
+            let pd: [f32] = proj.slice_mut(0u64, seq_len * embd)
+            if !matmul_quant_rows_par(down_span.ggml_type, down_w, ffn, embd, ffn_buf, mut pd, seq_len) {
+                fail qmd.error.Error.Model("ffn_down matmul failed")
+            }
+        } else {
+            let pd: [f32] = proj.slice_mut(0u64, seq_len * embd)
+            if !qmd.embed_graph.matmul_quant_rows(down_span.ggml_type, down_w, ffn, embd, ffn_buf, mut pd, seq_len) {
+                fail qmd.error.Error.Model("ffn_down matmul failed")
+            }
+        }
+        {
+            let pd: [f32] = proj.slice_mut(0u64, seq_len * embd)
+            if !add_bias_rows(mut pd, layer.ffn_down_bias, seq_len, embd) {
+                fail qmd.error.Error.Model("ffn_down bias failed")
+            }
+        }
+        // residual (ffn_inp = normed) + layer_output_norm
+        for i in 0..seq_len * embd {
+            res[i] = proj[i] + normed[i]
+        }
+        {
+            let nd: [f32] = normed.slice_mut(0u64, seq_len * embd)
+            if !layer_norm_rows(res, layer.layer_output_norm_weight, layer.layer_output_norm_bias, eps, seq_len, embd, mut nd) {
+                fail qmd.error.Error.Model("layer_output_norm failed")
+            }
+        }
+        for i in 0..seq_len * embd {
+            hidden[i] = normed[i]
+        }
+    }
+
+    // Pooling RANK: [CLS] token (position 0) -> cls head logit.
+    let cls_hidden: [f32] = hidden[0..embd]
+    cls_head_logit(model, cls_hidden)?
+}
+
+/// Run the graph sequentially (no task pool) and return the raw logit.
+pub fn score_tokens(model: BertModel, tokens: [u64]) -> f32 fails { qmd.error.Error } {
+    provide { std.tasks.Tasks.Deterministic } {
+        score_tokens_impl(model, tokens, false)?
+    }
+}
+
+/// Run the graph with row-parallel matmuls and return the raw logit.
+pub fn score_tokens_par(model: BertModel, tokens: [u64]) -> f32 needs { std.tasks.Tasks } fails { qmd.error.Error } {
+    score_tokens_impl(model, tokens, true)?
+}
+
+/// Score a query/document pair with an explicit token limit (0 = no
+/// truncation). Returns the raw `RANK` logit.
+pub fn score_pair_with_max(model: BertModel, query: str, doc: str, max_tokens: u64) -> f32 fails { qmd.error.Error } {
+    let tokens: Vec<u64> = tokenize_pair_with_max(model, query, doc, max_tokens)?
+    score_tokens(model, tokens)?
+}
+
+/// Score a query/document pair using the model's token limit.
+pub fn score_pair(model: BertModel, query: str, doc: str) -> f32 fails { qmd.error.Error } {
+    score_pair_with_max(model, query, doc, model.max_tokens)?
+}
+
+/// Score a query/document pair with row-parallel matmuls.
+pub fn score_pair_par(model: BertModel, query: str, doc: str) -> f32 needs { std.tasks.Tasks } fails { qmd.error.Error } {
+    let tokens: Vec<u64> = tokenize_pair_with_max(model, query, doc, model.max_tokens)?
+    score_tokens_par(model, tokens)?
+}
+
+/// Relevance probability from a raw logit (`sigmoid`).
+pub fn score_prob(logit: f32) -> f32 {
+    qmd.compute.sigmoid(logit)
+}
+
+/// Score a query/document pair and return the relevance probability.
+pub fn score_pair_prob(model: BertModel, query: str, doc: str) -> f32 fails { qmd.error.Error } {
+    score_prob(score_pair(model, query, doc)?)
+}
+
+/// Score a query/document pair with row-parallel matmuls and return the
+/// relevance probability.
+pub fn score_pair_prob_par(model: BertModel, query: str, doc: str) -> f32 needs { std.tasks.Tasks } fails { qmd.error.Error } {
+    score_prob(score_pair_par(model, query, doc)?)
+}
+

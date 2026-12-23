@@ -1,0 +1,547 @@
+namespace qmd.rerank_graph_tests
+
+priv fn read_u64_array(c: std.json.Cursor) -> Vec<u64> fails { std.json.Bad } {
+    let out: Vec<u64> = []
+    let it: std.json.Cursor = c
+    loop {
+        let next: Option<std.json.Cursor> = it.next_elem()?
+        match next {
+            .Some(e) => out.push(e.as_u64()?),
+            .None => break,
+        }
+    }
+    out
+}
+
+priv fn naive_attention(
+    q: [f32],
+    k: [f32],
+    v: [f32],
+    seq_len: u64,
+    n_heads: u64,
+    head_dim: u64,
+    scale: f32,
+    mut out: [f32],
+) -> bool {
+    for i in 0..seq_len {
+        for h in 0..n_heads {
+            let q_off: u64 = (i * n_heads + h) * head_dim
+            let scores: Vec<f32> = []
+            let max_s: f32 = -1e30f32
+            for j in 0..seq_len {
+                let k_off: u64 = (j * n_heads + h) * head_dim
+                let s: f32 = 0.0f32
+                for d in 0..head_dim {
+                    s += q[q_off + d] * k[k_off + d]
+                }
+                let scaled: f32 = s * scale
+                scores.push(scaled)
+                if scaled > max_s { max_s = scaled }
+            }
+            let sum: f32 = 0.0f32
+            for j in 0..seq_len {
+                let e: f32 = std.f32.exp(scores[j] - max_s)
+                scores[j] = e
+                sum += e
+            }
+            for d in 0..head_dim {
+                out[q_off + d] = 0.0f32
+            }
+            for j in 0..seq_len {
+                let w: f32 = scores[j] / sum
+                let v_off: u64 = (j * n_heads + h) * head_dim
+                for d in 0..head_dim {
+                    out[q_off + d] += w * v[v_off + d]
+                }
+            }
+        }
+    }
+    true
+}
+
+test "rerank_graph: layer_norm_rows matches per-row layer_norm" {
+    let batch: u64 = 3u64
+    let dim: u64 = 7u64
+    let x: Vec<f32> = []
+    let w: Vec<f32> = []
+    let b: Vec<f32> = []
+    for i in 0..dim {
+        w.push(0.7f32 + i.to_f32() * 0.05f32)
+        b.push(-0.2f32 + i.to_f32() * 0.03f32)
+    }
+    for i in 0..(batch * dim) {
+        x.push(((i * 17u64) % 23u64).to_f32() * 0.13f32 - 1.1f32)
+    }
+    let got: Vec<f32> = qmd.embed_graph.zeros_f32(batch * dim)
+    let want: Vec<f32> = qmd.embed_graph.zeros_f32(batch * dim)
+    let gd: [f32] = got.slice_mut(0u64, batch * dim)
+    assert qmd.rerank_graph.layer_norm_rows(x, w, b, 1e-5f32, batch, dim, mut gd)
+    for t in 0..batch {
+        let off: u64 = t * dim
+        let src: [f32] = x[off..off + dim]
+        let dst: [f32] = want.slice_mut(off, off + dim)
+        assert qmd.compute.layer_norm(src, w, b, 1e-5f32, mut dst)
+    }
+    for i in 0..(batch * dim) {
+        assert std.f32.abs(got[i] - want[i]) < 1e-5f32
+    }
+}
+
+test "rerank_graph: add_bias_rows adds per-column bias" {
+    let batch: u64 = 2u64
+    let dim: u64 = 4u64
+    let x: Vec<f32> = [1.0f32, 2.0f32, 3.0f32, 4.0f32, 5.0f32, 6.0f32, 7.0f32, 8.0f32]
+    let bias: Vec<f32> = [0.5f32, -0.5f32, 1.0f32, 0.0f32]
+    let xd: [f32] = x.slice_mut(0u64, batch * dim)
+    assert qmd.rerank_graph.add_bias_rows(mut xd, bias, batch, dim)
+    assert x[0] == 1.5f32 && x[1] == 1.5f32 && x[2] == 4.0f32 && x[3] == 4.0f32
+    assert x[4] == 5.5f32 && x[5] == 5.5f32 && x[6] == 8.0f32 && x[7] == 8.0f32
+}
+
+test "rerank_graph: bidirectional attention matches naive softmax" {
+    let seq: u64 = 4u64
+    let heads: u64 = 2u64
+    let head_dim: u64 = 4u64
+    let n: u64 = seq * heads * head_dim
+    let q: Vec<f32> = []
+    let k: Vec<f32> = []
+    let v: Vec<f32> = []
+    for i in 0..n {
+        q.push(((i * 11u64) % 19u64).to_f32() * 0.1f32 - 0.8f32)
+        k.push(((i * 7u64) % 17u64).to_f32() * 0.1f32 - 0.7f32)
+        v.push(((i * 5u64) % 13u64).to_f32() * 0.1f32 - 0.5f32)
+    }
+    let scale: f32 = 1.0f32 / std.f32.sqrt(head_dim.to_f32())
+    let mask: qmd.compute.AttentionMask = qmd.compute.AttentionMask {
+        causal: false,
+        swa: qmd.compute.SwaType.None,
+        window: 0u64,
+    }
+    for p0 in 0..seq {
+        for p1 in 0..seq {
+            assert qmd.compute.mask_allows(mask, p0, p1)
+        }
+    }
+    let got: Vec<f32> = qmd.embed_graph.zeros_f32(n)
+    let want: Vec<f32> = qmd.embed_graph.zeros_f32(n)
+    let gd: [f32] = got.slice_mut(0u64, n)
+    let wd: [f32] = want.slice_mut(0u64, n)
+    assert qmd.compute.attention(q, k, v, seq, heads, heads, head_dim, scale, mask, mut gd)
+    assert naive_attention(q, k, v, seq, heads, head_dim, scale, mut wd)
+    for i in 0..n {
+        assert std.f32.abs(got[i] - want[i]) < 1e-5f32
+    }
+}
+
+test "rerank_graph: cls head matches manual f32 head and sigmoid" {
+    let dim: u64 = 6u64
+    let hidden: Vec<f32> = [0.2f32, -0.4f32, 0.7f32, 0.1f32, -0.3f32, 0.5f32]
+    let cls_w: Vec<f32> = []
+    let cls_b: Vec<f32> = []
+    let out_w: Vec<f32> = []
+    let out_b: Vec<f32> = [0.25f32]
+    for i in 0..(dim * dim) {
+        cls_w.push(((i * 13u64) % 29u64).to_f32() * 0.02f32 - 0.25f32)
+    }
+    for i in 0..dim {
+        cls_b.push(0.05f32 * i.to_f32() - 0.1f32)
+        out_w.push(((i * 7u64) % 11u64).to_f32() * 0.05f32 - 0.2f32)
+    }
+    let got = qmd.compute.cls_head(hidden, dim, cls_w, cls_b, out_w, out_b)
+    assert got is .Some
+    let .Some(logit) = got else { return }
+    let mid: Vec<f32> = qmd.embed_graph.zeros_f32(dim)
+    for r in 0..dim {
+        let s: f32 = 0.0f32
+        for c in 0..dim {
+            s += cls_w[r * dim + c] * hidden[c]
+        }
+        mid[r] = std.f32.tanh(s + cls_b[r])
+    }
+    let want: f32 = 0.25f32
+    for i in 0..dim {
+        want += out_w[i] * mid[i]
+    }
+    assert std.f32.abs(logit - want) < 1e-5f32
+    assert std.f32.abs(qmd.rerank_graph.score_prob(0.0f32) - 0.5f32) < 1e-6f32
+    assert qmd.rerank_graph.score_prob(2.0f32) > qmd.rerank_graph.score_prob(1.0f32)
+    assert qmd.rerank_graph.score_prob(-2.0f32) < qmd.rerank_graph.score_prob(-1.0f32)
+    let p: f32 = qmd.rerank_graph.score_prob(logit)
+    let want_p: f32 = 1.0f32 / (1.0f32 + std.f32.exp(-logit))
+    assert std.f32.abs(p - want_p) < 1e-6f32
+}
+
+test "rerank_graph: row-parallel matmul matches sequential" {
+    provide { std.tasks.PoolTasks } {
+        let shapes: [(u64, u64, u64); 5] = [
+            (32u64, 8u64, 1u64),
+            (64u64, 16u64, 3u64),
+            (128u64, 24u64, 7u64),
+            (32u64, 4u64, 9u64),
+            (256u64, 64u64, 5u64),
+        ]
+        for si in 0..shapes.len() {
+            let in_dim: u64 = shapes[si].0
+            let out_dim: u64 = shapes[si].1
+            let batch: u64 = shapes[si].2
+            let w: Vec<u8> = qmd.bench.make_q8_0(out_dim, in_dim)
+            let x: Vec<f32> = []
+            for i in 0..(batch * in_dim) {
+                x.push(((i * 37u64) % 101u64).to_f32() * 0.01f32 - 0.5f32)
+            }
+            let seq: Vec<f32> = qmd.embed_graph.zeros_f32(batch * out_dim)
+            let par: Vec<f32> = qmd.embed_graph.zeros_f32(batch * out_dim)
+            let sd: [f32] = seq.slice_mut(0u64, batch * out_dim)
+            let pd: [f32] = par.slice_mut(0u64, batch * out_dim)
+            assert qmd.embed_graph.matmul_quant_rows(8u32, w, in_dim, out_dim, x, mut sd, batch)
+            assert qmd.rerank_graph.matmul_quant_rows_par(8u32, w, in_dim, out_dim, x, mut pd, batch)
+            for i in 0..(batch * out_dim) {
+                assert std.f32.abs(seq[i] - par[i]) < 1e-4f32
+            }
+        }
+    }
+}
+
+test "rerank_graph: tiny model matches reference logits and probabilities" {
+    provide { std.sys.SystemFs, std.tasks.PoolTasks } {
+        let model = qmd.rerank_graph.load_bert_with("fixtures/rerank/tiny_bert.gguf")?
+        assert model.cfg.block_count == 2u64
+        assert model.cfg.embd == 16u64
+        assert model.cfg.ffn == 32u64
+        assert model.cfg.n_heads == 2u64
+        assert model.cfg.head_dim == 8u64
+        assert model.cfg.context_length == 32u64
+        assert model.max_tokens == 32u64
+        assert model.layers.len() == 2u64
+        let text: str = std.sys.Fs.read_text("fixtures/rerank/tiny_bert.json")?
+        let bytes: [u8] = text
+        let root: std.json.Cursor = std.json.Cursor.new(bytes)
+        let cases: std.json.Cursor = root.field("cases")?
+        let it: std.json.Cursor = cases
+        let count: u64 = 0u64
+        let max_logit_diff: f32 = 0.0f32
+        let max_prob_diff: f32 = 0.0f32
+        loop {
+            let next: Option<std.json.Cursor> = it.next_elem()?
+            match next {
+                .Some(c) => {
+                    let query: str = c.field("query")?.as_str()?
+                    let doc: str = c.field("doc")?.as_str()?
+                    let want_tokens: Vec<u64> = read_u64_array(c.field("tokens")?)?
+                    let want_logit: f32 = c.field("logit")?.as_f64()?.to_f32()
+                    let want_prob: f32 = c.field("prob")?.as_f64()?.to_f32()
+                    let got_tokens: Vec<u64> = qmd.rerank_graph.tokenize_pair_with_max(model, query, doc, 0u64)?
+                    assert got_tokens == want_tokens
+                    let logit: f32 = qmd.rerank_graph.score_tokens(model, got_tokens)?
+                    let prob: f32 = qmd.rerank_graph.score_prob(logit)
+                    let dlogit: f32 = std.f32.abs(logit - want_logit)
+                    let dprob: f32 = std.f32.abs(prob - want_prob)
+                    assert dlogit < 1e-4f32
+                    assert dprob < 1e-4f32
+                    if dlogit > max_logit_diff { max_logit_diff = dlogit }
+                    if dprob > max_prob_diff { max_prob_diff = dprob }
+                    let par_logit: f32 = qmd.rerank_graph.score_tokens_par(model, got_tokens)?
+                    assert std.f32.abs(par_logit - logit) < 1e-4f32
+                    let pair_logit: f32 = qmd.rerank_graph.score_pair_with_max(model, query, doc, 0u64)?
+                    assert std.f32.abs(pair_logit - want_logit) < 1e-4f32
+                    let pair_prob: f32 = qmd.rerank_graph.score_pair_prob(model, query, doc)?
+                    assert std.f32.abs(pair_prob - want_prob) < 1e-4f32
+                    count += 1u64
+                },
+                .None => break,
+            }
+        }
+        assert count == 10u64
+        let _x = dbg("tiny bert: ${count} cases, max logit diff ${max_logit_diff}, max prob diff ${max_prob_diff}")
+    }
+}
+
+test "rerank_graph: tokenize_pair truncates to max tokens" {
+    provide { std.sys.SystemFs } {
+        let model = qmd.rerank_graph.load_bert_with("fixtures/rerank/tiny_bert.gguf")?
+        let full: Vec<u64> = qmd.rerank_graph.tokenize_pair_with_max(model, "hello world test", "the quick brown fox", 0u64)?
+        assert full.len() > 5u64
+        let cut: Vec<u64> = qmd.rerank_graph.tokenize_pair_with_max(model, "hello world test", "the quick brown fox", 5u64)?
+        assert cut.len() == 5u64
+        for i in 0..5u64 {
+            assert cut[i] == full[i]
+        }
+        let same: Vec<u64> = qmd.rerank_graph.tokenize_pair_with_max(model, "hello world test", "the quick brown fox", 1000u64)?
+        assert same.len() == full.len()
+    }
+}
+
+test "rerank_graph: cls_head_logit matches manual quantized head" {
+    provide { std.sys.SystemFs } {
+        let model = qmd.rerank_graph.load_bert_with("fixtures/rerank/tiny_bert.gguf")?
+        let hidden: Vec<f32> = []
+        for i in 0..model.cfg.embd {
+            hidden.push((i.to_f32() * 0.11f32) - 0.7f32)
+        }
+        let got: f32 = qmd.rerank_graph.cls_head_logit(model, hidden)?
+        let .Some(span) = model.cls_weight else { fail qmd.error.Error.Model("missing cls weight") }
+        let .Some(bias) = model.cls_bias else { fail qmd.error.Error.Model("missing cls bias") }
+        let .Some(ow) = model.cls_out_weight else { fail qmd.error.Error.Model("missing cls out weight") }
+        let .Some(ob) = model.cls_out_bias else { fail qmd.error.Error.Model("missing cls out bias") }
+        let all: [u8] = model.file.data.view_of()
+        let w: [u8] = all[span.offset..span.offset + span.len]
+        let mid: Vec<f32> = qmd.embed_graph.zeros_f32(model.cfg.embd)
+        let md: [f32] = mid.slice_mut(0u64, model.cfg.embd)
+        assert qmd.compute.matvec_quant(span.ggml_type, w, model.cfg.embd, model.cfg.embd, hidden, mut md)
+        for i in 0..model.cfg.embd {
+            mid[i] = std.f32.tanh(mid[i] + bias[i])
+        }
+        let want: f32 = qmd.compute.dot_f32(ow, mid) + ob[0]
+        assert std.f32.abs(got - want) < 1e-5f32
+    }
+}
+
+test "rerank_graph: invalid inputs fail cleanly" {
+    provide { std.sys.SystemFs } {
+        let model = qmd.rerank_graph.load_bert_with("fixtures/rerank/tiny_bert.gguf")?
+        let empty_ok: bool = try {
+            let _v = qmd.rerank_graph.score_tokens(model, [])?
+            true
+        } catch {
+            qmd.error.Error.Model(_) => false
+            _ => ?
+        }
+        assert !empty_ok
+        let oob_ok: bool = try {
+            let _v = qmd.rerank_graph.score_tokens(model, [999999u64])?
+            true
+        } catch {
+            qmd.error.Error.Model(_) => false
+            _ => ?
+        }
+        assert !oob_ok
+        let pos_ok: bool = try {
+            let _v = qmd.rerank_graph.score_tokens(model, [0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64])?
+            true
+        } catch {
+            qmd.error.Error.Model(_) => false
+            _ => ?
+        }
+        assert !pos_ok
+        let arch_ok: bool = try {
+            let _m = qmd.rerank_graph.load_bert_with("fixtures/tiny.gguf")?
+            true
+        } catch {
+            qmd.error.Error.Model(_) => false
+            _ => ?
+        }
+        assert !arch_ok
+    }
+}
+
+test "rerank_graph: GGUF rerank service layer matches direct calls" {
+    provide { std.sys.SystemFs, std.tasks.PoolTasks } {
+        let model = qmd.rerank_graph.load_bert_with("fixtures/rerank/tiny_bert.gguf")?
+        let cands: Vec<qmd.rerank.RerankCandidate> = [
+            qmd.rerank.RerankCandidate { key: "a", text: "hello world", title: .None },
+            qmd.rerank.RerankCandidate { key: "b", text: "test doc", title: .Some("T") },
+            qmd.rerank.RerankCandidate { key: "c", text: "panda bear", title: .None },
+        ]
+        let direct_a: f32 = qmd.rerank_graph.score_pair_prob(model, "hello world", "hello world")?
+        let direct_b: f32 = qmd.rerank_graph.score_pair_prob(model, "hello world", "T\n\ntest doc")?
+        let direct_c: f32 = qmd.rerank_graph.score_pair_prob(model, "hello world", "panda bear")?
+        provide { qmd.rerank.GgufRerankSeq(model) } {
+            let scored = qmd.rerank.RerankEngine.rerank("hello world", cands)?
+            assert scored.len() == 3u64
+            assert scored[0].score >= scored[1].score && scored[1].score >= scored[2].score
+            for s in scored {
+                if s.key == "a" { assert std.f32.abs(s.score - direct_a) < 1e-4f32 && s.index == 0u64 }
+                if s.key == "b" { assert std.f32.abs(s.score - direct_b) < 1e-4f32 && s.index == 1u64 }
+                if s.key == "c" { assert std.f32.abs(s.score - direct_c) < 1e-4f32 && s.index == 2u64 }
+            }
+        }
+        provide { qmd.rerank.GgufRerank(model) } {
+            let scored = qmd.rerank.RerankEngine.rerank("hello world", cands)?
+            assert scored.len() == 3u64
+            assert scored[0].score >= scored[1].score && scored[1].score >= scored[2].score
+            for s in scored {
+                if s.key == "a" { assert std.f32.abs(s.score - direct_a) < 1e-4f32 }
+                if s.key == "b" { assert std.f32.abs(s.score - direct_b) < 1e-4f32 }
+                if s.key == "c" { assert std.f32.abs(s.score - direct_c) < 1e-4f32 }
+            }
+        }
+        provide { qmd.rerank.GgufRerankSeq(model) } {
+            let empty: Vec<qmd.rerank.RerankCandidate> = []
+            assert qmd.rerank.RerankEngine.rerank("hello world", empty)?.len() == 0u64
+        }
+    }
+}
+
+test "rerank_graph: load_default_gguf honors cache path and env overrides" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let dir: str = "/tmp/qmd_rerank_test_models"
+        std.sys.Fs.make_dir_all(dir)?
+        let data: Vec<u8> = std.sys.Fs.read("fixtures/rerank/tiny_bert.gguf")?
+        std.sys.Fs.write("${dir}/bge-reranker-v2-m3-Q4_K_M.gguf", data)?
+        std.sys.Fs.write("${dir}/custom.gguf", data)?
+        let env = std.sys.EnvMap.empty().set("HOME", "/tmp")?.set("LLM_CACHE_DIR", dir)?
+        provide { std.sys.Env.Fixed(env) } {
+            let model = qmd.rerank.load_default_gguf()?
+            assert model.cfg.embd == 16u64
+            assert model.max_tokens == 32u64
+        }
+        let env_override = std.sys.EnvMap.empty().set("HOME", "/tmp")?.set("LLM_CACHE_DIR", dir)?.set("QMD_RERANK_MODEL", "custom.gguf")?
+        provide { std.sys.Env.Fixed(env_override) } {
+            let model = qmd.rerank.load_default_gguf()?
+            assert model.path.ends_with("custom.gguf")
+        }
+        let env_max = std.sys.EnvMap.empty().set("HOME", "/tmp")?.set("LLM_CACHE_DIR", dir)?.set("QMD_MAX_TOKENS", "16")?
+        provide { std.sys.Env.Fixed(env_max) } {
+            let model = qmd.rerank.load_default_gguf()?
+            assert model.max_tokens == 16u64
+        }
+        let env_clamp = std.sys.EnvMap.empty().set("HOME", "/tmp")?.set("LLM_CACHE_DIR", dir)?.set("QMD_MAX_TOKENS", "9999")?
+        provide { std.sys.Env.Fixed(env_clamp) } {
+            let model = qmd.rerank.load_default_gguf()?
+            assert model.max_tokens == 32u64
+        }
+        let env_missing = std.sys.EnvMap.empty().set("HOME", "/tmp")?.set("LLM_CACHE_DIR", "/tmp/qmd_rerank_missing_models")?
+        provide { std.sys.Env.Fixed(env_missing) } {
+            let ok: bool = try {
+                let _m = qmd.rerank.load_default_gguf()?
+                true
+            } catch {
+                qmd.error.Error.Model(_) => false
+                _ => ?
+            }
+            assert !ok
+        }
+        std.sys.Fs.remove("${dir}/bge-reranker-v2-m3-Q4_K_M.gguf")?
+        std.sys.Fs.remove("${dir}/custom.gguf")?
+    }
+}
+
+priv fn cached_rerank_model_path() -> Option<str> needs { std.sys.Env, std.sys.Fs } {
+    let home: str = match std.sys.Env.var("HOME") {
+        .Some(h) => h
+        .None => return .None
+    }
+    let path: str = "${home}/.cache/qmd/models/bge-reranker-v2-m3-Q4_K_M.gguf"
+    let exists: bool = try { std.sys.Fs.exists(path)? } catch { std.sys.IoError { .. } => false }
+    if exists { .Some(path) } else { .None }
+}
+
+struct ParityCase {
+    query: str
+    doc: str
+    tokens: Vec<u64>
+    logit_hf: f32
+    prob_hf: f32
+    logit_hf_orig: f32
+    logit_llama_f32: f32
+    logit_llama_q4: f32
+}
+
+priv fn parse_parity_cases(root: std.json.Cursor) -> Vec<ParityCase> fails { std.json.Bad } {
+    let cases: Vec<ParityCase> = []
+    let it: std.json.Cursor = root.field("cases")?
+    loop {
+        let next: Option<std.json.Cursor> = it.next_elem()?
+        match next {
+            .Some(c) => {
+                let query: str = c.field("query")?.as_str()?
+                let doc: str = c.field("doc")?.as_str()?
+                let tokens: Vec<u64> = read_u64_array(c.field("tokens")?)?
+                let logit_hf: f32 = c.field("logit_hf")?.as_f64()?.to_f32()
+                let prob_hf: f32 = c.field("prob_hf")?.as_f64()?.to_f32()
+                let logit_hf_orig: f32 = c.field("logit_hf_orig")?.as_f64()?.to_f32()
+                let logit_llama_f32: f32 = c.field("logit_llama_f32")?.as_f64()?.to_f32()
+                let logit_llama_q4: f32 = c.field("logit_llama_q4")?.as_f64()?.to_f32()
+                cases.push(ParityCase { query, doc, tokens, logit_hf, prob_hf, logit_hf_orig, logit_llama_f32, logit_llama_q4 })
+            },
+            .None => break,
+        }
+    }
+    cases
+}
+
+priv fn check_parity_cases(model: qmd.rerank_graph.BertModel, cases: Vec<ParityCase>, limit: u64) -> (u64, f32, f32, f32) needs { std.tasks.Tasks } fails { qmd.error.Error } {
+    let checked: u64 = 0u64
+    let max_hf_diff: f32 = 0.0f32
+    let max_prob_diff: f32 = 0.0f32
+    let max_llama_diff: f32 = 0.0f32
+    for c in cases {
+        if limit > 0u64 && checked >= limit {
+            break
+        }
+        let got_tokens: Vec<u64> = qmd.rerank_graph.tokenize_pair_with_max(model, c.query, c.doc, 0u64)?
+        assert got_tokens == c.tokens
+        let logit: f32 = qmd.rerank_graph.score_pair_par(model, c.query, c.doc)?
+        let prob: f32 = qmd.rerank_graph.score_prob(logit)
+        let dhf: f32 = std.f32.abs(logit - c.logit_hf)
+        let dprob: f32 = std.f32.abs(prob - c.prob_hf)
+        let dllama: f32 = std.f32.abs(logit - c.logit_llama_f32)
+        assert dhf < 1e-3f32
+        assert dprob < 1e-3f32
+        if dhf > max_hf_diff { max_hf_diff = dhf }
+        if dprob > max_prob_diff { max_prob_diff = dprob }
+        if dllama > max_llama_diff { max_llama_diff = dllama }
+        checked += 1u64
+    }
+    (checked, max_hf_diff, max_prob_diff, max_llama_diff)
+}
+
+test "rerank_graph parity: real model vs HF (subset)" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.tasks.PoolTasks } {
+        let text: str = std.sys.Fs.read_text("fixtures/rerank/parity.json")?
+        let bytes: [u8] = text
+        let root: std.json.Cursor = std.json.Cursor.new(bytes)
+        let cases: Vec<ParityCase> = parse_parity_cases(root)?
+        assert cases.len() == 20u64
+        if cached_rerank_model_path() is .Some(model_path) {
+            let model = qmd.rerank_graph.load_bert_with(model_path)?
+            let (checked, max_hf_diff, max_prob_diff, max_llama_diff) = check_parity_cases(model, cases, 2u64)?
+            assert checked == 2u64
+            let _x = dbg("rerank parity subset: ${checked} pairs, max logit diff vs HF ${max_hf_diff}, max prob diff ${max_prob_diff}, max logit diff vs llama.cpp server ${max_llama_diff}")
+        } else {
+            assert cached_rerank_model_path() == .None
+        }
+    }
+}
+
+test "rerank_graph parity: full corpus (QMD_PARITY_FULL=1)" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.tasks.PoolTasks } {
+        let text: str = std.sys.Fs.read_text("fixtures/rerank/parity.json")?
+        let bytes: [u8] = text
+        let root: std.json.Cursor = std.json.Cursor.new(bytes)
+        let cases: Vec<ParityCase> = parse_parity_cases(root)?
+        assert cases.len() == 20u64
+        let gate: Option<str> = std.sys.Env.var("QMD_PARITY_FULL")
+        if gate == .Some("1") {
+            if cached_rerank_model_path() is .Some(model_path) {
+                let model = qmd.rerank_graph.load_bert_with(model_path)?
+                let (checked, max_hf_diff, max_prob_diff, max_llama_diff) = check_parity_cases(model, cases, 0u64)?
+                assert checked == 20u64
+                let first: ParityCase = parse_parity_cases(root)?[0]
+                let seq_logit: f32 = qmd.rerank_graph.score_pair_with_max(model, first.query, first.doc, 0u64)?
+                let par_logit: f32 = qmd.rerank_graph.score_pair_par(model, first.query, first.doc)?
+                let seq_par_diff: f32 = std.f32.abs(seq_logit - par_logit)
+                assert seq_par_diff < 1e-4f32
+                let msg: str = "rerank parity full: ${checked} pairs, max logit diff vs HF ${max_hf_diff}, max prob diff ${max_prob_diff}, max logit diff vs llama.cpp server ${max_llama_diff}, seq/par diff ${seq_par_diff}"
+                std.sys.write_text("/tmp/qmd_rerank_parity_full.txt", msg)?
+                let _x = dbg(msg)
+            } else {
+                assert cached_rerank_model_path() == .None
+            }
+        } else {
+            assert gate != .Some("1")
+        }
+    }
+}
+
+test "rerank_graph: exact GELU matches erf definition" {
+    assert std.f32.abs(qmd.compute.gelu_exact(0.0f32)) < 1e-7f32
+    assert std.f32.abs(qmd.compute.gelu_exact(1.0f32) - 0.8413447f32) < 1e-5f32
+    assert std.f32.abs(qmd.compute.gelu_exact(-1.0f32) + 0.1586553f32) < 1e-5f32
+    for i in 0..21u64 {
+        let x: f32 = i.to_f32() * 0.5f32 - 5.0f32
+        let e: f32 = qmd.compute.gelu_exact(x)
+        let t: f32 = qmd.compute.gelu_tanh(x)
+        assert std.f32.abs(e - t) < 0.001f32
+    }
+}

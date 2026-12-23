@@ -4,17 +4,18 @@ A pure-Blood port of [qmd](https://github.com/bangedorrunt/qmd) v1.3.0 — a
 local-first knowledge-base search engine. No Rust, no C, no FFI: the library,
 CLI, verification harness, and GGUF inference engine core are all Blood.
 
-**Status: Phase 3b — EmbeddingGemma graph + GGUF embedding engine.** The pure
+**Status: Phase 3c — BERT reranker graph + GGUF rerank engine.** The pure
 core, the SQLite-backed store, the remote LLM drivers (Ollama and
 OpenAI-compatible embed/chat, plus a llama.cpp-style `/rerank` client), the
 embedding/rerank/generation engine interfaces, the hybrid search pipeline, the
 GGUF engine core (loader, dequantization, compute kernels, tokenizers,
-fixtures, property tests, and benchmarks), and the pure-Blood EmbeddingGemma
-inference graph with its GGUF-backed `EmbeddingEngine` service layer are
-ported and tested. The CLI is still a version/usage stub; the BERT reranker
-graph, Qwen3 generation graph (KV cache + sampler), the full CLI command
-surface, and the MCP server land in later phases. The offline gates (`blood
-check`, `blood test`, `blood lint`, `blood build`) are green.
+fixtures, property tests, and benchmarks), the pure-Blood EmbeddingGemma
+inference graph with its GGUF-backed `EmbeddingEngine` service layer, and the
+pure-Blood BERT cross-encoder reranker graph with its GGUF-backed
+`RerankEngine` service layer are ported and tested. The CLI is still a
+version/usage stub; the Qwen3 generation graph (KV cache + sampler), the full
+CLI command surface, and the MCP server land in later phases. The offline
+gates (`blood check`, `blood test`, `blood lint`, `blood build`) are green.
 
 ## Requirements
 
@@ -34,14 +35,16 @@ check`, `blood test`, `blood lint`, `blood build`) are green.
 export PATH="$HOME/.blood/bin:$PATH"
 
 blood check          # type/ownership/effect check
-blood test           # 297 tests (unit, property, fixture, model conformance, mutation)
+blood test           # 312 tests (unit, property, fixture, model conformance, mutation)
 blood lint src cli/src   # 0 findings
 blood build          # builds ./qmd
 ./qmd --version      # qmd 1.3.0
 blood bench          # -O3 microbenchmarks (dot, matvec, quant matvec, batch matmul)
 blood test --release src/bench_par_tests.blood   # threading benchmark/correctness
 QMD_BENCH=1 blood test --release src/bench_embed_tests.blood   # 512-token embedding benchmark
+QMD_BENCH=1 blood test --release src/bench_rerank_tests.blood  # 20-candidate rerank benchmark
 QMD_PARITY_FULL=1 blood test --release src/embed_graph_tests.blood -k 'embed_graph parity: full'   # full real-model parity
+QMD_PARITY_FULL=1 blood test --release src/rerank_graph_tests.blood -k 'rerank_graph parity: full' # full rerank parity
 ```
 
 `blood test` exits 2 when no test matches a filter; use `blood test --list` to
@@ -87,7 +90,8 @@ do not invent new behavior.
 | `src/models/engine.blood` | `RemoteDriver` (Ollama/OpenAI-compatible URLs, embed/chat request builders, response parsers, `embed`/`complete`/`expand_query`), `Transport` service + `HttpTransport` layer over `http.Client`, `InferenceEngine` enum, `LlmDriver` service + `RemoteLlm` layer. |
 | `src/embed.blood` | `cosine_similarity`, `fmt_document`/`fmt_query`, `EmbeddingEngine` service, `RemoteEmbedding` and `NoopEmbedding` layers, `load_default_gguf` (honors `QMD_EMBED_MODEL`/`QMD_MAX_TOKENS` and the model cache), and the `GgufEmbedding` (row-parallel) / `GgufEmbeddingSeq` (sequential) layers. |
 | `src/embed_graph.blood` | Pure-Blood EmbeddingGemma (`gemma-embedding`) graph: GGUF model loader (`GemmaModel`, `load_gemma_with`), token embedding lookup + `sqrt(n_embd)` scaling, per-layer SWA 5:1 pattern and RoPE bases (1e4/1e6), NEOX RoPE table, GQA bidirectional attention with symmetric SWA mask, RMSNorm, GEGLU FFN, mean pool, dense_2/dense_3 head, batched quantized matmul (sequential and row-parallel), document/query embedding helpers. |
-| `src/rerank.blood` | `Scored`/`RerankCandidate`, reranker prompt, `softmax_pair`, `candidate_document`, blend weights, `sort_scored`, `RerankEngine` service, `RemoteRerank` (`{base_url}/rerank`) and `NoopRerank` layers. |
+| `src/rerank.blood` | `Scored`/`RerankCandidate`, reranker prompt, `softmax_pair`, `candidate_document`, blend weights, `sort_scored`, `RerankEngine` service, `RemoteRerank` (`{base_url}/rerank`) and `NoopRerank` layers, `load_default_gguf` (honors `QMD_RERANK_MODEL`/`QMD_MAX_TOKENS` and the model cache), and the `GgufRerank` (row-parallel) / `GgufRerankSeq` (sequential) BERT layers. |
+| `src/rerank_graph.blood` | Pure-Blood BERT cross-encoder reranker graph: GGUF loader (`BertModel`, `load_bert_with`), token/position/token-type embeddings, LayerNorm, 24 bidirectional layers with QKV biases and exact GELU FFN, `cls` head + sigmoid, HF XLM-Roberta pair tokenization, row-parallel quantized matmul (split by output rows), and pair scoring helpers. |
 | `src/search_flows.blood` | CLI search/embed flows: `SearchRequest`, `SearchFlowResult`, `EmbedOptions`, `EmbedReport`, `search_flow`, `vsearch_flow`, `query_flow`, `embed_flow`. |
 | `src/model.blood` | `ModelSpec` (`EMBED`/`RERANK`/`GENERATE`), HF URI parse/URL, cache paths, `ModelCacheState` pin state machine. |
 | `src/models/manager.blood` | `MODEL_LIST`, mirror priority, `ModelManager` (paths, list, download URL, remove, clean). |
@@ -95,7 +99,7 @@ do not invent new behavior.
 | `src/doctor.blood` | `Level`, `Check`, `PathForm`, path classification, collection checks, model-pin check. |
 | `src/gguf_loader.blood` | GGUF header/KV/tensor-table parsing, `ModelMeta`, `Header`, `ModelFile`, tensor lookup, whole-file and row-range reads (`load_header_with`, `load_with`, `read_tensor_with`, `read_tensor_rows_with`). |
 | `src/dequant.blood` | GGML block/row dequantization for F32, F16, Q4_0, Q4_1, Q5_0, Q5_1, Q8_0, Q8_1, Q4_K, Q6_K; block layout helpers. |
-| `src/compute.blood` | `f32x8` dot, f32/quant matvec and matmul, RMSNorm/LayerNorm, GELU/SiLU/SwiGLU, softmax, NEOX RoPE, GQA attention with causal/SWA masks, mean pool, cls head, sigmoid. |
+| `src/compute.blood` | `f32x8` dot, f32/quant matvec and matmul, RMSNorm/LayerNorm, GELU (tanh and exact erf)/SiLU/SwiGLU, softmax, NEOX RoPE, GQA attention with causal/SWA masks, mean pool, cls head, sigmoid. |
 | `src/compute_par.blood` | Row-parallel quantized matvec/matmul over `std.tasks.par_for_chunks_mut`. |
 | `src/tokenizer.blood` | GGUF vocab loading, token attributes (including EOG CONTROL override), special-token partitioning, GPT-2 byte map, detokenize, `qmd.chunk.Tokenizer` adapter. |
 | `src/tokenizer/spm.blood` | SentencePiece merge tokenizer (EmbeddingGemma). |
@@ -105,7 +109,9 @@ do not invent new behavior.
 | `src/bench_par_tests.blood` | Threading benchmark and correctness check for `qmd.compute_par`. |
 | `src/embed_graph_tests.blood` | Graph component/property tests, tiny-model fixture parity, gated real-model parity vs Rust qmd (subset by default, full corpus with `QMD_PARITY_FULL=1`), loader/env tests. |
 | `src/bench_embed_tests.blood` | Gated (`QMD_BENCH=1`) 512-token document and query latency benchmark (sequential vs row-parallel). |
-| `fixtures/` | Dequant reference blocks, `tiny.gguf`, tokenizer-only GGUFs and `llama-tokenize` corpora, plus `fixtures/embed/` (tiny EmbeddingGemma GGUF + reference vectors, real-model parity corpus). |
+| `src/rerank_graph_tests.blood` | BERT graph component tests, tiny-model fixture parity, gated real-model parity vs HF (subset by default, full with `QMD_PARITY_FULL=1`), loader/env tests, and GGUF rerank service tests. |
+| `src/bench_rerank_tests.blood` | Gated (`QMD_BENCH=1`) 20-candidate rerank latency benchmark (sequential vs row-parallel). |
+| `fixtures/` | Dequant reference blocks, `tiny.gguf`, tokenizer-only GGUFs and `llama-tokenize` corpora, `fixtures/embed/` (tiny EmbeddingGemma GGUF + reference vectors, real-model parity corpus), and `fixtures/rerank/` (tiny BERT GGUF + reference logits, HF/llama.cpp parity corpus). |
 | `src/verify/chunk_model.blood` | `pkg/verify` model of `SmartChunker` line chunking: state invariants, conformance SUT, broken SUTs. |
 | `src/verify/store_model.blood` | `pkg/verify` model of the store protocol: document/content/vector/cache/FTS invariants, conformance SUT over `qmd.store_state`, broken SUTs. |
 | `src/verify/search_model.blood` | `pkg/verify` model of the hybrid search pipeline: expansion, list fusion, normalization, rerank, limit, ordering invariants, conformance SUT over `qmd.search`/`qmd.rerank`, broken SUTs. |
@@ -287,6 +293,87 @@ of the Phase 3a kernels:
   limit; attention is not parallelized (only matmuls); quantized weights are
   dequantized to f32 scratch before the SIMD dot (no fused quantized dot yet).
 
+## BERT reranker graph + GGUF rerank engine (Phase 3c)
+
+`qmd.rerank_graph` implements the `bert` cross-encoder graph from llama.cpp
+(`src/models/bert.cpp`, `src/llama-graph.cpp` pooling `RANK`) and HF's
+`XLMRobertaForSequenceClassification` in pure Blood on top of the Phase 3a
+kernels:
+
+- **Model loading.** `load_bert_with(path)` loads the GGUF whole-file, checks
+  `general.architecture == "bert"`, loads the UGM/t5 vocabulary, and
+  precomputes tensor spans plus dequantized biases and LayerNorm weights.
+  `BertModel` holds the file, vocab, config, token limit, and per-layer spans.
+- **Forward pass.** Token embedding + token-type row 0 + position embedding;
+  LayerNorm `token_embd_norm`; 24 layers of QKV with biases → bidirectional
+  attention (scale `1/sqrt(head_dim)`, no causal mask) → `attn_output` with
+  bias → residual → LayerNorm `attn_output_norm` → `ffn_up` with bias → exact
+  erf GELU → `ffn_down` with bias → residual → LayerNorm `layer_output_norm`;
+  pooling `RANK` takes the [CLS] token (position 0), applies `cls.weight` +
+  `cls.bias`, `tanh`, then `cls.output.weight` + `cls.output.bias` → one
+  logit. `score_prob` applies `sigmoid` for the relevance probability in
+  `[0, 1]` (HF `compute_score(normalize=True)`); the raw logit is exposed for
+  parity.
+- **Input template.** HF `XLMRobertaTokenizer` pair encoding:
+  `[bos] query [eos][eos] doc [eos]` when the document is non-empty, and
+  `[bos] query [eos]` when it is empty. Query and document are tokenized
+  separately with `add_special=false, parse_special=false`. The pair is
+  truncated to `max_tokens` (`min(context_length, MAX_DOC_TOKENS +
+  TEMPLATE_OVERHEAD) = 1224` by default; `QMD_MAX_TOKENS` overrides and is
+  clamped to the context length).
+- **Kernels.** Sequential matmuls reuse `qmd.embed_graph.matmul_quant_rows`;
+  `matmul_quant_rows_par` splits output rows across tasks (each weight row is
+  dequantized once for the whole batch), which is much better than token-chunk
+  parallelization for small rerank batches. `layer_norm_rows`,
+  `add_bias_rows`, `lookup_row`, and `cls_head_logit` are reusable helpers.
+  `qmd.compute.gelu_exact` adds the erf-based GELU used by HF/XLM-Roberta.
+- **Service layer.** `qmd.rerank.load_default_gguf` resolves the model through
+  `qmd.model.get_path` (honoring `QMD_RERANK_MODEL` and `QMD_MAX_TOKENS`),
+  and `GgufRerank` (row-parallel) / `GgufRerankSeq` (sequential) implement the
+  Phase 2 `RerankEngine` service: each candidate's document is
+  `candidate_document` (`title\n\ntext` when titled), scored with the BERT
+  cls head, converted to a sigmoid probability, and sorted by descending
+  score. `RemoteRerank` and `NoopRerank` are unchanged.
+- **Parity.** Reference logits were generated with HF
+  `XLMRobertaForSequenceClassification` (transformers 5.27.1, torch 2.16.0,
+  float32) using the cached GGUF Q4_K_M weights dequantized to f32 and the HF
+  tokenizer pair template, stored in `fixtures/rerank/parity.json`. Results on
+  Mikasa:
+  - tiny synthetic model: 10 cases, max logit diff **1.19e-7**, max
+    probability diff **5.96e-8**;
+  - real model full corpus: 20 pairs, max logit diff **6.68e-6**, max
+    probability diff **2.24e-7**;
+  - sequential vs row-parallel: max logit diff **0.0**;
+  - default subset test: 2 pairs, max logit diff **5.25e-6**.
+- **Divergences documented.**
+  - **Rust qmd v1.3.0 rerank mismatch.** `reference/qmd/qmd/src/rerank.rs`
+    uses the Qwen3-reranker chat template and extracts `yes`/`no` logits from
+    the last token, but the cached model is `bge-reranker-v2-m3`
+    (`arch = bert`, `cls.*` head, no chat template). Rust qmd's path is
+    incompatible with this model; the pure-Blood engine implements the BERT
+    cls-head path.
+  - **llama.cpp server vs HF.** llama.cpp server `/v1/rerank` builds a pair
+    with a single `</s>` between query and document for this UGM tokenizer
+    (`add_sep=false`), uses the tanh GELU approximation (`LLM_FFN_GELU`), and
+    its CPU build uses fast exp/f16 GELU/Q8_K activation quantization. The
+    recorded llama.cpp F32-dequantized server logits differ from HF by up to
+    **1.34** over the 20-pair corpus (subset 0.80); `fixtures/rerank/parity.json`
+    keeps both references so the divergence is reproducible. The HF reference
+    uses the same dequantized GGUF weights, so weight quantization is not a
+    factor.
+- **Benchmarks** (`QMD_BENCH=1 blood test --release src/bench_rerank_tests.blood`,
+  Mikasa M4 Max, 14 threads, 20 candidates, first pair 50 tokens): sequential
+  **32.36 s** (1618 ms/pair); row-parallel **5.54 s** (277 ms/pair), speedup
+  **5.84×**, max score diff **0.0**.
+- **Gaps.** The real-model parity and benchmark tests are gated on the cached
+  model (they return early when absent); the full parity test needs
+  `--release` to stay under the default 30 s test timeout. The model is loaded
+  whole (438 MB) rather than mmap'd; attention is not parallelized (only
+  matmuls); quantized weights are dequantized to f32 scratch before the SIMD
+  dot; activations are not quantized to Q8_K, so the engine is not bit-identical
+  to llama.cpp's quantized server; only the BERT cls-head path is implemented
+  (no Qwen3-reranker dispatch).
+
 ## Conventions
 
 - Namespaces match paths (`qmd.*`, `qmd.verify.*`); no imports, qualified
@@ -443,16 +530,18 @@ of the Phase 3a kernels:
 
 ## Seams for next threads
 
-- **GGUF graphs (Phase 3c–3d)**: the EmbeddingGemma graph and GGUF
-  `EmbeddingEngine` layers are in place. Reuse `qmd.embed_graph`'s
-  `matmul_quant_rows`/`matmul_quant_rows_par`, `build_rope_table`/
-  `apply_rope_table`, `rms_norm_in_place`, `lookup_token_embedding`, and
-  `apply_dense_head` for the BGE BERT cls-head rerank graph (`qmd.rerank_graph`)
-  and the Qwen3 generation graph (`qmd.generate_graph`, KV cache + sampler).
-  The BERT cls-head rerank path is the parity target (see the upstream finding
-  above). Fused quantized dot and f16 KV cache are the next performance steps.
-  `qmd.embed.load_default_gguf` and the `GgufEmbedding`/`GgufEmbeddingSeq`
-  layers are the pattern for the rerank/generation service layers.
+- **GGUF graphs (Phase 3d)**: the EmbeddingGemma graph and GGUF
+  `EmbeddingEngine` layers, and the BERT reranker graph (`qmd.rerank_graph`)
+  with its GGUF `RerankEngine` layers (`GgufRerank`/`GgufRerankSeq`) are in
+  place. Reuse `qmd.embed_graph`'s `matmul_quant_rows`/`matmul_quant_rows_par`,
+  `build_rope_table`/`apply_rope_table`, `rms_norm_in_place`,
+  `lookup_token_embedding`, and `apply_dense_head`, plus
+  `qmd.rerank_graph.matmul_quant_rows_par` (row-split parallel matmul) and
+  `qmd.compute.gelu_exact` for the Qwen3 generation graph
+  (`qmd.generate_graph`, KV cache + sampler). `qmd.embed.load_default_gguf`
+  and `qmd.rerank.load_default_gguf` are the pattern for the generation
+  service layer. Fused quantized dot and f16 KV cache are the next performance
+  steps.
 - **CLI + MCP (Phase 4)**: `cli/src/main.blood` is the `qmd.main` entry; wire
   flags to `qmd.search_flows.*`, `qmd.store.Store`, `qmd.formatter.*`, and the
   engine layers. The root `qmd` package is a library; `verify` is a regular

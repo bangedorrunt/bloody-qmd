@@ -2,6 +2,7 @@
 
 Status: Phase 0 feasibility study (2026-12-23); Phase 3a engine core
 implemented (2026-12-23); Phase 3b EmbeddingGemma graph + GGUF embedding
+engine implemented (2026-12-23); Phase 3c BERT reranker graph + GGUF rerank
 engine implemented (2026-12-23). This document covers the three GGUF models
 qmd v1.3.0 uses and the path to running them in pure Blood: no Rust, no C, no
 FFI, no llama.cpp.
@@ -77,8 +78,54 @@ in pure Blood:
   property tests, tiny-model parity, gated real-model parity, and loader/env
   behavior; `src/bench_embed_tests.blood` is the gated benchmark.
 
-Remaining phases: BERT rerank graph (3c), Qwen3 generation graph + KV cache +
-sampler (3d), and engine/CLI/MCP integration.
+## Phase 3c implementation status
+
+The BERT reranker graph and GGUF rerank engine are implemented and tested in
+pure Blood:
+
+- **Graph** (`src/rerank_graph.blood`): `BertModel`/`load_bert_with`,
+  token + token-type + position embeddings, LayerNorm `token_embd_norm`,
+  24 bidirectional layers with QKV biases, attention scale
+  `1/sqrt(head_dim)`, `attn_output` bias, residual + LayerNorm
+  `attn_output_norm`, `ffn_up` bias + exact erf GELU + `ffn_down` bias,
+  residual + LayerNorm `layer_output_norm`, and pooling `RANK` (`cls.weight`
+  + `cls.bias`, `tanh`, `cls.output.weight` + `cls.output.bias` → logit;
+  `sigmoid` for the relevance probability). Input template is the HF
+  XLM-Roberta pair encoding `[bos] query [eos][eos] doc [eos]` (or
+  `[bos] query [eos]` for an empty document). `matmul_quant_rows_par` splits
+  output rows across tasks so each weight row is dequantized once per batch.
+- **Service layer** (`src/rerank.blood`): `load_default_gguf` honors
+  `QMD_RERANK_MODEL`, `QMD_MAX_TOKENS`, and the model cache path helpers;
+  `GgufRerank` (row-parallel) and `GgufRerankSeq` (sequential) implement the
+  Phase 2 `RerankEngine` service and return sigmoid relevance probabilities
+  sorted descending. `RemoteRerank`/`NoopRerank` unchanged.
+- **Fixtures** (`fixtures/rerank/`): `tiny_bert.gguf` + `tiny_bert.json`
+  (2-layer synthetic BERT, 10 cases, max logit diff 1.19e-7) and
+  `parity.json` (20 pairs with HF, HF-original, llama.cpp F32, and llama.cpp
+  Q4_K_M reference logits).
+- **Parity**: HF `XLMRobertaForSequenceClassification` (transformers 5.27.1,
+  torch 2.16.0, float32) with the cached GGUF Q4_K_M weights dequantized to
+  f32 and the HF pair template: 20 pairs, max logit diff **6.68e-6**, max
+  probability diff **2.24e-7**; sequential vs row-parallel diff **0.0**.
+  Default subset test: 2 pairs, max logit diff **5.25e-6**.
+- **Divergences**: Rust qmd v1.3.0 `rerank.rs` uses a Qwen3 chat template and
+  yes/no logits, incompatible with the cached `bert` model; the pure-Blood
+  engine implements the BERT cls-head path. llama.cpp server `/v1/rerank`
+  uses a single `</s>` between query and document for this UGM tokenizer
+  (`add_sep=false`), the tanh GELU approximation, and CPU fast-exp/f16-GELU/
+  Q8_K activation quantization; its F32-dequantized server logits differ from
+  HF by up to 1.34 over the corpus (recorded in `parity.json`).
+- **Benchmark** (Mikasa M4 Max, 14 threads, release, 20 candidates, first
+  pair 50 tokens): sequential 32.36 s (1618 ms/pair); row-parallel 5.54 s
+  (277 ms/pair), speedup 5.84×, max score diff 0.0.
+- **Tests**: 312 tests pass (`blood check`, `blood test`, `blood lint`,
+  `blood build` green). `src/rerank_graph_tests.blood` covers graph
+  components, tiny-model parity, gated real-model parity, loader/env
+  behavior, and the GGUF rerank service layers; `src/bench_rerank_tests.blood`
+  is the gated benchmark.
+
+Remaining phases: Qwen3 generation graph + KV cache + sampler (3d), and
+engine/CLI/MCP integration.
 
 ## 1. What `pkg/gguf` gives us
 
@@ -298,11 +345,18 @@ From llama.cpp `src/models/bert.cpp` and `src/llama-graph.cpp`:
      (1024×1024) + `cls.bias`; `tanh`; `cls.output.weight` (1024) +
      `cls.output.bias` → one logit. llama.cpp's `build_pooling` returns the raw
      logit for BERT; HF `compute_score(normalize=True)` applies sigmoid.
-     Verify the reference convention (llama.cpp server `/v1/rerank` vs HF).
-- Input template: XLM-RoBERTa cross-encoder pair. Verify exact token IDs
-  (`<s> query </s></s> doc </s>` or equivalent) against the HF tokenizer or
-  llama.cpp server. qmd truncates to `MAX_DOC_TOKENS = 1024` plus
-  `TEMPLATE_OVERHEAD = 200`.
+     **Resolved in Phase 3c:** the graph returns the raw logit and
+     `score_prob` applies sigmoid; the HF reference matches the pure-Blood
+     logit within 6.68e-6.
+- Input template: XLM-Roberta cross-encoder pair. **Resolved in Phase 3c:**
+  HF `XLMRobertaTokenizer` produces `<s> query </s></s> doc </s>` (two `</s>`
+  between query and document; `<s> query </s>` for an empty document).
+  llama.cpp server `/v1/rerank` uses a single `</s>` for this UGM tokenizer
+  (`add_sep=false`). The pure-Blood engine follows HF. qmd truncates to
+  `MAX_DOC_TOKENS = 1024` plus `TEMPLATE_OVERHEAD = 200` (1224 tokens).
+- **GELU:** HF/XLM-Roberta `hidden_act = "gelu"` is the exact erf-based GELU;
+  llama.cpp's `LLM_FFN_GELU` uses the tanh approximation. The pure-Blood
+  graph uses `qmd.compute.gelu_exact` (erf) to match HF.
 - **Upstream mismatch (important):** Rust qmd v1.3.0 `rerank.rs` uses the
   Qwen3-reranker chat template and extracts `yes`/`no` logits from the last
   token. The cached model is `bge-reranker-v2-m3` (`arch = bert`, `cls.*`
@@ -432,9 +486,12 @@ Optimizations to try after correctness:
    benchmark 512-token document. Results: min cosine 0.9999988, dim 768;
    5.66 s single-thread / 1.24 s row-parallel (14 threads) for 512 tokens;
    see the Phase 3b status section above.
-3. **Phase 3 — rerank**: BERT graph + cls head + sigmoid; parity vs llama.cpp
-   server `/v1/rerank`; document the qmd rerank mismatch; benchmark 20
-   candidates.
+3. **Phase 3 — rerank (done as Phase 3c)**: BERT graph + cls head + sigmoid;
+   parity vs HF (with the GGUF weights dequantized to f32) within 1e-3;
+   document the qmd rerank mismatch and the llama.cpp server template/GELU
+   divergence; benchmark 20 candidates. Results: max logit diff 6.68e-6 over
+   20 pairs; 32.36 s sequential / 5.54 s row-parallel (5.84×); see the Phase
+   3c status section above.
 4. **Phase 4 — generation**: Qwen3 graph + KV cache + sampler + detokenizer;
    parity vs qmd query expansion (structure/semantics; greedy exact);
    benchmark 300 tokens.
@@ -443,9 +500,12 @@ Optimizations to try after correctness:
 
 ### 3.8 Risks and open questions
 
-- **Rerank mismatch (high)**: qmd's Qwen3 template/yes-no logits vs the BERT
-  `bge-reranker-v2-m3` model. Decide the parity target (llama.cpp server or
-  HF) and document the divergence.
+- **Rerank mismatch (resolved in Phase 3c)**: qmd's Qwen3 template/yes-no
+  logits are incompatible with the BERT `bge-reranker-v2-m3` model. The
+  pure-Blood engine implements the BERT cls-head path and uses HF with the
+  GGUF weights as the parity target; the llama.cpp server divergence (single
+  `</s>`, tanh GELU, CPU approximations) is documented and recorded in
+  `fixtures/rerank/parity.json`.
 - **EmbeddingGemma details (resolved in Phase 3b)**: dense_2/dense_3 have no
   activation, mean pooling is over all tokens, input embeddings are scaled by
   `sqrt(n_embd)`, SWA pattern is `il % 6 < 5` with symmetric window 512,
