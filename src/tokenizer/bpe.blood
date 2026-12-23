@@ -1,0 +1,365 @@
+namespace qmd.tokenizer.bpe
+
+// GPT-2 byte-level BPE tokenizer (`gpt2` model, `qwen2` pre-tokenizer),
+// ported from llama.cpp `llm_tokenizer_bpe_session` and
+// `unicode_regex_split_custom_qwen2`.
+
+const OUT_OF_RANGE: u32 = 0xFFFFFFFFu32
+
+@derive(Copy)
+struct CptFlags {
+    letter: bool
+    number: bool
+    whitespace: bool
+}
+
+@derive(Copy)
+struct Symbol {
+    start: u64
+    n: u64
+    prev: i64
+    next: i64
+}
+
+@derive(Copy)
+struct BpeBigram {
+    left: i64
+    right: i64
+    rank: u64
+    left_len: u64
+    right_len: u64
+}
+
+priv fn cpt_flags(cp: u32) -> CptFlags {
+    if cp == OUT_OF_RANGE {
+        return CptFlags { letter: false, number: false, whitespace: false }
+    }
+    let c: std.text.Char = std.text.Char(cp)
+    let letter: bool = std.text.is_alphabetic(c)
+    let alnum: bool = std.text.is_alphanumeric(c)
+    let number: bool = alnum && !letter
+    let ws: bool = std.text.is_whitespace(c)
+    CptFlags { letter, number, whitespace: ws }
+}
+
+priv fn cpt_at(cpts: [u32], pos: u64) -> u32 {
+    if pos >= cpts.len() {
+        return OUT_OF_RANGE
+    }
+    cpts[pos]
+}
+
+priv fn flags_at(cpts: [u32], pos: u64) -> CptFlags {
+    cpt_flags(cpt_at(cpts, pos))
+}
+
+priv fn tolower_ascii(cp: u32) -> u32 {
+    if cp >= 0x41u32 && cp <= 0x5Au32 { cp + 32u32 } else { cp }
+}
+
+/// Split codepoints with the qwen2 pre-tokenizer, returning word lengths in codepoints.
+pub fn split_qwen2_codepoints(cpts: [u32]) -> Vec<u64> {
+    let out: Vec<u64> = []
+    let n: u64 = cpts.len()
+    let pos: u64 = 0u64
+    while pos < n {
+        let cpt: u32 = cpt_at(cpts, pos)
+        let flags: CptFlags = flags_at(cpts, pos)
+        // (?i:'s|'t|'re|'ve|'m|'ll|'d)
+        if cpt == 0x27u32 && pos + 1u64 < n {
+            let next: u32 = tolower_ascii(cpts[pos + 1u64])
+            if next == 0x73u32 || next == 0x74u32 || next == 0x6Du32 || next == 0x64u32 {
+                let end: u64 = pos + 2u64
+                out.push(end - pos)
+                pos = end
+                continue
+            }
+            if pos + 2u64 < n {
+                let next2: u32 = tolower_ascii(cpts[pos + 2u64])
+                if (next == 0x72u32 && next2 == 0x65u32) || (next == 0x76u32 && next2 == 0x65u32) || (next == 0x6Cu32 && next2 == 0x6Cu32) {
+                    let end: u64 = pos + 3u64
+                    out.push(end - pos)
+                    pos = end
+                    continue
+                }
+            }
+        }
+        // [^\r\n\p{L}\p{N}]?\p{L}+
+        if !(cpt == 0x0Du32 || cpt == 0x0Au32 || flags.number) {
+            if flags.letter || flags_at(cpts, pos + 1u64).letter {
+                let p: u64 = pos + 1u64
+                while flags_at(cpts, p).letter {
+                    p += 1u64
+                }
+                out.push(p - pos)
+                pos = p
+                continue
+            }
+        }
+        // \p{N}
+        if flags.number {
+            out.push(1u64)
+            pos += 1u64
+            continue
+        }
+        // <space>?[^\s\p{L}\p{N}]+[\r\n]*
+        let flags2: CptFlags = if cpt == 0x20u32 { flags_at(cpts, pos + 1u64) } else { flags }
+        if !(flags2.whitespace || flags2.letter || flags2.number) && pos < n {
+            let p: u64 = pos
+            if cpt == 0x20u32 {
+                p += 1u64
+            }
+            let f2: CptFlags = flags_at(cpts, p)
+            while !(f2.whitespace || f2.letter || f2.number) && p < n {
+                p += 1u64
+                f2 = flags_at(cpts, p)
+            }
+            let cpt2: u32 = cpt_at(cpts, p)
+            while cpt2 == 0x0Du32 || cpt2 == 0x0Au32 {
+                p += 1u64
+                cpt2 = cpt_at(cpts, p)
+            }
+            out.push(p - pos)
+            pos = p
+            continue
+        }
+        // whitespace runs
+        let num_ws: u64 = 0u64
+        let last_end_r_or_n: u64 = 0u64
+        while flags_at(cpts, pos + num_ws).whitespace {
+            let cpt2: u32 = cpt_at(cpts, pos + num_ws)
+            if cpt2 == 0x0Du32 || cpt2 == 0x0Au32 {
+                last_end_r_or_n = pos + num_ws + 1u64
+            }
+            num_ws += 1u64
+        }
+        // \s*[\r\n]+
+        if last_end_r_or_n > 0u64 {
+            out.push(last_end_r_or_n - pos)
+            pos = last_end_r_or_n
+            continue
+        }
+        // \s+(?!\S)
+        if num_ws > 1u64 && cpt_at(cpts, pos + num_ws) != OUT_OF_RANGE {
+            let end: u64 = pos + num_ws - 1u64
+            out.push(end - pos)
+            pos = end
+            continue
+        }
+        // \s+
+        if num_ws > 0u64 {
+            let end: u64 = pos + num_ws
+            out.push(end - pos)
+            pos = end
+            continue
+        }
+        // no match
+        out.push(1u64)
+        pos += 1u64
+    }
+    out
+}
+
+/// Decode a string into Unicode scalar values.
+pub fn decode_cpts(text: str) -> Vec<u32> {
+    let out: Vec<u32> = Vec.with_capacity(text.len())
+    for c: u32 in text.chars() {
+        out.push(c)
+    }
+    out
+}
+
+/// Split and GPT-2 byte-encode a raw text fragment into BPE words.
+pub fn split_qwen2_words(text: str) -> Vec<str> {
+    let cpts: Vec<u32> = decode_cpts(text)
+    let lens: Vec<u64> = split_qwen2_codepoints(cpts)
+    let words: Vec<str> = Vec.with_capacity(lens.len())
+    let at: u64 = 0u64
+    for li in 0..lens.len() {
+        let len: u64 = lens[li]
+        let word: str = ""
+        for j in 0..len {
+            let cp: u32 = cpts[at + j]
+            let utf8: str = qmd.tokenizer.encode_utf8(cp)
+            for k in 0..utf8.len() {
+                let b: u8 = utf8.byte(k)
+                word.push(qmd.tokenizer.gpt2_encode_byte(b))
+            }
+        }
+        words.push(word)
+        at += len
+    }
+    words
+}
+
+priv fn better(a: BpeBigram, b: BpeBigram) -> bool {
+    a.rank < b.rank || (a.rank == b.rank && a.left < b.left)
+}
+
+priv fn heap_push(mut h: Vec<BpeBigram>, move x: BpeBigram) {
+    h.push(move x)
+    let i: u64 = h.len() - 1u64
+    while i > 0u64 {
+        let parent: u64 = (i - 1u64) / 2u64
+        if better(h[i], h[parent]) {
+            let tmp: BpeBigram = h[i]
+            h[i] = h[parent]
+            h[parent] = tmp
+            i = parent
+        } else {
+            break
+        }
+    }
+}
+
+priv fn heap_pop(mut h: Vec<BpeBigram>) -> Option<BpeBigram> {
+    if h.len() == 0u64 {
+        return .None
+    }
+    let top: BpeBigram = h[0]
+    let last: BpeBigram = h.pop() ?? top
+    if h.len() > 0u64 {
+        h[0] = last
+        let i: u64 = 0u64
+        loop {
+            let l: u64 = i * 2u64 + 1u64
+            let r: u64 = l + 1u64
+            let best: u64 = i
+            if l < h.len() && better(h[l], h[best]) {
+                best = l
+            }
+            if r < h.len() && better(h[r], h[best]) {
+                best = r
+            }
+            if best == i {
+                break
+            }
+            let tmp: BpeBigram = h[i]
+            h[i] = h[best]
+            h[best] = tmp
+            i = best
+        }
+    }
+    .Some(top)
+}
+
+priv fn add_new_bigram(
+    v: qmd.tokenizer.Vocab,
+    word: str,
+    symbols: [Symbol],
+    mut heap: Vec<BpeBigram>,
+    left: i64,
+    right: i64,
+) {
+    if left < 0i64 || right < 0i64 {
+        return
+    }
+    let li: u64 = left.to_u64()
+    let ri: u64 = right.to_u64()
+    let ls: Symbol = symbols[li]
+    let rs: Symbol = symbols[ri]
+    let left_text: view str = word[ls.start..ls.start + ls.n]
+    let right_text: view str = word[rs.start..rs.start + rs.n]
+    let key: str = "${left_text} ${right_text}"
+    match v.bpe_ranks.lookup(key) {
+        .Some(rank) => {
+            heap_push(mut heap, BpeBigram { left, right, rank, left_len: ls.n, right_len: rs.n })
+        },
+        .None => {},
+    }
+}
+
+priv fn tokenize_word(v: qmd.tokenizer.Vocab, word: str, mut output: Vec<u64>) {
+    let symbols: Vec<Symbol> = Vec.with_capacity(word.len())
+    let offs: u64 = 0u64
+    let index: i64 = 0i64
+    while offs < word.len() {
+        let len: u64 = std.num.min(qmd.tokenizer.utf8_len(word.byte(offs)), word.len() - offs)
+        let next: i64 = if offs + len == word.len() { -1i64 } else { index + 1i64 }
+        symbols.push(Symbol { start: offs, n: len, prev: index - 1i64, next })
+        offs += len
+        index += 1i64
+    }
+    let heap: Vec<BpeBigram> = []
+    for i in 1..symbols.len() {
+        add_new_bigram(v, word, symbols, mut heap, i.to_i64() - 1i64, i.to_i64())
+    }
+    while heap.len() > 0u64 {
+        let .Some(bigram) = heap_pop(mut heap) else { break }
+        if bigram.left < 0i64 || bigram.right < 0i64 {
+            continue
+        }
+        let li: u64 = bigram.left.to_u64()
+        let ri: u64 = bigram.right.to_u64()
+        let left_sym: Symbol = symbols[li]
+        let right_sym: Symbol = symbols[ri]
+        if left_sym.n == 0u64 || right_sym.n == 0u64 {
+            continue
+        }
+        if left_sym.n != bigram.left_len || right_sym.n != bigram.right_len {
+            continue
+        }
+        symbols[li].n = left_sym.n + right_sym.n
+        symbols[ri].n = 0u64
+        symbols[li].next = right_sym.next
+        if right_sym.next >= 0i64 {
+            symbols[right_sym.next.to_u64()].prev = bigram.left
+        }
+        add_new_bigram(v, word, symbols, mut heap, left_sym.prev, bigram.left)
+        add_new_bigram(v, word, symbols, mut heap, bigram.left, symbols[li].next)
+    }
+    for si in 0..symbols.len() {
+        let sym: Symbol = symbols[si]
+        if sym.n == 0u64 {
+            continue
+        }
+        let s: view str = word[sym.start..sym.start + sym.n]
+        match v.token_to_id.lookup(s) {
+            .Some(id) => output.push(id),
+            .None => {
+                for j in 0..sym.n {
+                    let b: u8 = word.byte(sym.start + j)
+                    if b < 0x80u8 {
+                        let one: str = qmd.tokenizer.encode_utf8(b.to_u32())
+                        match v.token_to_id.lookup(one) {
+                            .Some(id) => output.push(id),
+                            .None => {},
+                        }
+                    }
+                }
+            },
+        }
+    }
+}
+
+/// Tokenize `text` with the BPE tokenizer.
+pub fn tokenize(v: qmd.tokenizer.Vocab, text: str, opts: qmd.tokenizer.TokenizeOptions) -> Vec<u64> {
+    let fragments: Vec<qmd.tokenizer.Fragment> = qmd.tokenizer.partition_special(text, v, opts.parse_special)
+    let output: Vec<u64> = []
+    if opts.add_special && v.add_bos {
+        if v.bos_id is .Some(bos) {
+            output.push(bos)
+        }
+    }
+    for frag in fragments {
+        match frag {
+            qmd.tokenizer.Fragment.Raw { start, len } => {
+                let raw: str = "${text[start..start + len]}"
+                let prepared: str = if v.escape_whitespaces { qmd.tokenizer.escape_whitespace(raw) } else { raw }
+                let words: Vec<str> = split_qwen2_words(prepared)
+                for w in words {
+                    tokenize_word(v, w, mut output)
+                }
+            },
+            qmd.tokenizer.Fragment.Token { id } => {
+                output.push(id)
+            },
+        }
+    }
+    if opts.add_special && v.add_eos {
+        if v.eos_id is .Some(eos) {
+            output.push(eos)
+        }
+    }
+    output
+}

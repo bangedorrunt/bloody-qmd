@@ -1,0 +1,414 @@
+namespace qmd.gguf_loader
+
+// GGUF model loader over `pkg/gguf`: whole-file load for small models, a
+// growing header prefix for validation/metadata, tensor spans, row reads via
+// `read_exact_at` for large models, and typed metadata accessors.
+
+/// Owned descriptor for one GGUF tensor.
+@derive(Eq, Show)
+pub struct TensorRef {
+    pub name: str
+    pub n_dims: u32
+    pub ggml_type: u32
+    pub dims: [u64; 4]
+    pub offset: u64
+    pub byte_len: u64
+}
+
+/// Architecture and tokenizer metadata read from GGUF KV entries.
+@derive(Eq, Show)
+pub struct ModelMeta {
+    pub arch: str
+    pub name: str
+    pub block_count: u64
+    pub embedding_length: u64
+    pub feed_forward_length: u64
+    pub head_count: u64,
+    pub head_count_kv: u64,
+    pub key_length: u64,
+    pub value_length: u64,
+    pub context_length: u64,
+    pub rope_freq_base: f32,
+    pub rope_freq_base_swa: f32,
+    pub rms_epsilon: f32,
+    pub layer_norm_epsilon: f32,
+    pub sliding_window: u64,
+    pub pooling_type: u64,
+    pub attention_causal: bool,
+    pub dense_2_feat_in: u64,
+    pub dense_2_feat_out: u64,
+    pub dense_3_feat_in: u64,
+    pub dense_3_feat_out: u64,
+    pub tokenizer_model: str,
+    pub tokenizer_pre: str,
+    pub add_bos: bool,
+    pub add_eos: bool,
+    pub add_space_prefix: bool,
+    pub remove_extra_whitespaces: bool,
+    pub bos_id: Option<u64>,
+    pub eos_id: Option<u64>,
+    pub unk_id: Option<u64>,
+    pub pad_id: Option<u64>,
+    pub sep_id: Option<u64>,
+    pub mask_id: Option<u64>,
+    pub vocab_size: u64,
+}
+
+/// Validated GGUF header, metadata, and tensor table (no tensor payload).
+@derive(Eq, Show)
+pub struct Header {
+    pub file_size: u64,
+    pub info: gguf.Info,
+    pub meta: ModelMeta,
+    pub tensors: Vec<TensorRef>,
+}
+
+/// A fully loaded GGUF model: header plus the whole file buffer.
+pub struct ModelFile {
+    pub path: str,
+    pub header: Header,
+    pub data: Vec<u8>,
+}
+
+/// Build an architecture-scoped metadata key, e.g. `qwen3.block_count`.
+pub fn arch_key(arch: str, suffix: str) -> str {
+    "${arch}.${suffix}"
+}
+
+priv fn get_u64_key(buf: [u8], key: str, default: u64) -> u64 {
+    match gguf.get_u64(buf, key) {
+        .Some(v) => v,
+        .None => match gguf.get_u32(buf, key) {
+            .Some(v) => v.to_u64(),
+            .None => default,
+        },
+    }
+}
+
+priv fn get_u64_arch(buf: [u8], arch: str, suffix: str, default: u64) -> u64 {
+    get_u64_key(buf, arch_key(arch, suffix), default)
+}
+
+priv fn get_f32_key(buf: [u8], key: str, default: f32) -> f32 {
+    match gguf.get_f32(buf, key) {
+        .Some(v) => v,
+        .None => default,
+    }
+}
+
+priv fn get_f32_arch(buf: [u8], arch: str, suffix: str, default: f32) -> f32 {
+    get_f32_key(buf, arch_key(arch, suffix), default)
+}
+
+priv fn get_bool_key(buf: [u8], key: str, default: bool) -> bool {
+    match gguf.get_bool(buf, key) {
+        .Some(v) => v,
+        .None => default,
+    }
+}
+
+priv fn get_bool_arch(buf: [u8], arch: str, suffix: str, default: bool) -> bool {
+    get_bool_key(buf, arch_key(arch, suffix), default)
+}
+
+priv fn get_opt_id(buf: [u8], key: str) -> Option<u64> {
+    match gguf.get_u64(buf, key) {
+        .Some(v) => .Some(v),
+        .None => match gguf.get_u32(buf, key) {
+            .Some(v) => .Some(v.to_u64()),
+            .None => .None,
+        },
+    }
+}
+
+priv fn get_str_key(buf: [u8], key: str, default: str) -> str {
+    match gguf.get_str(buf, key) {
+        .Some(v) => v,
+        .None => default.clone(),
+    }
+}
+
+/// Parse architecture and tokenizer metadata from a validated GGUF buffer.
+pub fn parse_meta(buf: [u8], info: gguf.Info) -> ModelMeta {
+    let arch: str = match info.arch {
+        .Some(sp) => sp.to_str(buf) ?? "",
+        .None => "",
+    }
+    let name: str = match info.name {
+        .Some(sp) => sp.to_str(buf) ?? "",
+        .None => "",
+    }
+    let embd: u64 = get_u64_arch(buf, arch, "embedding_length", 0u64)
+    let heads: u64 = get_u64_arch(buf, arch, "attention.head_count", 0u64)
+    let heads_kv: u64 = get_u64_arch(buf, arch, "attention.head_count_kv", heads)
+    let key_len: u64 = get_u64_arch(buf, arch, "attention.key_length", if heads > 0u64 { embd / heads } else { 0u64 })
+    let val_len: u64 = get_u64_arch(buf, arch, "attention.value_length", key_len)
+    let rms_eps: f32 = get_f32_arch(buf, arch, "attention.layer_norm_rms_epsilon", 1e-5f32)
+    let ln_eps: f32 = get_f32_arch(buf, arch, "attention.layer_norm_epsilon", 1e-5f32)
+    let tok_model: str = get_str_key(buf, "tokenizer.ggml.model", "")
+    let tok_pre: str = get_str_key(buf, "tokenizer.ggml.pre", "default")
+    let vocab_size: u64 = match gguf.get_array_info(buf, "tokenizer.ggml.tokens") {
+        .Some(ai) => ai.count,
+        .None => 0u64,
+    }
+    ModelMeta {
+        arch,
+        name,
+        block_count: get_u64_arch(buf, arch, "block_count", 0u64),
+        embedding_length: embd,
+        feed_forward_length: get_u64_arch(buf, arch, "feed_forward_length", 0u64),
+        head_count: heads,
+        head_count_kv: heads_kv,
+        key_length: key_len,
+        value_length: val_len,
+        context_length: get_u64_arch(buf, arch, "context_length", 0u64),
+        rope_freq_base: get_f32_arch(buf, arch, "rope.freq_base", 10000.0f32),
+        rope_freq_base_swa: get_f32_arch(buf, arch, "rope.freq_base_swa", 10000.0f32),
+        rms_epsilon: rms_eps,
+        layer_norm_epsilon: ln_eps,
+        sliding_window: get_u64_arch(buf, arch, "attention.sliding_window", 0u64),
+        pooling_type: get_u64_arch(buf, arch, "pooling_type", 0u64),
+        attention_causal: get_bool_arch(buf, arch, "attention.causal", true),
+        dense_2_feat_in: get_u64_arch(buf, arch, "dense_2_feat_in", 0u64),
+        dense_2_feat_out: get_u64_arch(buf, arch, "dense_2_feat_out", 0u64),
+        dense_3_feat_in: get_u64_arch(buf, arch, "dense_3_feat_in", 0u64),
+        dense_3_feat_out: get_u64_arch(buf, arch, "dense_3_feat_out", 0u64),
+        tokenizer_model: tok_model,
+        tokenizer_pre: tok_pre,
+        add_bos: get_bool_key(buf, "tokenizer.ggml.add_bos_token", false),
+        add_eos: get_bool_key(buf, "tokenizer.ggml.add_eos_token", false),
+        add_space_prefix: get_bool_key(buf, "tokenizer.ggml.add_space_prefix", false),
+        remove_extra_whitespaces: get_bool_key(buf, "tokenizer.ggml.remove_extra_whitespaces", false),
+        bos_id: get_opt_id(buf, "tokenizer.ggml.bos_token_id"),
+        eos_id: get_opt_id(buf, "tokenizer.ggml.eos_token_id"),
+        unk_id: get_opt_id(buf, "tokenizer.ggml.unknown_token_id"),
+        pad_id: get_opt_id(buf, "tokenizer.ggml.padding_token_id"),
+        sep_id: get_opt_id(buf, "tokenizer.ggml.seperator_token_id"),
+        mask_id: get_opt_id(buf, "tokenizer.ggml.mask_token_id"),
+        vocab_size,
+    }
+}
+
+/// Parse the tensor table from a validated buffer.
+pub fn parse_tensors(buf: [u8], info: gguf.Info) -> Option<Vec<TensorRef>> {
+    if !info.is_ok() {
+        return .None
+    }
+    let out: Vec<TensorRef> = Vec.with_capacity(info.tensor_count)
+    let it = gguf.TensorIter.new(info)
+    while it.next(buf) is .Some(t) {
+        let .Some(nm) = t.name.to_str(buf) else { return .None }
+        out.push(TensorRef {
+            name: nm,
+            n_dims: t.n_dims,
+            ggml_type: t.elem_type,
+            dims: t.dims,
+            offset: t.offset,
+            byte_len: t.byte_len,
+        })
+    }
+    if out.len() != info.tensor_count {
+        return .None
+    }
+    .Some(out)
+}
+
+/// Read a GGUF string array (e.g. `tokenizer.ggml.tokens`, `tokenizer.ggml.merges`).
+pub fn read_str_array(buf: [u8], key: str) -> Option<Vec<str>> {
+    let .Some(ai) = gguf.get_array_info(buf, key) else { return .None }
+    if ai.elem_type != .String {
+        return .None
+    }
+    let out: Vec<str> = Vec.with_capacity(ai.count)
+    let pos: u64 = ai.data_offset
+    for _ in 0..ai.count {
+        let .Some(sr) = gguf.read_str_span(buf, pos, gguf.MAX_STR_LEN) else { return .None }
+        let .Some(s) = sr.span.to_str(buf) else { return .None }
+        out.push(s)
+        pos = sr.next
+    }
+    .Some(out)
+}
+
+/// Read a GGUF f32 array (also accepting i32 elements).
+pub fn read_f32_array(buf: [u8], key: str) -> Option<Vec<f32>> {
+    let .Some(ai) = gguf.get_array_info(buf, key) else { return .None }
+    let out: Vec<f32> = Vec.with_capacity(ai.count)
+    if ai.elem_type == .Float32 {
+        if ai.data_offset > buf.len() || ai.count > (buf.len() - ai.data_offset) / 4u64 {
+            return .None
+        }
+        for i in 0..ai.count {
+            out.push(qmd.dequant.read_f32_le(buf, ai.data_offset + i * 4u64))
+        }
+        .Some(out)
+    } else if ai.elem_type == .Int32 {
+        if ai.data_offset > buf.len() || ai.count > (buf.len() - ai.data_offset) / 4u64 {
+            return .None
+        }
+        for i in 0..ai.count {
+            let v: i32 = qmd.dequant.read_u32_le(buf, ai.data_offset + i * 4u64).to_i32()
+            out.push(v.to_f32())
+        }
+        .Some(out)
+    } else {
+        .None
+    }
+}
+
+/// Read a GGUF i32 array (also accepting u32 elements).
+pub fn read_i32_array(buf: [u8], key: str) -> Option<Vec<i32>> {
+    let .Some(ai) = gguf.get_array_info(buf, key) else { return .None }
+    let out: Vec<i32> = Vec.with_capacity(ai.count)
+    if ai.elem_type == .Int32 || ai.elem_type == .Uint32 {
+        if ai.data_offset > buf.len() || ai.count > (buf.len() - ai.data_offset) / 4u64 {
+            return .None
+        }
+        for i in 0..ai.count {
+            out.push(qmd.dequant.read_u32_le(buf, ai.data_offset + i * 4u64).to_i32())
+        }
+        .Some(out)
+    } else {
+        .None
+    }
+}
+
+/// Read a GGUF u8 array (also accepting i8 elements), e.g. `precompiled_charsmap`.
+pub fn read_u8_array(buf: [u8], key: str) -> Option<Vec<u8>> {
+    let .Some(ai) = gguf.get_array_info(buf, key) else { return .None }
+    if ai.elem_type != .Uint8 && ai.elem_type != .Int8 {
+        return .None
+    }
+    if ai.data_offset > buf.len() || ai.count > buf.len() - ai.data_offset {
+        return .None
+    }
+    let out: Vec<u8> = Vec.with_capacity(ai.count)
+    for i in 0..ai.count {
+        out.push(buf[ai.data_offset + i])
+    }
+    .Some(out)
+}
+
+/// Validate a buffer and build a `Header` from a prefix or full file.
+pub fn header_from_buf(buf: [u8], file_size: u64) -> Option<Header> {
+    let info: gguf.Info = gguf.inspect(buf, file_size)
+    if !info.is_ok() {
+        return .None
+    }
+    let .Some(tensors) = parse_tensors(buf, info) else { return .None }
+    let meta: ModelMeta = parse_meta(buf, info)
+    .Some(Header { file_size, info, meta, tensors })
+}
+
+/// Load a GGUF header by reading a growing prefix from `path` (16 MiB start).
+pub fn load_header_with(path: str) -> Header needs { std.sys.Fs } fails { qmd.error.Error } {
+    let fd: std.os.Fd = try { std.sys.Fs.open(path, std.sys.OpenHow.Read)? } catch {
+        std.sys.IoError { .. } => fail qmd.error.Error.Io("cannot open model: ${path}"),
+    }
+    defer std.sys.Fs.close_quiet(move fd)
+    let file_size: u64 = try { std.sys.Fs.size(fd)? } catch {
+        std.sys.IoError { .. } => fail qmd.error.Error.Io("cannot stat model: ${path}"),
+    }
+    if file_size < 24u64 {
+        fail qmd.error.Error.Model("model file too small: ${path}")
+    }
+    let prefix: u64 = 16u64 * 1024u64 * 1024u64
+    if prefix > file_size {
+        prefix = file_size
+    }
+    loop {
+        let buf: Vec<u8> = try { std.sys.Fs.read_exact_at(fd, 0u64, prefix)? } catch {
+            std.sys.IoError { .. } => fail qmd.error.Error.Io("cannot read model header: ${path}"),
+        }
+        let info: gguf.Info = gguf.inspect(buf, file_size)
+        if info.status == .Ok {
+            let .Some(tensors) = parse_tensors(buf, info) else {
+                fail qmd.error.Error.Model("invalid tensor table: ${path}")
+            }
+            let meta: ModelMeta = parse_meta(buf, info)
+            return Header { file_size, info, meta, tensors }
+        }
+        if info.status == .NeedMoreBytes && prefix < file_size {
+            prefix = if prefix > file_size / 2u64 { file_size } else { prefix * 2u64 }
+            continue
+        }
+        fail qmd.error.Error.Model("invalid GGUF header: ${path} (${info.status})")
+    }
+}
+
+/// Load a whole GGUF model into memory.
+pub fn load_with(path: str) -> ModelFile needs { std.sys.Fs } fails { qmd.error.Error } {
+    let data: Vec<u8> = try { std.sys.Fs.read(path)? } catch {
+        std.sys.IoError { .. } => fail qmd.error.Error.Io("cannot read model: ${path}"),
+    }
+    let size: u64 = data.len()
+    let .Some(header) = header_from_buf(data, size) else {
+        fail qmd.error.Error.Model("invalid GGUF model: ${path}")
+    }
+    ModelFile { path: path.clone(), header, data }
+}
+
+/// Find a tensor descriptor by exact name.
+pub fn find_tensor(header: Header, name: str) -> Option<TensorRef> {
+    for t in header.tensors {
+        if t.name == name {
+            return .Some(t.clone())
+        }
+    }
+    .None
+}
+
+/// Borrow a tensor's raw payload bytes from a loaded model.
+pub fn tensor_data(model: ModelFile, name: str) -> Option<[u8]> {
+    let .Some(t) = find_tensor(model.header, name) else { return .None }
+    let .Some(sp) = gguf.tensor_data_span(model.header.info, gguf.TensorInfo {
+        name: gguf.Span { offset: 0u64, len: 0u64 },
+        n_dims: t.n_dims,
+        elem_type: t.ggml_type,
+        dims: t.dims,
+        offset: t.offset,
+        byte_len: t.byte_len,
+    }) else { return .None }
+    sp.slice(model.data)
+}
+
+/// Read a tensor's full payload from disk with `read_exact_at`.
+pub fn read_tensor_with(path: str, header: Header, t: TensorRef) -> Vec<u8> needs { std.sys.Fs } fails { qmd.error.Error } {
+    let at: u64 = header.info.data_offset + t.offset
+    let fd: std.os.Fd = try { std.sys.Fs.open(path, std.sys.OpenHow.Read)? } catch {
+        std.sys.IoError { .. } => fail qmd.error.Error.Io("cannot open model: ${path}"),
+    }
+    defer std.sys.Fs.close_quiet(move fd)
+    try { std.sys.Fs.read_exact_at(fd, at, t.byte_len)? } catch {
+        std.sys.IoError { .. } => fail qmd.error.Error.Io("cannot read tensor: ${t.name}"),
+    }
+}
+
+/// Read `row_count` contiguous rows of a 2-D tensor from disk. Rows are the
+/// outer dimension (`dims[1]`); each row is `dims[0]` elements.
+pub fn read_tensor_rows_with(path: str, header: Header, t: TensorRef, row_start: u64, row_count: u64) -> Vec<u8> needs { std.sys.Fs } fails { qmd.error.Error } {
+    let .Some(be) = qmd.dequant.block_elements(t.ggml_type) else {
+        fail qmd.error.Error.Model("unsupported tensor type: ${t.ggml_type}")
+    }
+    let .Some(bb) = qmd.dequant.block_bytes(t.ggml_type) else {
+        fail qmd.error.Error.Model("unsupported tensor type: ${t.ggml_type}")
+    }
+    let in_dim: u64 = t.dims[0]
+    if in_dim % be != 0u64 {
+        fail qmd.error.Error.Model("tensor row not block aligned: ${t.name}")
+    }
+    let row_bytes: u64 = (in_dim / be) * bb
+    let rows: u64 = if t.n_dims >= 2u32 { t.dims[1] } else { 1u64 }
+    if row_start > rows || row_count > rows - row_start {
+        fail qmd.error.Error.Model("tensor row range out of bounds: ${t.name}")
+    }
+    let at: u64 = header.info.data_offset + t.offset + row_start * row_bytes
+    let len: u64 = row_count * row_bytes
+    let fd: std.os.Fd = try { std.sys.Fs.open(path, std.sys.OpenHow.Read)? } catch {
+        std.sys.IoError { .. } => fail qmd.error.Error.Io("cannot open model: ${path}"),
+    }
+    defer std.sys.Fs.close_quiet(move fd)
+    try { std.sys.Fs.read_exact_at(fd, at, len)? } catch {
+        std.sys.IoError { .. } => fail qmd.error.Error.Io("cannot read tensor rows: ${t.name}"),
+    }
+}

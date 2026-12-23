@@ -1,0 +1,77 @@
+namespace qmd.compute_par_tests
+
+priv fn q8_weights(out_dim: u64, in_dim: u64) -> Vec<u8> {
+    let n_blocks: u64 = in_dim / 32u64
+    let w: Vec<u8> = Vec.with_capacity(out_dim * n_blocks * 34u64)
+    for r in 0..out_dim {
+        for b in 0..n_blocks {
+            w.push(0x00u8)
+            w.push(0x3cu8)
+            for j in 0..32u64 {
+                w.push(((r + b + j) % 255u64).to_u8())
+            }
+        }
+    }
+    w
+}
+
+test "compute_par: q8_0 matvec matches sequential" {
+    provide { std.tasks.PoolTasks } {
+        let in_dim: u64 = 128u64
+        let out_dim: u64 = 64u64
+        let w: Vec<u8> = q8_weights(out_dim, in_dim)
+        let x: Vec<f32> = Vec.with_capacity(in_dim)
+        for i in 0..in_dim {
+            x.push((i.to_f32() * 0.01f32) - 0.5f32)
+        }
+        let seq: Vec<f32> = Vec.with_capacity(out_dim)
+        let par: Vec<f32> = Vec.with_capacity(out_dim)
+        for _ in 0..out_dim {
+            seq.push(0.0f32)
+            par.push(0.0f32)
+        }
+        let sd: [f32] = seq.slice_mut(0u64, out_dim)
+        let pd: [f32] = par.slice_mut(0u64, out_dim)
+        assert qmd.compute.matvec_quant(8u32, w, in_dim, out_dim, x, mut sd)
+        assert qmd.compute_par.matvec_quant_par(8u32, w, in_dim, out_dim, x, mut pd)
+        for i in 0..out_dim {
+            assert std.f32.abs(seq[i] - par[i]) < 1e-4f32
+        }
+    }
+}
+
+test "compute_par: q8_0 matmul matches sequential" {
+    provide { std.tasks.PoolTasks } {
+        let in_dim: u64 = 64u64
+        let out_dim: u64 = 32u64
+        let batch: u64 = 3u64
+        let w: Vec<u8> = q8_weights(out_dim, in_dim)
+        let x: Vec<f32> = Vec.with_capacity(batch * in_dim)
+        for i in 0..(batch * in_dim) {
+            x.push((i.to_f32() * 0.01f32) - 0.4f32)
+        }
+        let seq: Vec<f32> = Vec.with_capacity(batch * out_dim)
+        let par: Vec<f32> = Vec.with_capacity(batch * out_dim)
+        for _ in 0..(batch * out_dim) {
+            seq.push(0.0f32)
+            par.push(0.0f32)
+        }
+        let sd: [f32] = seq.slice_mut(0u64, batch * out_dim)
+        let pd: [f32] = par.slice_mut(0u64, batch * out_dim)
+        assert qmd.compute.matmul_quant(8u32, w, in_dim, out_dim, x, mut sd, batch)
+        assert qmd.compute_par.matmul_quant_par(8u32, w, in_dim, out_dim, x, mut pd, batch)
+        for i in 0..(batch * out_dim) {
+            assert std.f32.abs(seq[i] - par[i]) < 1e-4f32
+        }
+    }
+}
+
+test "compute_par: rejects invalid shapes" {
+    provide { std.tasks.PoolTasks } {
+        let out: Vec<f32> = [0.0f32, 0.0f32]
+        let dst: [f32] = out.slice_mut(0u64, 2u64)
+        assert !qmd.compute_par.matvec_quant_par(8u32, [], 32u64, 2u64, [1.0f32], mut dst)
+        assert !qmd.compute_par.matvec_quant_par(99u32, [], 32u64, 2u64, [1.0f32], mut dst)
+        assert !qmd.compute_par.matmul_quant_par(8u32, [], 32u64, 2u64, [1.0f32], mut dst, 0u64)
+    }
+}
