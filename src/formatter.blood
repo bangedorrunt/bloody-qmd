@@ -189,24 +189,50 @@ pub fn escape_xml(s: str) -> str {
     s.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;").replace("\"", "&quot;")
 }
 
-/// Escape a value for CSV (RFC 4180).
-pub fn escape_csv(value: str) -> str {
-    if value.contains(",") || value.contains("\"") || value.contains("\n") {
-        "\"${value.replace("\"", "\"\"")}\""
-    } else {
-        value.clone()
+priv fn write_csv_field(mut out: std.bytes.Bytes, value: str, opts: csv.Options) {
+    // Rust qmd's `escape_csv` quotes on `,`, `"` or `\n` only; pkg/csv's RFC 4180
+    // writer also quotes a bare `\r`. Keep Rust's bytes for that one case.
+    if value.contains("\r") && !value.contains(",") && !value.contains("\"") && !value.contains("\n") {
+        out.push_str(value)
+        return
     }
+    let bytes: Vec<u8> = std.bytes.of_str(value)
+    csv.write_field(mut out, bytes.view_of(), opts)
+}
+
+/// Escape a value for CSV (RFC 4180), matching Rust qmd's `escape_csv`.
+pub fn escape_csv(value: str) -> str {
+    let out: std.bytes.Bytes = std.bytes.Bytes.new()
+    write_csv_field(mut out, value, csv.Options.rfc4180())
+    out.to_str() ?? ""
 }
 
 /// Render search results as CSV.
 pub fn format_csv(rows: Vec<ResultRow>) -> str {
-    let out: str = "docid,file,title,score,context,gist,snippet\n"
+    let out: std.bytes.Bytes = std.bytes.Bytes.new()
+    out.push_str("docid,file,title,score,context,gist,snippet\n")
+    let opts: csv.Options = csv.Options.rfc4180()
     for r in rows {
-        let ctx: str = match r.context { .Some(c) => c, .None => "" }
-        let gist: str = match r.gist { .Some(g) => g, .None => "" }
-        out.push("${escape_csv(r.docid)},${escape_csv(r.file)},${escape_csv(r.title)},${format_fixed(r.score, 4u64)},${escape_csv(ctx)},${escape_csv(gist)},${escape_csv(r.snippet)}\n")
+        let ctx: str = match r.context { .Some(c) => c.clone(), .None => "" }
+        let gist: str = match r.gist { .Some(g) => g.clone(), .None => "" }
+        let fields: Vec<str> = [
+            r.docid.clone(),
+            r.file.clone(),
+            r.title.clone(),
+            format_fixed(r.score, 4u64),
+            ctx,
+            gist,
+            r.snippet.clone(),
+        ]
+        for i in 0..fields.len() {
+            if i > 0u64 {
+                out.push_byte(0x2cu8)
+            }
+            write_csv_field(mut out, fields[i].clone(), opts)
+        }
+        out.push_byte(0x0au8)
     }
-    out
+    out.to_str() ?? ""
 }
 
 /// Render search results as XML.

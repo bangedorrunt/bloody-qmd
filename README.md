@@ -24,7 +24,8 @@ for stdio (4 tools) and HTTP (7 tools), `mcp.serve_stdio`, Streamable HTTP
 serialized store access across blood-mcp's worker pool. Phase 5 hardened
 parity: clap parser edge cases (duplicate flags, combined short flags, inline
 `=` values, `--` terminator, dynamic usage for supplied options),
-collection-scan `.gitignore`/`.ignore`/`.git/info/exclude` filtering, the
+collection-scan `.gitignore`/`.ignore`/`.git/info/exclude` filtering (now via
+the built-in `pkg/walk` package), CSV output via `pkg/csv`, the
 ingest deactivation cliff guard warning, missing-embedding model errors for
 HTTP `qmd_query`/`qmd_vsearch`, FTS5 query errors for empty/punctuation/raw MCP searches, and
 two `pkg/verify` models (CLI parsing/help dispatch and MCP dispatch/health
@@ -38,12 +39,14 @@ qmd's minimal 2024-11-05 server are documented below.
 
 - Blood 0.0.19 (`export PATH="$HOME/.blood/bin:$PATH"`).
 - No other runtime dependencies. `pkg/yaml`, `pkg/verify`, `pkg/bsqlite`,
-  `pkg/fuzzy`, `pkg/http`, `pkg/gguf`, and the `mcp` package (blood-mcp,
-  pinned Git dependency
+  `pkg/fuzzy`, `pkg/http`, `pkg/gguf`, `pkg/walk`, `pkg/csv`, and the `mcp`
+  package (blood-mcp, pinned Git dependency
   `github:jamesward/blood-mcp@c1156f21a7ea6545b9ad6497167c2f9b8931a1b5`) are
   resolved from the Blood package registry/Git (cached under `.blood/pkgs/`).
   `http` and `mcp` carry the network/process caps and grants declared in
-  `package.blood`.
+  `package.blood`. `walk` declares caps `[.Env, .Fs]` and one Darwin FFI
+  symbol (`getattrlistbulk` inside the package), so its dependency entry sets
+  `allow_ffi: true`; `csv` declares no caps.
 - The engine-core tests run offline from committed fixtures under `fixtures/`.
   The cached GGUF models under `~/.cache/qmd/models/` are only needed to
   regenerate fixtures or run the gated real-model parity and benchmark tests
@@ -55,7 +58,7 @@ qmd's minimal 2024-11-05 server are documented below.
 export PATH="$HOME/.blood/bin:$PATH"
 
 blood check          # type/ownership/effect check
-blood test           # 453 tests (unit, property, fixture, model conformance, mutation, CLI/MCP)
+blood test           # 457 tests (unit, property, fixture, model conformance, mutation, CLI/MCP)
 blood lint src cli/src   # 0 warnings (advice only)
 blood build          # builds ./qmd
 ./qmd --version      # qmd 1.3.0
@@ -117,8 +120,7 @@ do not invent new behavior.
 | `src/search.blood` | `QueryType`/`Query`, LLM output parsing, simple expansion, FTS5 sanitization/query building, BM25 normalization, strong-signal check, RRF, score normalization, snippets, lex/vec validation, line numbers. |
 | `src/store_state.blood` | Pure store reference: `StoreState` transitions (content/documents/vectors/cache/FTS row set), deactivation guard, glob matcher, cosine similarity, f32 encoding, cache freshness/eviction, `ingest_scan`, structural invariants. |
 | `src/store_fts.blood` | Pure FTS5 support: unicode61 (remove_diacritics=1) + porter tokenizer ported from bsqlite/SQLite, FTS5 query parser/renderer, phrase hit counting, BM25 magnitude with FTS5 weight semantics, docsize varint decoder. |
-| `src/store.blood` | `bsqlite`-backed `Store` (linear): schema + FTS triggers/migration, content/document CRUD, FTS5/BM25 search, vector storage + brute-force cosine search, LLM cache, cleanup, vacuum, stats, snapshots, backups, gitignore-aware directory scan + hash-based ingest with deactivation cliff guard, fuzzy/glob file lookup, raw SQL, and the hybrid search pipeline (`expand_queries`, `apply_reranking`, `execute_search_pipeline`, `structured_search`, `search_with_queries`, `attach_context`). |
-| `src/gitignore.blood` | Gitignore rule parsing/matching (negation, anchored/unanchored, directory rules, `*`/`**`/`?`/character classes/escapes) used by collection scanning for `.gitignore`, `.ignore`, and `.git/info/exclude`. |
+| `src/store.blood` | `bsqlite`-backed `Store` (linear): schema + FTS triggers/migration, content/document CRUD, FTS5/BM25 search, vector storage + brute-force cosine search, LLM cache, cleanup, vacuum, stats, snapshots, backups, `pkg/walk`-backed directory scan + hash-based ingest with deactivation cliff guard, fuzzy/glob file lookup, raw SQL, and the hybrid search pipeline (`expand_queries`, `apply_reranking`, `execute_search_pipeline`, `structured_search`, `search_with_queries`, `attach_context`). |
 | `src/formatter.blood` | `Format` (JSON/CSV/XML/MD/Files/CLI/explain), `FormatOptions`, `ResultRow`, result/document formatting, escaping, hyperlinks, editor URIs, fixed float formatting. |
 | `src/generate.blood` | `QueryExpander`/`TextGenerator` traits, expansion prompt, LLM output parsing, `expand_query_with`, `GenerationEngine` service, `RemoteGeneration` and `NoopGeneration` layers, `load_default_gguf` (honors `QMD_GENERATE_MODEL`/`QMD_MAX_TOKENS` and the model cache), and the `GgufGeneration` (row-parallel) / `GgufGenerationSeq` (sequential) layers. |
 | `src/generate_graph.blood` | Pure-Blood Qwen3 generation graph: GGUF loader (`Qwen3Model`, `load_qwen3_with`), token embedding, per-head Q/K RMSNorm, NEOX RoPE (base 1e6), causal GQA 2:1 attention over an f32 KV cache, SwiGLU FFN, output norm + `output.weight` logits, KV cache append/read, decode loop with EOG stop and context limit, detokenizer. |
@@ -151,7 +153,7 @@ do not invent new behavior.
 | `src/bench_generate_tests.blood` | Gated (`QMD_BENCH=1`) 300-token generation latency benchmark (sequential vs row-parallel) and end-to-end query expansion timing. |
 | `src/engine_tests.blood` | Engine facade tests: model-name overrides, availability, pure plan selection, remote drivers, source builders, noop transport, and facade layers. |
 | `src/cli/help_tests.blood` | Fixture test: every `fixtures/cli/help/*.txt` path matches `help_text`, `usage_line`, `usage_required`, and version text. |
-| `src/gitignore_tests.blood` | Gitignore pattern/rule property tests and MemFs scan integration tests for `.gitignore`, `.ignore`, nested ignores, negation and `.git/info/exclude`. |
+| `src/store_tests.blood` | Store tests: CRUD/FTS/vectors/cache/snapshots/backups, `pkg/walk` scan integration (`.gitignore`, `.ignore`, nested ignores, negation, directory rules, `.git/info/exclude`, global git ignore, hidden files, symlinks, `EXCLUDE_DIRS`), and ingest cliff guard. |
 | `src/cli/args_tests.blood` | Parser tests: help/version paths, aliases, flags, numeric validation, errors, and clap did-you-mean suggestions. |
 | `src/cli/commands_tests.blood` | Store-backed CLI command tests over MemFs/Stdio.Capture: add, collections, ls, status, get, multi-get, context, rename/remove, cleanup, snapshot, sql, reindex, doctor, and errors. |
 | `src/cli/search_cmds_tests.blood` | Search/vsearch/query/embed command tests with fake engines: formats, min-score, FTS phases, fallbacks, deep notes, embed precheck/run, and warnings. |
@@ -608,10 +610,11 @@ runs, then fixed the real behavior gaps it found:
   clap's dynamic usage line for missing required arguments (supplied options
   render in encounter order before required positionals). Differential parser
   probes cover 140+ parse cases plus all 41 help/version fixtures.
-- **Collection scanning** (`src/gitignore.blood`, `src/store.blood`):
-  `scan_directory` now honors `.gitignore`, `.ignore`, nested ignore files,
-  negation, directory rules, and `.git/info/exclude`, matching Rust's
-  `ignore` walker on the audit corpus and in the repo (`.blood/` is ignored).
+- **Collection scanning** (`src/store.blood`): `scan_directory` honors
+  `.gitignore`, `.ignore`, nested ignore files, negation, directory rules,
+  and `.git/info/exclude`, matching Rust's `ignore` walker on the audit corpus
+  and in the repo (`.blood/` is ignored). The hand-written matcher was later
+  replaced by the built-in `pkg/walk` package (see the CHIE-27 section).
 - **Ingest guard warning** (`src/store.blood`, `src/cli/commands.blood`):
   `ingest_collection_note` reproduces Rust's cliff-guard warning text when a
   scan yields zero files or would deactivate more than 25% of active docs,
@@ -632,12 +635,15 @@ runs, then fixed the real behavior gaps it found:
   was audited: removing it surfaces 169 warnings across ported pure helpers,
   public library/CLI parity APIs, and benchmark/legacy v1 surfaces that tests
   exercise directly, so the allowance stays with that rationale.
-- **Differential coverage** (`src/cli/differential_tests.blood`): three
-  `QMD_DIFF=1` tests — 105 CLI help/version/parser/store/flow cases, MCP
-  stdio semantic parity (tool lists, all 4 tools, errors, plus documented
-  protocol differences), and MCP HTTP semantic parity (health, initialize,
-  tools/list, all 7 tools, errors, plus documented wire differences) through
-  a generated shell/curl probe.
+- **Differential coverage** (`src/cli/differential_tests.blood`): four
+  `QMD_DIFF=1` tests — 105 CLI help/version/parser/store/flow cases, scan
+  ignore-rule parity (global git ignore, nested `.gitignore`/`.ignore`,
+  negation, directory rules, `.git/info/exclude`, hidden files, symlinks,
+  `EXCLUDE_DIRS`, ancestor ignores, plus the documented `.rgignore`
+  divergence), MCP stdio semantic parity (tool lists, all 4 tools, errors,
+  plus documented protocol differences), and MCP HTTP semantic parity
+  (health, initialize, tools/list, all 7 tools, errors, plus documented wire
+  differences) through a generated shell/curl probe.
 - **Real-model audit** (`src/cli/real_model_tests.blood`): added a gated
   Rust-parity test over add/embed/status/search/vsearch/query/`--deep`; the
   measured audit found exact stdout/stderr parity on add, embed, status,
@@ -694,9 +700,21 @@ runs, then fixed the real behavior gaps it found:
 - `multi-get` glob mode returns files in walk order (Blood sorts entries;
   Rust's `ignore` walker uses OS readdir order); CSV list order matches.
 - `qmd embed` does not draw a progress bar; `qmd pull` HTTP error text differs
-  (`http: HTTP status N for URL`); global git excludes (`core.excludesfile`)
-  are not read by the Blood scanner (local `.gitignore`/`.ignore`/
-  `.git/info/exclude` are).
+  (`http: HTTP status N for URL`).
+- **Scan ignore sources** (`pkg/walk`): `pkg/walk` always reads `.rgignore`
+  (ripgrep's private ignore file) in addition to `.gitignore`/`.ignore`;
+  Rust's `ignore` crate does not read `.rgignore`. `IgnoreOptions` has no
+  switch that disables only `.rgignore` (`no_ignore_dot` disables both
+  `.ignore` and `.rgignore`), so a `.rgignore` file in a collection excludes
+  matching files in Blood but not in Rust. Global git ignore resolution uses
+  `walk.resolve_global_ignore_env()` (`~/.gitconfig` `core.excludesFile`,
+  `$XDG_CONFIG_HOME/git/ignore`, `$HOME/.config/git/ignore`); it does not read
+  `$XDG_CONFIG_HOME/git/config`, `GIT_CONFIG_GLOBAL`, `GIT_CONFIG_SYSTEM`, or
+  `/etc/gitconfig` the way ignore 0.4.33 does.
+- **CSV output** (`pkg/csv`): `pkg/csv`'s RFC 4180 writer quotes a bare `\r`,
+  while Rust qmd's `escape_csv` quotes only on `,`, `"` or `\n`. A one-line
+  guard in `qmd.formatter` keeps Rust's bytes for a field whose only special
+  byte is `\r`; all other quoting/escaping goes through `csv.write_field`.
 - A database created by Rust's SQLite (with its virtual tables/extensions) is
   not read by bsqlite ("unsupported SQLite feature"); each binary uses its
   own index file.
@@ -762,13 +780,16 @@ runs, then fixed the real behavior gaps it found:
 - **Fuzzy/glob.** `find_similar_files` uses `pkg/fuzzy` (`Matcher.score_only`)
   instead of `SkimMatcherV2`; `match_files_by_glob` and `scan_directory` use the
   pure glob matcher in `qmd.store_state` (`*`, `?`, `[...]`, `\` escape).
-- **Ingest.** `scan_directory` walks with `std.fs_ops.walk_dir`, filters
-  `EXCLUDE_DIRS` and the glob, and honors local `.gitignore`, `.ignore`, nested
-  ignore files, negation and `.git/info/exclude` via `qmd.gitignore` (global
-  git excludes are not read). `ingest_collection` returns
-  `(added, updated, removed)` and `ingest_collection_note` adds Rust's
-  cliff-guard warning; it takes `IngestOptions { prune, force }` instead of two
-  positional booleans.
+- **Ingest.** `scan_directory` walks with the built-in `pkg/walk` package
+  (`Options { hidden: true, gitignore: RepoOnly, enter_git: false, sorted: true,
+  global_ignore: walk.resolve_global_ignore_env() }`), filters `EXCLUDE_DIRS`
+  and the glob, and honors `.gitignore`, `.ignore`, nested ignore files,
+  negation, directory rules, `.git/info/exclude`, and global git ignore.
+  File symlinks are followed for the file check and mtime (matching Rust's
+  `path.is_file()`/`fs::metadata`), directory symlinks are not descended.
+  `ingest_collection` returns `(added, updated, removed)` and
+  `ingest_collection_note` adds Rust's cliff-guard warning; it takes
+  `IngestOptions { prune, force }` instead of two positional booleans.
 - **Raw SQL.** `execute_sql` returns `Vec<Map<str, str>>` with stringified cells
   (`null`, decimal, text, `blob:N bytes`) because Blood has no `serde_json`.
 - **Seams.** `Store.open_with` / `open_with_home` take an explicit `Config` and
@@ -860,6 +881,40 @@ runs, then fixed the real behavior gaps it found:
   row-parallel matmuls; `GgufEmbeddingSeq` is the sequential path. The
   sequential wrapper provides `std.tasks.Tasks.Deterministic` but never calls
   the task pool (`par=false`).
+
+## Built-in package replacements (CHIE-27)
+
+Two hand-written pieces were replaced by built-in Blood v0.0.19 packages:
+
+- **Directory scan and ignore matching** (`src/store.blood`): the
+  hand-written `src/gitignore.blood` matcher and the `std.fs_ops.walk_dir`
+  loop in `Store.scan_directory` were removed. `scan_directory` now drives
+  `pkg/walk` (`walk.Options.new([root])` with `hidden: true`,
+  `gitignore: walk.GitIgnorePolicy.RepoOnly`, `enter_git: false`,
+  `sorted: true`, and `global_ignore: walk.resolve_global_ignore_env()`),
+  filters `EXCLUDE_DIRS` and the glob, keeps the sorted walk order, follows
+  file symlinks for the file check and mtime, and skips directory symlinks
+  and broken symlinks. `Store.scan_directory` and `Store.count_disk_files`
+  now need `std.sys.Env` (for global git ignore resolution). The
+  `pkg/walk` dependency declares `caps: [.Env, .Fs]` and `allow_ffi: true`
+  for the package's Darwin `getattrlistbulk` symbol.
+- **CSV output** (`src/formatter.blood`): `escape_csv` and `format_csv` now
+  write fields through `pkg/csv` (`csv.Options.rfc4180()` +
+  `csv.write_field`). A one-line guard preserves Rust qmd's `escape_csv`
+  predicate for a field whose only special byte is a bare `\r` (Rust does
+  not quote it; `pkg/csv` does). `format_fixed` score formatting is
+  unchanged.
+
+Tests: `src/store_tests.blood` covers MemFs scan integration (nested
+`.gitignore`/`.ignore`, negation, directory rules, `.git/info/exclude`,
+global git ignore via `$XDG_CONFIG_HOME/git/ignore` and `~/.gitconfig`
+`core.excludesFile`, hidden files, `EXCLUDE_DIRS`) and real-FS symlink
+behavior; `src/ingest_tests.blood` covers non-UTF8 and ignored-file skips;
+`src/formatter_tests.blood` covers CSV quoting edge cases and the CR
+predicate; `src/cli/differential_tests.blood` adds a `QMD_DIFF=1` scan
+parity test against Rust qmd (including the documented `.rgignore`
+divergence). `src/gitignore.blood` and `src/gitignore_tests.blood` were
+removed.
 
 ## Seams for next threads
 
