@@ -1,4 +1,4 @@
-# bloodyqmd
+# bloody-qmd
 
 A pure-Blood port of [qmd](https://github.com/bangedorrunt/qmd) v1.3.0 — a
 local-first knowledge-base search engine. No Rust, no C, no FFI: the library,
