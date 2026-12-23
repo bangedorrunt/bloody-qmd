@@ -61,7 +61,7 @@ Gate results in the repo (Blood 0.0.19, Mikasa macOS arm64):
 
 Remote verification: `git ls-remote origin refs/heads/main` returns
 `776efc9128274af5988289963360db43694d3ea9`; repo is public with default branch
-`main`. CI run `51281414902` was queued at report time.
+`main`. CI run `51281482792` on `c922bc7` completed with `success` (run `51281414902` on `776efc9` was still in progress at report time).
 
 ### GGUF feasibility measurements (Mikasa, M4 Max, single thread, Blood 0.0.19)
 
