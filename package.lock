@@ -71,9 +71,8 @@ Lock {
     }
     LockedDep {
       name: "mcp"
-      url: "https://github.com/jamesward/blood-mcp"
+      url: "https://github.com/jamesward/blood-mcp.git"
       version: "0.1.0"
-      ref: "refs/heads/main"
       commit: "c1156f21a7ea6545b9ad6497167c2f9b8931a1b5"
       hash: "blake3:862b0e3de771c2018f713e8ca035731e81645b218999f09fe041575dfef29dcd"
       deps: ["http", "http.tls", "jose", "yaml"]
