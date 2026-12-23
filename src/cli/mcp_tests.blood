@@ -64,6 +64,13 @@ priv fn call_of(json: str) -> qmd.cli.mcp.McpCall {
     }
 }
 
+priv fn expect_parse_err(json: str) -> str {
+    match qmd.cli.mcp.parse_call(json) {
+        .Ok(_) => "",
+        .Err(e) => e.clone(),
+    }
+}
+
 priv fn resp_text(res: http.Response) -> str {
     match res.body {
         .Text(s) => s.clone(),
@@ -88,20 +95,81 @@ test "mcp: parse_call parses initialize, tools/call and rejects malformed input"
     assert d.limit == 10u64
     assert d.max_bytes == 10240u64
     assert d.collection == .None
-    let m = call_of("{\"id\":null,\"method\":\"tools/list\"}")
+    let m = call_of("{\"jsonrpc\":\"2.0\",\"id\":null,\"method\":\"tools/list\"}")
     assert m.id_raw == "null"
     assert !m.has_params
-    match qmd.cli.mcp.parse_call("{") {
-        .Ok(_) => assert false,
-        .Err(_) => (),
+    let np = call_of("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\",\"params\":null}")
+    assert !np.has_params
+    let pk = call_of("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\",\"params\":5}")
+    assert pk.has_params
+    assert pk.tool_name == ""
+    let args_bad = call_of("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\",\"params\":{\"name\":\"qmd_search\",\"arguments\":\"x\"}}")
+    assert args_bad.query == ""
+    assert args_bad.limit == 10u64
+    let seq = call_of("[\"2.0\",7,\"tools/list\"]")
+    assert seq.id_raw == "7"
+    assert seq.method == "tools/list"
+    assert !seq.has_params
+    let seq4 = call_of("[\"2.0\",1,\"tools/call\",null]")
+    assert !seq4.has_params
+    assert expect_parse_err("{") == "EOF while parsing an object at line 1 column 1"
+    assert expect_parse_err("[]") == "invalid length 0, expected struct McpRequest with 4 elements at line 1 column 2"
+    assert expect_parse_err("{\"jsonrpc\":\"2.0\"}") == "missing field `method` at line 1 column 17"
+    assert expect_parse_err("{\"id\":1}") == "missing field `jsonrpc` at line 1 column 8"
+    assert expect_parse_err("{\"jsonrpc\":5}") == "invalid type: integer `5`, expected a string at line 1 column 12"
+    assert expect_parse_err("{\"jsonrpc\":\"2.0\",\"jsonrpc\":\"2.0\"}") == "duplicate field `jsonrpc` at line 1 column 26"
+    assert expect_parse_err("{\"jsonrpc\":\"2.0\",\"id\":1,\"id\":2,\"method\":\"x\"}") == "duplicate field `id` at line 1 column 28"
+    assert expect_parse_err("not json") == "expected ident at line 1 column 2"
+    assert expect_parse_err("true") == "invalid type: boolean `true`, expected struct McpRequest at line 1 column 4"
+    assert expect_parse_err("[1,2,3,4]") == "invalid type: integer `1`, expected a string at line 1 column 2"
+    assert expect_parse_err("[\"2.0\",1,\"tools/list\",null,5]") == "trailing characters at line 1 column 28"
+    assert expect_parse_err("{\"jsonrpc\":\"2.0\",\"method\":\"x\",\"foo\":1,\"foo\":2}") == ""
+}
+
+test "mcp: parse_http_call accepts any JSON value and keeps params presence" {
+    let c = call_of("{\"jsonrpc\":\"2.0\",\"id\":{\"b\":1,\"a\":2},\"method\":\"tools/call\",\"params\":{\"name\":\"qmd_search\",\"arguments\":{\"query\":\"hi\",\"limit\":-1}}}")
+    assert c.limit == 10u64
+    match qmd.cli.mcp.parse_http_call("{\"jsonrpc\":\"2.0\",\"id\":{\"b\":1,\"a\":2},\"method\":\"tools/call\",\"params\":{\"name\":\"qmd_search\",\"arguments\":{\"query\":\"hi\",\"limit\":-1}}}") {
+        .Ok(hc) => {
+            assert hc.id_raw == "{\"a\":2,\"b\":1}"
+            assert hc.method == "tools/call"
+            assert hc.has_params
+            assert hc.tool_name == "qmd_search"
+            assert hc.query == "hi"
+            assert hc.limit == 10u64
+        },
+        .Err(_) => assert false,
     }
-    match qmd.cli.mcp.parse_call("[]") {
-        .Ok(_) => assert false,
-        .Err(e) => assert e.contains("expected a JSON object"),
+    match qmd.cli.mcp.parse_http_call("{}") {
+        .Ok(empty) => {
+            assert empty.id_raw == "null"
+            assert empty.method == ""
+            assert !empty.has_params
+        },
+        .Err(_) => assert false,
     }
-    match qmd.cli.mcp.parse_call("{\"id\":1}") {
+    match qmd.cli.mcp.parse_http_call("{\"id\":1,\"method\":\"tools/call\",\"params\":null}") {
+        .Ok(nul) => {
+            assert nul.has_params
+            assert nul.tool_name == ""
+        },
+        .Err(_) => assert false,
+    }
+    match qmd.cli.mcp.parse_http_call("null") {
+        .Ok(scalar) => {
+            assert scalar.method == ""
+            assert scalar.id_raw == "null"
+            assert !scalar.has_params
+        },
+        .Err(_) => assert false,
+    }
+    match qmd.cli.mcp.parse_http_call("{") {
         .Ok(_) => assert false,
-        .Err(e) => assert e == "missing field `method`",
+        .Err(e) => assert e == "EOF while parsing an object at line 1 column 1",
+    }
+    match qmd.cli.mcp.parse_http_call("") {
+        .Ok(_) => assert false,
+        .Err(e) => assert e == "EOF while parsing a value at line 1 column 0",
     }
 }
 
@@ -114,39 +182,39 @@ test "mcp: stdio_handle initialize, list, search, get, collections, status and e
         assert init == "{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"capabilities\":{\"tools\":{}},\"protocolVersion\":\"2024-11-05\",\"serverInfo\":{\"name\":\"qmd\",\"version\":\"1.3.0\"}}}"
         let notified: str = qmd.cli.mcp.stdio_handle(call_of("{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"notifications/initialized\"}"), mut store)
         assert notified == "{\"jsonrpc\":\"2.0\",\"id\":2,\"result\":{}}"
-        let listed: str = qmd.cli.mcp.stdio_handle(call_of("{\"id\":3,\"method\":\"tools/list\"}"), mut store)
+        let listed: str = qmd.cli.mcp.stdio_handle(call_of("{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"tools/list\"}"), mut store)
         assert listed.starts_with("{\"jsonrpc\":\"2.0\",\"id\":3,\"result\":{\"tools\":[")
         assert listed.contains("\"name\":\"qmd_search\"")
         assert listed.contains("\"name\":\"qmd_get_file\"")
         assert listed.contains("\"name\":\"qmd_collections\"")
         assert listed.contains("\"name\":\"qmd_status\"")
         assert !listed.contains("qmd_vsearch")
-        let search: str = qmd.cli.mcp.stdio_handle(call_of("{\"id\":4,\"method\":\"tools/call\",\"params\":{\"name\":\"qmd_search\",\"arguments\":{\"query\":\"alpha\",\"collection\":\"c\",\"limit\":5}}}"), mut store)
+        let search: str = qmd.cli.mcp.stdio_handle(call_of("{\"jsonrpc\":\"2.0\",\"id\":4,\"method\":\"tools/call\",\"params\":{\"name\":\"qmd_search\",\"arguments\":{\"query\":\"alpha\",\"collection\":\"c\",\"limit\":5}}}"), mut store)
         assert search.contains("\\\"file\\\": \\\"c/a.md\\\"")
         assert search.contains("\\\"docid\\\": \\\"")
         assert search.contains("\\\"context\\\": null")
         assert !search.contains("beta delta")
-        let got: str = qmd.cli.mcp.stdio_handle(call_of("{\"id\":5,\"method\":\"tools/call\",\"params\":{\"name\":\"qmd_get_file\",\"arguments\":{\"docid\":\"#${h1}\"}}}"), mut store)
+        let got: str = qmd.cli.mcp.stdio_handle(call_of("{\"jsonrpc\":\"2.0\",\"id\":5,\"method\":\"tools/call\",\"params\":{\"name\":\"qmd_get_file\",\"arguments\":{\"docid\":\"#${h1}\"}}}"), mut store)
         assert got.contains("\"file\":\"c/a.md\"")
         assert got.contains("\"title\":\"Alpha\"")
         assert got.contains("alpha beta gamma")
-        let missing: str = qmd.cli.mcp.stdio_handle(call_of("{\"id\":6,\"method\":\"tools/call\",\"params\":{\"name\":\"qmd_get_file\",\"arguments\":{\"docid\":\"zzzz\"}}}"), mut store)
+        let missing: str = qmd.cli.mcp.stdio_handle(call_of("{\"jsonrpc\":\"2.0\",\"id\":6,\"method\":\"tools/call\",\"params\":{\"name\":\"qmd_get_file\",\"arguments\":{\"docid\":\"zzzz\"}}}"), mut store)
         assert missing == "{\"jsonrpc\":\"2.0\",\"id\":6,\"error\":{\"code\":-32602,\"message\":\"Document not found: zzzz\"}}"
-        let cols: str = qmd.cli.mcp.stdio_handle(call_of("{\"id\":7,\"method\":\"tools/call\",\"params\":{\"name\":\"qmd_collections\",\"arguments\":{}}}"), mut store)
+        let cols: str = qmd.cli.mcp.stdio_handle(call_of("{\"jsonrpc\":\"2.0\",\"id\":7,\"method\":\"tools/call\",\"params\":{\"name\":\"qmd_collections\",\"arguments\":{}}}"), mut store)
         assert cols.contains("\\\"docs\\\": 2")
         assert cols.contains("\\\"last_modified\\\"")
         assert cols.contains("\\\"name\\\": \\\"c\\\"")
         assert cols.contains("\\\"path\\\": \\\"/notes\\\"")
-        let st: str = qmd.cli.mcp.stdio_handle(call_of("{\"id\":8,\"method\":\"tools/call\",\"params\":{\"name\":\"qmd_status\",\"arguments\":{}}}"), mut store)
+        let st: str = qmd.cli.mcp.stdio_handle(call_of("{\"jsonrpc\":\"2.0\",\"id\":8,\"method\":\"tools/call\",\"params\":{\"name\":\"qmd_status\",\"arguments\":{}}}"), mut store)
         assert st.contains("\\\"has_vectors\\\": true")
         assert st.contains("\\\"is_healthy\\\": true")
         assert st.contains("\\\"needs_embedding\\\": 0")
         assert st.contains("\\\"total_docs\\\": 2")
-        let unk_method: str = qmd.cli.mcp.stdio_handle(call_of("{\"id\":10,\"method\":\"nope\"}"), mut store)
+        let unk_method: str = qmd.cli.mcp.stdio_handle(call_of("{\"jsonrpc\":\"2.0\",\"id\":10,\"method\":\"nope\"}"), mut store)
         assert unk_method == "{\"jsonrpc\":\"2.0\",\"id\":10,\"error\":{\"code\":-32601,\"message\":\"Unknown method: nope\"}}"
-        let no_params: str = qmd.cli.mcp.stdio_handle(call_of("{\"id\":11,\"method\":\"tools/call\"}"), mut store)
+        let no_params: str = qmd.cli.mcp.stdio_handle(call_of("{\"jsonrpc\":\"2.0\",\"id\":11,\"method\":\"tools/call\"}"), mut store)
         assert no_params == "{\"jsonrpc\":\"2.0\",\"id\":11,\"error\":{\"code\":-32600,\"message\":\"Missing params\"}}"
-        let unk_tool: str = qmd.cli.mcp.stdio_handle(call_of("{\"id\":12,\"method\":\"tools/call\",\"params\":{\"name\":\"qmd_vsearch\",\"arguments\":{\"query\":\"x\"}}}"), mut store)
+        let unk_tool: str = qmd.cli.mcp.stdio_handle(call_of("{\"jsonrpc\":\"2.0\",\"id\":12,\"method\":\"tools/call\",\"params\":{\"name\":\"qmd_vsearch\",\"arguments\":{\"query\":\"x\"}}}"), mut store)
         assert unk_tool == "{\"jsonrpc\":\"2.0\",\"id\":12,\"error\":{\"code\":-32601,\"message\":\"Unknown tool: qmd_vsearch\"}}"
     }
 }
@@ -156,7 +224,7 @@ test "mcp: run_stdio processes multiple lines, skips blanks and reports parse er
         let store = open_mem()?
         defer qmd.store.Store.close(move store)
         let _ = seed_store(mut store)?
-        std.sys.Stdio.Capture.feed_text("{\"id\":1,\"method\":\"tools/list\"}\n\n{\"id\":2,\"method\":\"initialize\",\"params\":{}}\nnot json\n")
+        std.sys.Stdio.Capture.feed_text("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/list\"}\n\n{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"initialize\",\"params\":{}}\nnot json\n")
         qmd.cli.mcp.run_stdio(mut store)?
         let out: str = std.sys.Stdio.Capture.stdout_text()?
         let lines: Vec<str> = out.lines()
@@ -164,7 +232,7 @@ test "mcp: run_stdio processes multiple lines, skips blanks and reports parse er
         assert lines[0].starts_with("{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"tools\":[")
         assert lines[1].contains("\"id\":2")
         assert lines[1].contains("\"serverInfo\"")
-        assert lines[2] == "{\"jsonrpc\":\"2.0\",\"id\":null,\"error\":{\"code\":-32700,\"message\":\"Parse error: invalid JSON\"}}"
+        assert lines[2] == "{\"jsonrpc\":\"2.0\",\"id\":null,\"error\":{\"code\":-32700,\"message\":\"Parse error: expected ident at line 1 column 2\"}}"
     }
 }
 
@@ -173,9 +241,9 @@ test "mcp: http_handle exposes the HTTP tool surface with sorted keys" {
         let store = open_mem()?
         defer qmd.store.Store.close(move store)
         let (h1, _) = seed_store(mut store)?
-        let init: str = qmd.cli.mcp.http_handle(call_of("{\"id\":1,\"method\":\"initialize\"}"), mut store)
+        let init: str = qmd.cli.mcp.http_handle(call_of("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\"}"), mut store)
         assert init == "{\"id\":1,\"jsonrpc\":\"2.0\",\"result\":{\"capabilities\":{\"tools\":{}},\"protocolVersion\":\"2024-11-05\",\"serverInfo\":{\"name\":\"qmd\",\"version\":\"1.3.0\"}}}"
-        let listed: str = qmd.cli.mcp.http_handle(call_of("{\"id\":2,\"method\":\"tools/list\"}"), mut store)
+        let listed: str = qmd.cli.mcp.http_handle(call_of("{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/list\"}"), mut store)
         assert listed.starts_with("{\"id\":2,\"jsonrpc\":\"2.0\",\"result\":{\"tools\":[")
         assert listed.contains("\"name\":\"qmd_search\"")
         assert listed.contains("\"name\":\"qmd_vsearch\"")
@@ -184,51 +252,98 @@ test "mcp: http_handle exposes the HTTP tool surface with sorted keys" {
         assert listed.contains("\"name\":\"qmd_multi_get\"")
         assert listed.contains("\"name\":\"qmd_status\"")
         assert listed.contains("\"name\":\"qmd_query\"")
-        let search: str = qmd.cli.mcp.http_handle(call_of("{\"id\":3,\"method\":\"tools/call\",\"params\":{\"name\":\"qmd_search\",\"arguments\":{\"query\":\"alpha\",\"limit\":5}}}"), mut store)
+        let search: str = qmd.cli.mcp.http_handle(call_of("{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"tools/call\",\"params\":{\"name\":\"qmd_search\",\"arguments\":{\"query\":\"alpha\",\"limit\":5}}}"), mut store)
         assert search.contains("\\\"file\\\": \\\"c/a.md\\\"")
         assert !search.contains("\"context\"")
-        let vsearch: str = qmd.cli.mcp.http_handle(call_of("{\"id\":4,\"method\":\"tools/call\",\"params\":{\"name\":\"qmd_vsearch\",\"arguments\":{\"query\":\"alpha\",\"limit\":5}}}"), mut store)
+        let vsearch: str = qmd.cli.mcp.http_handle(call_of("{\"jsonrpc\":\"2.0\",\"id\":4,\"method\":\"tools/call\",\"params\":{\"name\":\"qmd_vsearch\",\"arguments\":{\"query\":\"alpha\",\"limit\":5}}}"), mut store)
         assert vsearch.contains("\\\"file\\\": \\\"c/a.md\\\"")
         assert vsearch.contains("\\\"score\\\"")
-        let got: str = qmd.cli.mcp.http_handle(call_of("{\"id\":5,\"method\":\"tools/call\",\"params\":{\"name\":\"qmd_get_file\",\"arguments\":{\"docid\":\"#${h1}\"}}}"), mut store)
+        let got: str = qmd.cli.mcp.http_handle(call_of("{\"jsonrpc\":\"2.0\",\"id\":5,\"method\":\"tools/call\",\"params\":{\"name\":\"qmd_get_file\",\"arguments\":{\"docid\":\"#${h1}\"}}}"), mut store)
         assert got.contains("\"file\":\"c/a.md\"")
         assert got.contains("\"title\":\"Alpha\"")
-        let cols: str = qmd.cli.mcp.http_handle(call_of("{\"id\":6,\"method\":\"tools/call\",\"params\":{\"name\":\"qmd_collections\",\"arguments\":{}}}"), mut store)
+        let cols: str = qmd.cli.mcp.http_handle(call_of("{\"jsonrpc\":\"2.0\",\"id\":6,\"method\":\"tools/call\",\"params\":{\"name\":\"qmd_collections\",\"arguments\":{}}}"), mut store)
         assert cols == "{\"id\":6,\"jsonrpc\":\"2.0\",\"result\":{\"collections\":[{\"docs\":2,\"name\":\"c\",\"path\":\"/notes\"}]}}"
-        let multi: str = qmd.cli.mcp.http_handle(call_of("{\"id\":7,\"method\":\"tools/call\",\"params\":{\"name\":\"qmd_multi_get\",\"arguments\":{\"pattern\":\"*.md\",\"max_bytes\":1024}}}"), mut store)
+        let multi: str = qmd.cli.mcp.http_handle(call_of("{\"jsonrpc\":\"2.0\",\"id\":7,\"method\":\"tools/call\",\"params\":{\"name\":\"qmd_multi_get\",\"arguments\":{\"pattern\":\"*.md\",\"max_bytes\":1024}}}"), mut store)
         assert multi.contains("\\\"file\\\": \\\"c/a.md\\\"")
         assert multi.contains("\\\"file\\\": \\\"c/sub/b.md\\\"")
         assert multi.contains("Alpha")
         assert multi.contains("Beta")
         assert multi.contains("body")
-        let st: str = qmd.cli.mcp.http_handle(call_of("{\"id\":8,\"method\":\"tools/call\",\"params\":{\"name\":\"qmd_status\",\"arguments\":{}}}"), mut store)
+        let st: str = qmd.cli.mcp.http_handle(call_of("{\"jsonrpc\":\"2.0\",\"id\":8,\"method\":\"tools/call\",\"params\":{\"name\":\"qmd_status\",\"arguments\":{}}}"), mut store)
         assert st.contains("\"has_vectors\":true")
         assert st.contains("\"is_healthy\":true")
         assert st.contains("\"needs_embedding\":0")
         assert st.contains("\"total_docs\":2")
-        let q: str = qmd.cli.mcp.http_handle(call_of("{\"id\":9,\"method\":\"tools/call\",\"params\":{\"name\":\"qmd_query\",\"arguments\":{\"query\":\"alpha\",\"limit\":5}}}"), mut store)
+        let q: str = qmd.cli.mcp.http_handle(call_of("{\"jsonrpc\":\"2.0\",\"id\":9,\"method\":\"tools/call\",\"params\":{\"name\":\"qmd_query\",\"arguments\":{\"query\":\"alpha\",\"limit\":5}}}"), mut store)
         assert q.contains("\\\"file\\\": \\\"c/a.md\\\"")
-        let bad: str = qmd.cli.mcp.http_handle(call_of("{\"id\":10,\"method\":\"bad\"}"), mut store)
+        let bad: str = qmd.cli.mcp.http_handle(call_of("{\"jsonrpc\":\"2.0\",\"id\":10,\"method\":\"bad\"}"), mut store)
         assert bad == "{\"error\":{\"code\":-32601,\"message\":\"Unknown method: bad\"},\"id\":10,\"jsonrpc\":\"2.0\"}"
-        let missing: str = qmd.cli.mcp.http_handle(call_of("{\"id\":11,\"method\":\"tools/call\",\"params\":{\"name\":\"qmd_get_file\",\"arguments\":{\"docid\":\"nope\"}}}"), mut store)
+        let missing: str = qmd.cli.mcp.http_handle(call_of("{\"jsonrpc\":\"2.0\",\"id\":11,\"method\":\"tools/call\",\"params\":{\"name\":\"qmd_get_file\",\"arguments\":{\"docid\":\"nope\"}}}"), mut store)
         assert missing == "{\"error\":{\"code\":-32602,\"message\":\"Document not found: nope\"},\"id\":11,\"jsonrpc\":\"2.0\"}"
     }
 }
 
 test "mcp: McpHttpApp serves health, JSON-RPC, parse errors and 404" {
-    provide { std.sys.MemFs, std.sys.Env.Fixed(env_map()?), std.sys.Clock.Fixed, http.App = qmd.cli.mcp.McpHttpApp("/home/u/.cache/qmd/index.sqlite", "index", 0u64), qmd.cli.mcp_tests.TestEmbedding([1.0f32, 0.0f32]), qmd.rerank.NoopRerank } {
+    provide { std.sys.MemFs, std.sys.Env.Fixed(env_map()?), std.sys.Clock.Fixed, http.App = qmd.cli.mcp.McpHttpApp("/home/u/.cache/qmd/index.sqlite", "index", 0u64, ""), qmd.cli.mcp_tests.TestEmbedding([1.0f32, 0.0f32]), qmd.rerank.NoopRerank } {
         let health: http.Response = http.call(http.Method.Get, "/health")
         assert health.status == 200u16
+        assert health.content_type == "application/json"
         assert resp_text(health) == "{\"service\":\"qmd-mcp\",\"status\":\"ok\",\"version\":\"1.3.0\"}"
+        let head: http.Response = http.call(http.Method.Head, "/health")
+        assert head.status == 200u16
+        assert head.content_type == "application/json"
+        assert resp_text(head) == ""
+        let post_health: http.Response = http.call(http.Method.Post, "/health", "Content-Type: application/json", "{}")
+        assert post_health.status == 405u16
+        assert resp_text(post_health) == ""
         let init: http.Response = http.call(http.Method.Post, "/", "Content-Type: application/json", "{\"id\":1,\"method\":\"initialize\"}")
         assert init.status == 200u16
         assert resp_text(init).contains("\"serverInfo\"")
-        let bad: http.Response = http.call(http.Method.Post, "/", "", "not json")
+        let bad: http.Response = http.call(http.Method.Post, "/", "Content-Type: application/json", "not json")
         assert bad.status == 400u16
-        assert resp_text(bad) == "Failed to parse the request body as JSON: invalid JSON"
-        let nope: http.Response = http.call(http.Method.Post, "/nope", "", "{}")
+        assert bad.content_type == "text/plain; charset=utf-8"
+        assert resp_text(bad) == "Failed to parse the request body as JSON: expected ident at line 1 column 2"
+        let empty: http.Response = http.call(http.Method.Post, "/", "Content-Type: application/json", "")
+        assert empty.status == 400u16
+        assert resp_text(empty) == "Failed to parse the request body as JSON: EOF while parsing a value at line 1 column 0"
+        let no_ct: http.Response = http.call(http.Method.Post, "/", "", "{}")
+        assert no_ct.status == 415u16
+        assert no_ct.content_type == "text/plain; charset=utf-8"
+        assert resp_text(no_ct) == "Expected request with `Content-Type: application/json`"
+        let text_ct: http.Response = http.call(http.Method.Post, "/", "Content-Type: text/plain", "{}")
+        assert text_ct.status == 415u16
+        let vendor_ct: http.Response = http.call(http.Method.Post, "/", "Content-Type: application/vnd.api+json; charset=utf-8", "{}")
+        assert vendor_ct.status == 200u16
+        let unknown: http.Response = http.call(http.Method.Post, "/", "Content-Type: application/json", "{}")
+        assert unknown.status == 200u16
+        assert resp_text(unknown).contains("\"code\":-32601")
+        assert resp_text(unknown).contains("\"message\":\"Unknown method: \"")
+        let nope: http.Response = http.call(http.Method.Post, "/nope", "Content-Type: application/json", "{}")
         assert nope.status == 404u16
+        assert resp_text(nope) == ""
+        assert nope.content_type == ""
         let wrong: http.Response = http.call(http.Method.Get, "/", "", "")
         assert wrong.status == 405u16
+        assert resp_text(wrong) == ""
+    }
+}
+
+test "mcp: missing embedding model and FTS syntax errors surface as -32603" {
+    provide { std.sys.MemFs, std.sys.Env.Fixed(env_map()?), std.sys.Clock.Fixed, qmd.cli.mcp_tests.TestEmbedding([1.0f32, 0.0f32]), qmd.rerank.NoopRerank } {
+        let store = open_mem()?
+        defer qmd.store.Store.close(move store)
+        let _ = seed_store(mut store)?
+        let missing_err: str = "model: model not found: /home/u/.cache/qmd/models/embeddinggemma-300M-Q8_0.gguf"
+        let v: str = qmd.cli.mcp.http_handle_with(call_of("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\",\"params\":{\"name\":\"qmd_vsearch\",\"arguments\":{\"query\":\"alpha\"}}}"), mut store, missing_err)
+        assert v.contains("\"code\":-32603")
+        assert v.contains("model not found: /home/u/.cache/qmd/models/embeddinggemma-300M-Q8_0.gguf")
+        let q: str = qmd.cli.mcp.http_handle_with(call_of("{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/call\",\"params\":{\"name\":\"qmd_query\",\"arguments\":{\"query\":\"alpha\"}}}"), mut store, missing_err)
+        assert q.contains("\"code\":-32603")
+        assert q.contains("model not found")
+        let empty: str = qmd.cli.mcp.stdio_handle(call_of("{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"tools/call\",\"params\":{\"name\":\"qmd_search\",\"arguments\":{\"query\":\"\"}}}"), mut store)
+        assert empty.contains("\"code\":-32603")
+        assert empty.contains("fts5: syntax error near")
+        let http_empty: str = qmd.cli.mcp.http_handle(call_of("{\"jsonrpc\":\"2.0\",\"id\":4,\"method\":\"tools/call\",\"params\":{\"name\":\"qmd_search\",\"arguments\":{\"query\":\"!!!\"}}}"), mut store)
+        assert http_empty.contains("syntax error near")
     }
 }

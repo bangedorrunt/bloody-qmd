@@ -1,0 +1,342 @@
+namespace qmd.verify.mcp_model
+
+/// Abstract model of MCP stdio request handling: strict `McpRequest` parsing
+/// (`qmd.cli.mcp.parse_call`) and the dispatch class selected by
+/// `stdio_handle` (MethodHandled, MissingParams, UnknownMethod, UnknownTool,
+/// ToolCall, or ParseError).
+@derive(Eq, Ord, Hash, Copy)
+pub enum Fixture {
+    ValidSearch
+    Initialize
+    ToolsListArray
+    UnknownMethod
+    UnknownTool
+    MissingParams
+    ParamsNull
+    ParamsArray
+    ArgsWrongType
+    MissingJsonrpc
+    MissingMethod
+    WrongTypeMethod
+    DuplicateField
+    TrailingGarbage
+    MalformedBrace
+    RootScalar
+    ArrayTooShort
+    ArrayTooLong
+    RootArrayValid
+    ParamsNumber
+}
+
+@derive(Eq, Ord, Hash, Copy)
+pub struct McpState {
+    pub phase: u8
+    pub fixture: u8
+    pub outcome: u8
+}
+
+@derive(Eq, Ord, Hash, Copy)
+pub enum McpAct {
+    Parse { fixture: Fixture }
+    Reset
+}
+
+@derive(Copy)
+pub struct McpModel {
+    pub bug: u8,
+}
+
+priv fn initial() -> McpState {
+    McpState { phase: 0, fixture: 0, outcome: 0 }
+}
+
+pub fn fixture_code(f: Fixture) -> u8 {
+    match f {
+        Fixture.ValidSearch => 1u8,
+        Fixture.Initialize => 2u8,
+        Fixture.ToolsListArray => 3u8,
+        Fixture.UnknownMethod => 4u8,
+        Fixture.UnknownTool => 5u8,
+        Fixture.MissingParams => 6u8,
+        Fixture.ParamsNull => 7u8,
+        Fixture.ParamsArray => 8u8,
+        Fixture.ArgsWrongType => 9u8,
+        Fixture.MissingJsonrpc => 10u8,
+        Fixture.MissingMethod => 11u8,
+        Fixture.WrongTypeMethod => 12u8,
+        Fixture.DuplicateField => 13u8,
+        Fixture.TrailingGarbage => 14u8,
+        Fixture.MalformedBrace => 15u8,
+        Fixture.RootScalar => 16u8,
+        Fixture.ArrayTooShort => 17u8,
+        Fixture.ArrayTooLong => 18u8,
+        Fixture.RootArrayValid => 19u8,
+        Fixture.ParamsNumber => 20u8,
+    }
+}
+
+pub fn fixture_from_code(code: u8) -> Option<Fixture> {
+    if code == 1u8 { return .Some(Fixture.ValidSearch) }
+    if code == 2u8 { return .Some(Fixture.Initialize) }
+    if code == 3u8 { return .Some(Fixture.ToolsListArray) }
+    if code == 4u8 { return .Some(Fixture.UnknownMethod) }
+    if code == 5u8 { return .Some(Fixture.UnknownTool) }
+    if code == 6u8 { return .Some(Fixture.MissingParams) }
+    if code == 7u8 { return .Some(Fixture.ParamsNull) }
+    if code == 8u8 { return .Some(Fixture.ParamsArray) }
+    if code == 9u8 { return .Some(Fixture.ArgsWrongType) }
+    if code == 10u8 { return .Some(Fixture.MissingJsonrpc) }
+    if code == 11u8 { return .Some(Fixture.MissingMethod) }
+    if code == 12u8 { return .Some(Fixture.WrongTypeMethod) }
+    if code == 13u8 { return .Some(Fixture.DuplicateField) }
+    if code == 14u8 { return .Some(Fixture.TrailingGarbage) }
+    if code == 15u8 { return .Some(Fixture.MalformedBrace) }
+    if code == 16u8 { return .Some(Fixture.RootScalar) }
+    if code == 17u8 { return .Some(Fixture.ArrayTooShort) }
+    if code == 18u8 { return .Some(Fixture.ArrayTooLong) }
+    if code == 19u8 { return .Some(Fixture.RootArrayValid) }
+    if code == 20u8 { return .Some(Fixture.ParamsNumber) }
+    .None
+}
+
+pub fn fixture_json(f: Fixture) -> str {
+    match f {
+        Fixture.ValidSearch => "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\",\"params\":{\"name\":\"qmd_search\",\"arguments\":{\"query\":\"alpha\"}}}",
+        Fixture.Initialize => "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\"}",
+        Fixture.ToolsListArray => "[\"2.0\",1,\"tools/list\"]",
+        Fixture.UnknownMethod => "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"bogus\"}",
+        Fixture.UnknownTool => "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\",\"params\":{\"name\":\"qmd_vsearch\"}}",
+        Fixture.MissingParams => "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\"}",
+        Fixture.ParamsNull => "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\",\"params\":null}",
+        Fixture.ParamsArray => "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\",\"params\":[]}",
+        Fixture.ArgsWrongType => "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\",\"params\":{\"name\":\"qmd_search\",\"arguments\":\"x\"}}",
+        Fixture.MissingJsonrpc => "{\"id\":1,\"method\":\"tools/list\"}",
+        Fixture.MissingMethod => "{\"jsonrpc\":\"2.0\",\"id\":1}",
+        Fixture.WrongTypeMethod => "{\"jsonrpc\":\"2.0\",\"method\":5}",
+        Fixture.DuplicateField => "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/list\",\"method\":\"tools/list\"}",
+        Fixture.TrailingGarbage => "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/list\"} x",
+        Fixture.MalformedBrace => "{",
+        Fixture.RootScalar => "true",
+        Fixture.ArrayTooShort => "[\"2.0\"]",
+        Fixture.ArrayTooLong => "[\"2.0\",1,\"tools/list\",null,5]",
+        Fixture.RootArrayValid => "[\"2.0\",1,\"tools/call\",{\"name\":\"qmd_status\"}]",
+        Fixture.ParamsNumber => "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\",\"params\":5}",
+    }
+}
+
+/// Outcome class: 0 ParseError, 1 MethodHandled, 2 MissingParams,
+/// 3 UnknownMethod, 4 UnknownTool, 5 ToolCall.
+pub fn honest_outcome(f: Fixture) -> u8 {
+    match f {
+        Fixture.ValidSearch => 5u8,
+        Fixture.Initialize => 1u8,
+        Fixture.ToolsListArray => 1u8,
+        Fixture.UnknownMethod => 3u8,
+        Fixture.UnknownTool => 4u8,
+        Fixture.MissingParams => 2u8,
+        Fixture.ParamsNull => 2u8,
+        Fixture.ParamsArray => 4u8,
+        Fixture.ArgsWrongType => 5u8,
+        Fixture.MissingJsonrpc => 0u8,
+        Fixture.MissingMethod => 0u8,
+        Fixture.WrongTypeMethod => 0u8,
+        Fixture.DuplicateField => 0u8,
+        Fixture.TrailingGarbage => 0u8,
+        Fixture.MalformedBrace => 0u8,
+        Fixture.RootScalar => 0u8,
+        Fixture.ArrayTooShort => 0u8,
+        Fixture.ArrayTooLong => 0u8,
+        Fixture.RootArrayValid => 5u8,
+        Fixture.ParamsNumber => 4u8,
+    }
+}
+
+pub fn outcome_with_bug(f: Fixture, bug: u8) -> u8 {
+    if bug == 1u8 && f == Fixture.MissingJsonrpc { return 1u8 }
+    if bug == 2u8 && f == Fixture.DuplicateField { return 1u8 }
+    if bug == 3u8 && f == Fixture.ParamsNull { return 4u8 }
+    if bug == 4u8 && f == Fixture.ParamsArray { return 2u8 }
+    if bug == 5u8 && f == Fixture.TrailingGarbage { return 1u8 }
+    if bug == 6u8 && f == Fixture.MissingMethod { return 3u8 }
+    if bug == 7u8 && f == Fixture.WrongTypeMethod { return 3u8 }
+    if bug == 8u8 && f == Fixture.UnknownTool { return 5u8 }
+    if bug == 9u8 && f == Fixture.UnknownMethod { return 1u8 }
+    if bug == 10u8 && f == Fixture.ArrayTooLong { return 1u8 }
+    if bug == 11u8 && f == Fixture.ArrayTooShort { return 3u8 }
+    if bug == 12u8 && f == Fixture.RootScalar { return 3u8 }
+    if bug == 13u8 && f == Fixture.ParamsNumber { return 2u8 }
+    if bug == 14u8 && f == Fixture.MalformedBrace { return 3u8 }
+    honest_outcome(f)
+}
+
+/// Classify a parsed `McpCall` the way `stdio_handle` dispatches it.
+pub fn classify_call(call: qmd.cli.mcp.McpCall) -> u8 {
+    if call.method == "initialize" || call.method == "notifications/initialized" || call.method == "tools/list" {
+        return 1u8
+    }
+    if call.method != "tools/call" {
+        return 3u8
+    }
+    if !call.has_params {
+        return 2u8
+    }
+    if call.tool_name == "qmd_search"
+        || call.tool_name == "qmd_get"
+        || call.tool_name == "qmd_get_file"
+        || call.tool_name == "qmd_collections"
+        || call.tool_name == "qmd_status" {
+        return 5u8
+    }
+    4u8
+}
+
+pub fn classify_json(json: str) -> u8 {
+    match qmd.cli.mcp.parse_call(json) {
+        .Ok(call) => classify_call(call),
+        .Err(_) => 0u8,
+    }
+}
+
+impl verify.Named<McpAct> for McpModel {
+    fn action_name(_m: Self, a: McpAct) -> str {
+        match a {
+            McpAct.Parse { .. } => "parse",
+            McpAct.Reset => "reset",
+        }
+    }
+}
+
+impl verify.Model<McpState, McpAct> for McpModel {
+    fn init(_m: Self, mut out: Vec<McpState>) {
+        out.push(initial())
+    }
+
+    fn actions(_m: Self, s: McpState, mut out: Vec<McpAct>) {
+        if s.phase == 0u8 {
+            out.push(McpAct.Parse { fixture: Fixture.ValidSearch })
+            out.push(McpAct.Parse { fixture: Fixture.Initialize })
+            out.push(McpAct.Parse { fixture: Fixture.ToolsListArray })
+            out.push(McpAct.Parse { fixture: Fixture.UnknownMethod })
+            out.push(McpAct.Parse { fixture: Fixture.UnknownTool })
+            out.push(McpAct.Parse { fixture: Fixture.MissingParams })
+            out.push(McpAct.Parse { fixture: Fixture.ParamsNull })
+            out.push(McpAct.Parse { fixture: Fixture.ParamsArray })
+            out.push(McpAct.Parse { fixture: Fixture.ArgsWrongType })
+            out.push(McpAct.Parse { fixture: Fixture.MissingJsonrpc })
+            out.push(McpAct.Parse { fixture: Fixture.MissingMethod })
+            out.push(McpAct.Parse { fixture: Fixture.WrongTypeMethod })
+            out.push(McpAct.Parse { fixture: Fixture.DuplicateField })
+            out.push(McpAct.Parse { fixture: Fixture.TrailingGarbage })
+            out.push(McpAct.Parse { fixture: Fixture.MalformedBrace })
+            out.push(McpAct.Parse { fixture: Fixture.RootScalar })
+            out.push(McpAct.Parse { fixture: Fixture.ArrayTooShort })
+            out.push(McpAct.Parse { fixture: Fixture.ArrayTooLong })
+            out.push(McpAct.Parse { fixture: Fixture.RootArrayValid })
+            out.push(McpAct.Parse { fixture: Fixture.ParamsNumber })
+        } else {
+            out.push(McpAct.Reset)
+        }
+    }
+
+    fn step(m: Self, s: McpState, a: McpAct) -> Option<McpState> {
+        match a {
+            McpAct.Parse { fixture } => {
+                if s.phase != 0u8 { return .None }
+                .Some(McpState { phase: 1u8, fixture: fixture_code(fixture), outcome: outcome_with_bug(fixture, m.bug) })
+            },
+            McpAct.Reset => {
+                if s.phase != 1u8 { return .None }
+                .Some(initial())
+            },
+        }
+    }
+
+    fn check(_m: Self, s: McpState, mut broken: Vec<verify.FailureId>) {
+        if s.phase == 0u8 && (s.fixture != 0u8 || s.outcome != 0u8) {
+            broken.push(verify.FailureId.invariant("idle-clean", verify.FailureKind.Custom("idle-dirty")))
+        }
+        if s.phase == 1u8 {
+            match fixture_from_code(s.fixture) {
+                .Some(f) => {
+                    if s.outcome != honest_outcome(f) {
+                        broken.push(verify.FailureId.invariant("request-class-ok", verify.FailureKind.Custom("wrong-class")))
+                    }
+                },
+                .None => broken.push(verify.FailureId.invariant("fixture-known", verify.FailureKind.Custom("unknown-fixture"))),
+            }
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// SUT wrapping real qmd.cli.mcp.parse_call and the stdio dispatch class
+// ---------------------------------------------------------------------------
+
+pub struct McpSut {
+    pub state: McpState,
+}
+
+priv fn new_sut() -> McpSut {
+    McpSut { state: initial() }
+}
+
+impl verify.Sut<McpState, McpAct> for McpSut {
+    fn reset(mut sut: Self) {
+        sut.state = initial()
+    }
+
+    fn apply(mut sut: Self, a: McpAct) fails { verify.Refused } {
+        match a {
+            McpAct.Parse { fixture } => {
+                if sut.state.phase != 0u8 { fail verify.Refused {} }
+                sut.state = McpState {
+                    phase: 1u8,
+                    fixture: fixture_code(fixture),
+                    outcome: classify_json(fixture_json(fixture)),
+                }
+            },
+            McpAct.Reset => {
+                if sut.state.phase != 1u8 { fail verify.Refused {} }
+                sut.state = initial()
+            },
+        }
+    }
+
+    fn observe(sut: Self) -> McpState {
+        sut.state
+    }
+}
+
+pub struct BrokenMcpSut {
+    pub state: McpState,
+    pub bug: u8,
+}
+
+impl verify.Sut<McpState, McpAct> for BrokenMcpSut {
+    fn reset(mut sut: Self) {
+        sut.state = initial()
+    }
+
+    fn apply(mut sut: Self, a: McpAct) fails { verify.Refused } {
+        match a {
+            McpAct.Parse { fixture } => {
+                if sut.state.phase != 0u8 { fail verify.Refused {} }
+                let real_class: u8 = classify_json(fixture_json(fixture))
+                let cls: u8 = if outcome_with_bug(fixture, sut.bug) != honest_outcome(fixture) {
+                    outcome_with_bug(fixture, sut.bug)
+                } else {
+                    real_class
+                }
+                sut.state = McpState { phase: 1u8, fixture: fixture_code(fixture), outcome: cls }
+            },
+            McpAct.Reset => {
+                if sut.state.phase != 1u8 { fail verify.Refused {} }
+                sut.state = initial()
+            },
+        }
+    }
+
+    fn observe(sut: Self) -> McpState {
+        sut.state
+    }
+}

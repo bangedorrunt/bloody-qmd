@@ -1,0 +1,275 @@
+namespace qmd.verify.cli_model
+
+/// Abstract model of CLI classification (`qmd.cli.args.parse`): each fixture
+/// argv must parse to the same top-level outcome class (Run, Help, Version,
+/// UsageError), including help precedence, duplicate/missing-argument errors,
+/// `--` termination and inline short-option values.
+@derive(Eq, Ord, Hash, Copy)
+pub enum Fixture {
+    ValidSearch
+    MissingValue
+    DuplicateFlag
+    HelpFirst
+    ErrorBeforeHelp
+    VersionFlag
+    DoubleDash
+    UnknownSubcommand
+    MissingPositional
+    ShortInline
+    IndexOverride
+    RootUnknown
+}
+
+pub const FIXTURE_COUNT: u8 = 12u8
+
+@derive(Eq, Ord, Hash, Copy)
+pub struct CliState {
+    pub phase: u8
+    pub fixture: u8
+    pub outcome: u8
+}
+
+@derive(Eq, Ord, Hash, Copy)
+pub enum CliAct {
+    Parse { fixture: Fixture }
+    Reset
+}
+
+@derive(Copy)
+pub struct CliModel {
+    pub bug: u8,
+}
+
+priv fn initial() -> CliState {
+    CliState { phase: 0, fixture: 0, outcome: 0 }
+}
+
+pub fn fixture_code(f: Fixture) -> u8 {
+    match f {
+        Fixture.ValidSearch => 1u8,
+        Fixture.MissingValue => 2u8,
+        Fixture.DuplicateFlag => 3u8,
+        Fixture.HelpFirst => 4u8,
+        Fixture.ErrorBeforeHelp => 5u8,
+        Fixture.VersionFlag => 6u8,
+        Fixture.DoubleDash => 7u8,
+        Fixture.UnknownSubcommand => 8u8,
+        Fixture.MissingPositional => 9u8,
+        Fixture.ShortInline => 10u8,
+        Fixture.IndexOverride => 11u8,
+        Fixture.RootUnknown => 12u8,
+    }
+}
+
+pub fn fixture_from_code(code: u8) -> Option<Fixture> {
+    if code == 1u8 { return .Some(Fixture.ValidSearch) }
+    if code == 2u8 { return .Some(Fixture.MissingValue) }
+    if code == 3u8 { return .Some(Fixture.DuplicateFlag) }
+    if code == 4u8 { return .Some(Fixture.HelpFirst) }
+    if code == 5u8 { return .Some(Fixture.ErrorBeforeHelp) }
+    if code == 6u8 { return .Some(Fixture.VersionFlag) }
+    if code == 7u8 { return .Some(Fixture.DoubleDash) }
+    if code == 8u8 { return .Some(Fixture.UnknownSubcommand) }
+    if code == 9u8 { return .Some(Fixture.MissingPositional) }
+    if code == 10u8 { return .Some(Fixture.ShortInline) }
+    if code == 11u8 { return .Some(Fixture.IndexOverride) }
+    if code == 12u8 { return .Some(Fixture.RootUnknown) }
+    .None
+}
+
+pub fn fixture_args(f: Fixture) -> Vec<str> {
+    match f {
+        Fixture.ValidSearch => ["search", "alpha"],
+        Fixture.MissingValue => ["search", "-n"],
+        Fixture.DuplicateFlag => ["search", "--files", "--files"],
+        Fixture.HelpFirst => ["search", "--help", "--bogus"],
+        Fixture.ErrorBeforeHelp => ["search", "--bogus", "--help"],
+        Fixture.VersionFlag => ["--version"],
+        Fixture.DoubleDash => ["search", "--", "-n"],
+        Fixture.UnknownSubcommand => ["bogus"],
+        Fixture.MissingPositional => ["get"],
+        Fixture.ShortInline => ["search", "-n=5", "alpha"],
+        Fixture.IndexOverride => ["--index", "a", "status", "--index", "b"],
+        Fixture.RootUnknown => ["--bogus"],
+    }
+}
+
+/// Outcome class: 0 Run, 1 Help, 2 Version, 3 UsageError.
+pub fn honest_outcome(f: Fixture) -> u8 {
+    match f {
+        Fixture.ValidSearch => 0u8,
+        Fixture.MissingValue => 3u8,
+        Fixture.DuplicateFlag => 3u8,
+        Fixture.HelpFirst => 1u8,
+        Fixture.ErrorBeforeHelp => 3u8,
+        Fixture.VersionFlag => 2u8,
+        Fixture.DoubleDash => 0u8,
+        Fixture.UnknownSubcommand => 3u8,
+        Fixture.MissingPositional => 3u8,
+        Fixture.ShortInline => 0u8,
+        Fixture.IndexOverride => 0u8,
+        Fixture.RootUnknown => 3u8,
+    }
+}
+
+pub fn outcome_with_bug(f: Fixture, bug: u8) -> u8 {
+    if bug == 1u8 && f == Fixture.DuplicateFlag { return 0u8 }
+    if bug == 2u8 && f == Fixture.MissingValue { return 0u8 }
+    if bug == 3u8 && f == Fixture.ErrorBeforeHelp { return 1u8 }
+    if bug == 4u8 && f == Fixture.UnknownSubcommand { return 0u8 }
+    if bug == 5u8 && f == Fixture.MissingPositional { return 0u8 }
+    if bug == 6u8 && f == Fixture.DoubleDash { return 3u8 }
+    if bug == 7u8 && f == Fixture.VersionFlag { return 3u8 }
+    if bug == 8u8 && f == Fixture.ShortInline { return 3u8 }
+    if bug == 9u8 && f == Fixture.IndexOverride { return 3u8 }
+    honest_outcome(f)
+}
+
+pub fn parse_outcome_class(o: qmd.cli.args.Outcome) -> u8 {
+    match o {
+        .Run(_) => 0u8,
+        .Help(_) => 1u8,
+        .Version(_) => 2u8,
+        .UsageError(_) => 3u8,
+    }
+}
+
+impl verify.Named<CliAct> for CliModel {
+    fn action_name(_m: Self, a: CliAct) -> str {
+        match a {
+            CliAct.Parse { .. } => "parse",
+            CliAct.Reset => "reset",
+        }
+    }
+}
+
+impl verify.Model<CliState, CliAct> for CliModel {
+    fn init(_m: Self, mut out: Vec<CliState>) {
+        out.push(initial())
+    }
+
+    fn actions(_m: Self, s: CliState, mut out: Vec<CliAct>) {
+        if s.phase == 0u8 {
+            out.push(CliAct.Parse { fixture: Fixture.ValidSearch })
+            out.push(CliAct.Parse { fixture: Fixture.MissingValue })
+            out.push(CliAct.Parse { fixture: Fixture.DuplicateFlag })
+            out.push(CliAct.Parse { fixture: Fixture.HelpFirst })
+            out.push(CliAct.Parse { fixture: Fixture.ErrorBeforeHelp })
+            out.push(CliAct.Parse { fixture: Fixture.VersionFlag })
+            out.push(CliAct.Parse { fixture: Fixture.DoubleDash })
+            out.push(CliAct.Parse { fixture: Fixture.UnknownSubcommand })
+            out.push(CliAct.Parse { fixture: Fixture.MissingPositional })
+            out.push(CliAct.Parse { fixture: Fixture.ShortInline })
+            out.push(CliAct.Parse { fixture: Fixture.IndexOverride })
+            out.push(CliAct.Parse { fixture: Fixture.RootUnknown })
+        } else {
+            out.push(CliAct.Reset)
+        }
+    }
+
+    fn step(m: Self, s: CliState, a: CliAct) -> Option<CliState> {
+        match a {
+            CliAct.Parse { fixture } => {
+                if s.phase != 0u8 { return .None }
+                .Some(CliState { phase: 1u8, fixture: fixture_code(fixture), outcome: outcome_with_bug(fixture, m.bug) })
+            },
+            CliAct.Reset => {
+                if s.phase != 1u8 { return .None }
+                .Some(initial())
+            },
+        }
+    }
+
+    fn check(m: Self, s: CliState, mut broken: Vec<verify.FailureId>) {
+        if s.phase == 0u8 && (s.fixture != 0u8 || s.outcome != 0u8) {
+            broken.push(verify.FailureId.invariant("idle-clean", verify.FailureKind.Custom("idle-dirty")))
+        }
+        if s.phase == 1u8 {
+            match fixture_from_code(s.fixture) {
+                .Some(f) => {
+                    if s.outcome != honest_outcome(f) {
+                        broken.push(verify.FailureId.invariant("parse-class-ok", verify.FailureKind.Custom("wrong-class")))
+                    }
+                },
+                .None => broken.push(verify.FailureId.invariant("fixture-known", verify.FailureKind.Custom("unknown-fixture"))),
+            }
+            let _ = m
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// SUT wrapping the real qmd.cli.args.parse
+// ---------------------------------------------------------------------------
+
+pub struct CliSut {
+    pub state: CliState,
+}
+
+priv fn new_sut() -> CliSut {
+    CliSut { state: initial() }
+}
+
+impl verify.Sut<CliState, CliAct> for CliSut {
+    fn reset(mut sut: Self) {
+        sut.state = initial()
+    }
+
+    fn apply(mut sut: Self, a: CliAct) fails { verify.Refused } {
+        match a {
+            CliAct.Parse { fixture } => {
+                if sut.state.phase != 0u8 { fail verify.Refused {} }
+                let outcome = qmd.cli.args.parse(fixture_args(fixture))
+                sut.state = CliState {
+                    phase: 1u8,
+                    fixture: fixture_code(fixture),
+                    outcome: parse_outcome_class(outcome),
+                }
+            },
+            CliAct.Reset => {
+                if sut.state.phase != 1u8 { fail verify.Refused {} }
+                sut.state = initial()
+            },
+        }
+    }
+
+    fn observe(sut: Self) -> CliState {
+        sut.state
+    }
+}
+
+/// Deliberately broken SUT over the real parser: `bug` maps to the same
+/// planted defects as [[CliModel]].
+pub struct BrokenCliSut {
+    pub state: CliState,
+    pub bug: u8,
+}
+
+impl verify.Sut<CliState, CliAct> for BrokenCliSut {
+    fn reset(mut sut: Self) {
+        sut.state = initial()
+    }
+
+    fn apply(mut sut: Self, a: CliAct) fails { verify.Refused } {
+        match a {
+            CliAct.Parse { fixture } => {
+                if sut.state.phase != 0u8 { fail verify.Refused {} }
+                let outcome = qmd.cli.args.parse(fixture_args(fixture))
+                let real_class: u8 = parse_outcome_class(outcome)
+                let cls: u8 = real_class
+                if outcome_with_bug(fixture, sut.bug) != honest_outcome(fixture) {
+                    cls = outcome_with_bug(fixture, sut.bug)
+                }
+                sut.state = CliState { phase: 1u8, fixture: fixture_code(fixture), outcome: cls }
+            },
+            CliAct.Reset => {
+                if sut.state.phase != 1u8 { fail verify.Refused {} }
+                sut.state = initial()
+            },
+        }
+    }
+
+    fn observe(sut: Self) -> CliState {
+        sut.state
+    }
+}

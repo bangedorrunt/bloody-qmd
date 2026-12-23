@@ -106,3 +106,88 @@ test "cli real models: embed, status, vsearch, search, deep and query (QMD_PARIT
         }
     }
 }
+
+test "cli real models: Rust parity on embed, status, search, vsearch, query and deep (QMD_PARITY_REAL=1)" {
+    provide { std.sys.Host } {
+        let gate: Option<str> = std.sys.Env.var("QMD_PARITY_REAL")
+        if gate == .Some("1") {
+            let home: str = std.sys.Env.var("HOME") ?? "/tmp"
+            let models: str = std.sys.Env.var("LLM_CACHE_DIR") ?? "${home}/.cache/qmd/models"
+            let embed_model: str = "${models}/embeddinggemma-300M-Q8_0.gguf"
+            let rerank_model: str = "${models}/bge-reranker-v2-m3-Q4_K_M.gguf"
+            let gen_model: str = "${models}/qmd-query-expansion-1.7B-q4_k_m.gguf"
+            let have_embed: bool = std.sys.Fs.exists(embed_model)?
+            let have_rerank: bool = std.sys.Fs.exists(rerank_model)?
+            let have_gen: bool = std.sys.Fs.exists(gen_model)?
+            if have_embed && have_rerank && have_gen {
+                let ref_bin: str = std.sys.Env.var("QMD_REF_BIN") ?? "qmd"
+                let blood_bin: str = std.sys.Env.var("QMD_BLOOD_BIN") ?? "./qmd"
+                let tmp = std.r#test.TempDir.with_prefix("qmd-real-parity")?
+                defer std.r#test.TempDir.close_quiet(move tmp)
+                let base: str = tmp.path()
+                let notes: str = "${base}/notes"
+                std.sys.Fs.make_dir_all("${notes}/sub")?
+                std.sys.write_text("${notes}/a.md", "# Alpha\n\nalpha beta gamma\n")?
+                std.sys.write_text("${notes}/sub/b.md", "# Beta\n\nbeta delta\n")?
+                let home_dir: str = "${base}/home"
+                std.sys.Fs.make_dir_all(home_dir)?
+                let path_env: str = std.sys.Env.var("PATH") ?? "/usr/bin:/bin"
+                let tmpdir: str = std.sys.Env.var("TMPDIR") ?? "/tmp"
+                let envs: Vec<Vec<str>> = []
+                for side in ["ref", "blood"] {
+                    let xdg: str = "${base}/${side}"
+                    std.sys.Fs.make_dir_all("${xdg}/config")?
+                    std.sys.Fs.make_dir_all("${xdg}/cache")?
+                    envs.push([
+                        "HOME=${home_dir}",
+                        "XDG_CONFIG_HOME=${xdg}/config",
+                        "XDG_CACHE_HOME=${xdg}/cache",
+                        "LLM_CACHE_DIR=${models}",
+                        "NO_COLOR=1",
+                        "PATH=${path_env}",
+                        "TMPDIR=${tmpdir}",
+                    ])
+                }
+                let ref_env: Vec<str> = envs[0].clone()
+                let blood_env: Vec<str> = envs[1].clone()
+                let add_args: Vec<str> = ["collection", "add", notes, "--name", "c", "--mask", "**/*.md"]
+                let r_add: std.sys.Output = run_ok("ref add", ref_bin, add_args.clone(), ref_env.clone())?
+                let b_add: std.sys.Output = run_ok("blood add", blood_bin, add_args, blood_env.clone())?
+                assert r_add.stderr == b_add.stderr
+                let r_embed: std.sys.Output = run_ok("ref embed", ref_bin, ["embed"], ref_env.clone())?
+                let b_embed: std.sys.Output = run_ok("blood embed", blood_bin, ["embed"], blood_env.clone())?
+                assert b_embed.stderr == r_embed.stderr
+                assert b_embed.stderr.contains("Embedded 2 documents.")
+                let r_status: std.sys.Output = run_ok("ref status", ref_bin, ["status"], ref_env.clone())?
+                let b_status: std.sys.Output = run_ok("blood status", blood_bin, ["status"], blood_env.clone())?
+                assert b_status.stdout == r_status.stdout
+                let r_search: std.sys.Output = run_ok("ref search", ref_bin, ["search", "alpha", "--files"], ref_env.clone())?
+                let b_search: std.sys.Output = run_ok("blood search", blood_bin, ["search", "alpha", "--files"], blood_env.clone())?
+                assert b_search.stdout == r_search.stdout
+                let r_vfiles: std.sys.Output = run_ok("ref vsearch files", ref_bin, ["vsearch", "alpha", "--files"], ref_env.clone())?
+                let b_vfiles: std.sys.Output = run_ok("blood vsearch files", blood_bin, ["vsearch", "alpha", "--files"], blood_env.clone())?
+                assert b_vfiles.stdout == r_vfiles.stdout
+                let r_vjson: std.sys.Output = run_ok("ref vsearch json", ref_bin, ["vsearch", "alpha", "--json"], ref_env.clone())?
+                let b_vjson: std.sys.Output = run_ok("blood vsearch json", blood_bin, ["vsearch", "alpha", "--json"], blood_env.clone())?
+                assert r_vjson.stdout.contains("c/a.md")
+                assert b_vjson.stdout.contains("c/a.md")
+                assert r_vjson.stdout.contains("c/sub/b.md")
+                assert b_vjson.stdout.contains("c/sub/b.md")
+                assert r_vjson.stdout.contains("0.593")
+                assert b_vjson.stdout.contains("0.593")
+                let r_query: std.sys.Output = run_ok("ref query", ref_bin, ["query", "alpha", "--files"], ref_env.clone())?
+                let b_query: std.sys.Output = run_ok("blood query", blood_bin, ["query", "alpha", "--files"], blood_env.clone())?
+                assert b_query.stdout == r_query.stdout
+                assert b_query.stderr == r_query.stderr
+                let r_deep: std.sys.Output = run_ok("ref deep", ref_bin, ["search", "alpha", "--deep", "--files"], ref_env)?
+                let b_deep: std.sys.Output = run_ok("blood deep", blood_bin, ["search", "alpha", "--deep", "--files"], blood_env)?
+                assert b_deep.stdout == r_deep.stdout
+                assert b_deep.stderr == r_deep.stderr
+            } else {
+                assert !(have_embed && have_rerank && have_gen)
+            }
+        } else {
+            assert gate != .Some("1")
+        }
+    }
+}

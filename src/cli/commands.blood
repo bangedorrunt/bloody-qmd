@@ -222,12 +222,16 @@ pub fn cmd_add(
     cfg.add(collection, stored_path, mask)?
     qmd.store.Store.reload_config(mut store)?
     errln("${green_bold("Adding", 2)} '${collection}' → ${stored_path}  (${mask})")?
-    let res: (u64, u64, u64) = try {
-        qmd.store.Store.ingest_collection(mut store, collection, abs, mask, qmd.store.IngestOptions { prune: false, force: false })?
+    let res: (u64, u64, u64, Option<str>) = try {
+        qmd.store.Store.ingest_collection_note(mut store, collection, abs, mask, qmd.store.IngestOptions { prune: false, force: false })?
     } catch {
         e => fail qmd.error.Error.Context("ingestion failed for '${collection}': ${qmd.error.Error.message(e)}"),
     }
-    let (added, updated, removed) = res
+    let (added, updated, removed, guard_note) = res
+    match guard_note {
+        .Some(note) => errln(note)?,
+        .None => (),
+    }
     errln("${green_bold("Done.", 2)} ${added} added  ${updated} updated  ${removed} removed")?
 }
 
@@ -470,7 +474,7 @@ pub fn cmd_reindex(
         }
         err("Indexing '${coll_name}'… ")?
         match try {
-            qmd.store.Store.ingest_collection(
+            qmd.store.Store.ingest_collection_note(
                 mut store,
                 coll_name,
                 root,
@@ -479,7 +483,11 @@ pub fn cmd_reindex(
             )?
         } {
             .Ok(res) => {
-                let (a, u, r) = res
+                let (a, u, r, guard_note) = res
+                match guard_note {
+                    .Some(note) => errln(note)?,
+                    .None => (),
+                }
                 errln("+${a} ~${u} -${r}")?
                 total_added += a
                 total_updated += u

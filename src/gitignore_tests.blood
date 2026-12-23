@@ -1,0 +1,68 @@
+namespace qmd.gitignore_tests
+
+test "gitignore: pattern matching handles stars, double stars, classes and escapes" {
+    assert qmd.gitignore.pattern_match("*.md", "a.md")
+    assert !qmd.gitignore.pattern_match("*.md", "sub/a.md")
+    assert qmd.gitignore.pattern_match("**/*.md", "sub/a.md")
+    assert qmd.gitignore.pattern_match("**/*.md", "a.md")
+    assert qmd.gitignore.pattern_match("a/**/b.md", "a/b.md")
+    assert qmd.gitignore.pattern_match("a/**/b.md", "a/x/y/b.md")
+    assert qmd.gitignore.pattern_match("file?.txt", "file1.txt")
+    assert !qmd.gitignore.pattern_match("file?.txt", "file/.txt")
+    assert qmd.gitignore.pattern_match("[a-c].md", "b.md")
+    assert qmd.gitignore.pattern_match("[!a-c].md", "z.md")
+    assert !qmd.gitignore.pattern_match("[!a-c].md", "a.md")
+    assert qmd.gitignore.pattern_match("a\\*b.md", "a*b.md")
+    assert !qmd.gitignore.pattern_match("a\\*b.md", "axb.md")
+}
+
+test "gitignore: parsing handles comments, negation, directories and anchoring" {
+    let rules = qmd.gitignore.parse_rules("# comment\n\nbuild/\n!build/keep.md\n/root.txt\n*.log\n")
+    assert rules.len() == 4u64
+    assert rules[0].dir_only && !rules[0].negated
+    assert rules[1].negated && !rules[1].dir_only
+    assert rules[2].anchored && rules[2].pattern == "root.txt"
+    assert !rules[3].anchored && rules[3].pattern == "*.log"
+    assert qmd.gitignore.rules_ignore(rules.clone(), "build/out.md") == .Some(true)
+    assert qmd.gitignore.rules_ignore(rules.clone(), "build/keep.md") == .Some(false)
+    assert qmd.gitignore.rules_ignore(rules.clone(), "sub/build/out.md") == .Some(true)
+    assert qmd.gitignore.rules_ignore(rules.clone(), "root.txt") == .Some(true)
+    assert qmd.gitignore.rules_ignore(rules.clone(), "sub/root.txt") == .None
+    assert qmd.gitignore.rules_ignore(rules.clone(), "sub/x.log") == .Some(true)
+}
+
+test "gitignore: scan_directory honours .gitignore, .ignore and .git/info/exclude" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/root/.git/info")?
+        std.sys.Fs.make_dir_all("/root/build")?
+        std.sys.Fs.make_dir_all("/root/sub")?
+        std.sys.write_text("/root/.git/info/exclude", "excluded.md\n")?
+        std.sys.write_text("/root/.gitignore", "build/\n*.log\n!keep.log\nignored.md\n")?
+        std.sys.write_text("/root/.ignore", "from-ignore.md\n")?
+        std.sys.write_text("/root/.gitignore", "build/\n*.log\n!keep.log\nignored.md\n")?
+        std.sys.write_text("/root/keep.md", "a")?
+        std.sys.write_text("/root/ignored.md", "b")?
+        std.sys.write_text("/root/excluded.md", "c")?
+        std.sys.write_text("/root/from-ignore.md", "d")?
+        std.sys.write_text("/root/x.log", "e")?
+        std.sys.write_text("/root/keep.log", "f")?
+        std.sys.write_text("/root/build/out.md", "g")?
+        std.sys.write_text("/root/sub/nested.md", "h")?
+        std.sys.write_text("/root/sub/.gitignore", "nested.md\n")?
+        let files = qmd.store.Store.scan_directory("/root", "**/*.md")?
+        let paths: Vec<str> = []
+        for f in files {
+            paths.push(f.rel_path.clone())
+        }
+        assert files.len() == 1u64
+        assert paths.contains("keep.md")
+        assert !paths.contains("ignored.md")
+        assert !paths.contains("excluded.md")
+        assert !paths.contains("from-ignore.md")
+        assert !paths.contains("build/out.md")
+        assert !paths.contains("sub/nested.md")
+        let all = qmd.store.Store.scan_directory("/root", "*.log")?
+        assert all.len() == 1u64
+        assert all[0].rel_path == "keep.log"
+    }
+}

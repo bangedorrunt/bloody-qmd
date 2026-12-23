@@ -197,18 +197,36 @@ and tested in pure Blood:
   streaming `http.Client` downloads to `.tmp` then rename, mirror fallback
   (`hf-mirror.com`, `huggingface.co`), existing-model skip, list/clean, and
   unknown-model errors.
-- **Tests**: 407 tests pass (`blood check`, `blood test`, `blood lint`,
-  `blood build` green). Phase 4 adds 50 offline tests plus two gated tests:
-  `QMD_DIFF=1` (50 CLI cases vs the Rust `qmd` binary) and
-  `QMD_PARITY_REAL=1` (add/embed/status/vsearch/search/deep/query/embed
-  --force with the cached models). Documented divergences are listed in the
-  README Phase 4 section (SQL error detail, snapshot size, float last digit,
-  MCP parse detail, glob order, rerank score path, vsearch tiny numeric
-  difference, no embed progress bar).
+- **Tests**: Phase 4 landed with 407 tests; Phase 5 expands the suite (see
+  the Phase 5 status below).
 
-Remaining phase: parity audit against the Rust binary (Phase 5), resolving
-the documented divergences and expanding differential coverage to MCP and
-model downloads.
+## Phase 5 implementation status
+
+The parity audit and verification hardening are complete:
+
+- **Parity fixes**: clap-compatible parser edge cases (duplicate flags,
+  combined short flags, inline `=` values, dash values, `--help=`/`--version=`,
+  dynamic usage for supplied options), gitignore-aware collection scanning
+  (`.gitignore`, `.ignore`, nested ignores, negation, `.git/info/exclude`),
+  ingest deactivation-guard warning parity, strict serde_json-compatible MCP
+  request parsing (`src/cli/json_strict.blood`), MCP HTTP routing/404/405/
+  Allow/415/400/trailing-JSON parity, malformed/empty FTS query errors in MCP
+  tools, and missing-embedding model errors for HTTP `qmd_query`/`qmd_vsearch`.
+- **Verification hardening**: two new `pkg/verify` models with conformance
+  SUTs, broken SUTs, `verify.breaks` mutant checks, and honest `Survives`
+  checks: `src/verify/cli_model.blood` (12 CLI fixtures, 9 mutants, 15 tests)
+  and `src/verify/mcp_model.blood` (20 MCP fixtures, 14 mutants, 21 tests).
+  The existing chunk/store/search/generate models remain green; their
+  `verify.breaks` planted-bug checks and conformance SUTs were audited.
+- **Differential and real-model coverage**: `QMD_DIFF=1` now runs three tests
+  (105 CLI cases, MCP stdio corpus, MCP HTTP probe); `QMD_PARITY_REAL=1`
+  checks Blood and Rust agree on add/embed/status/search/vsearch files/query
+  files/deep files with the cached models. Remaining divergences are listed in
+  the README Phase 5 section (SQL error detail, snapshot size, float last
+  digit, empty HTTP 404/405 content-type header, tiny embedding/rerank score
+  differences, glob order, pull error text, global git excludes).
+- **Docs**: README rewritten for final status, module map, verification
+  models, parity results and known divergences.
 
 ## 1. What `pkg/gguf` gives us
 

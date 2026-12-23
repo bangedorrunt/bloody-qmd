@@ -1,0 +1,108 @@
+namespace qmd.verify.cli_model
+
+test "cli model: exhaustive exploration and conformance over real parser" {
+    let model = CliModel { bug: 0 }
+    let sp = verify.spec<CliModel, CliState, CliAct>(model)
+    let found = sp.try_explore(.{ name: "cli_model", deadlock: false })
+    if found.verdict is verify.Proof.Proved { stats: verify.ProofStats.Graph { states, edges, .. } } {
+        assert states == 13u64 && edges == 24u64
+    } else {
+        assert false
+    }
+    let sut = new_sut()
+    let proof = sp.try_conform(found.space, mut sut, .{ name: "cli_model" })
+    if proof is verify.Proof.Proved { .. } {
+        assert true
+    } else {
+        assert false
+    }
+}
+
+priv fn check_mutant(bug: u8, name: str) needs { std.test.Asserts } {
+    let mutant = verify.spec<CliModel, CliState, CliAct>(CliModel { bug })
+    let proof = mutant.try_explore(.{ name: name.clone() }).verdict
+    let verdict = verify.breaks(name.clone(), proof, op: .Some("parse-class-ok"), kind: .Some(verify.FailureKind.Custom("wrong-class")))
+    verdict.assert_caught()
+}
+
+test "cli model: planted duplicate-flag bug is caught" {
+    check_mutant(1u8, "cli_model_mutant_duplicate")
+}
+
+test "cli model: planted missing-value bug is caught" {
+    check_mutant(2u8, "cli_model_mutant_missing_value")
+}
+
+test "cli model: planted help-precedence bug is caught" {
+    check_mutant(3u8, "cli_model_mutant_help_precedence")
+}
+
+test "cli model: planted unknown-subcommand bug is caught" {
+    check_mutant(4u8, "cli_model_mutant_unknown_subcommand")
+}
+
+test "cli model: planted missing-positional bug is caught" {
+    check_mutant(5u8, "cli_model_mutant_missing_positional")
+}
+
+test "cli model: planted double-dash bug is caught" {
+    check_mutant(6u8, "cli_model_mutant_double_dash")
+}
+
+test "cli model: planted version-ignored bug is caught" {
+    check_mutant(7u8, "cli_model_mutant_version")
+}
+
+test "cli model: planted short-inline-value bug is caught" {
+    check_mutant(8u8, "cli_model_mutant_short_inline")
+}
+
+test "cli model: planted index-override bug is caught" {
+    check_mutant(9u8, "cli_model_mutant_index_override")
+}
+
+test "cli model: honest proof survives the mutation gate" {
+    let honest = verify.spec<CliModel, CliState, CliAct>(CliModel { bug: 0 })
+    let proof = honest.try_explore(.{ name: "cli_model_honest" }).verdict
+    let verdict = verify.breaks("honest", proof, .{})
+    match verdict {
+        .Survived { .. } => assert true,
+        _ => assert false,
+    }
+}
+
+test "cli model: conformance catches a broken SUT that accepts duplicate flags" {
+    let sp = verify.spec<CliModel, CliState, CliAct>(CliModel { bug: 0 })
+    let found = sp.try_explore(.{ name: "cli_model_sut_duplicate" })
+    let broken = BrokenCliSut { state: CliState { phase: 0, fixture: 0, outcome: 0 }, bug: 1u8 }
+    let proof = sp.try_conform(found.space, mut broken, .{ name: "cli_model_sut_duplicate" })
+    let verdict = verify.breaks("sut-duplicate", proof, op: .Some("parse"), kind: .Some(verify.FailureKind.ConformDrift))
+    verdict.assert_caught()
+}
+
+test "cli model: conformance catches a broken SUT with wrong help precedence" {
+    let sp = verify.spec<CliModel, CliState, CliAct>(CliModel { bug: 0 })
+    let found = sp.try_explore(.{ name: "cli_model_sut_help" })
+    let broken = BrokenCliSut { state: CliState { phase: 0, fixture: 0, outcome: 0 }, bug: 3u8 }
+    let proof = sp.try_conform(found.space, mut broken, .{ name: "cli_model_sut_help" })
+    let verdict = verify.breaks("sut-help", proof, op: .Some("parse"), kind: .Some(verify.FailureKind.ConformDrift))
+    verdict.assert_caught()
+}
+
+test "cli model: conformance catches a broken SUT that misreads --" {
+    let sp = verify.spec<CliModel, CliState, CliAct>(CliModel { bug: 0 })
+    let found = sp.try_explore(.{ name: "cli_model_sut_dashdash" })
+    let broken = BrokenCliSut { state: CliState { phase: 0, fixture: 0, outcome: 0 }, bug: 6u8 }
+    let proof = sp.try_conform(found.space, mut broken, .{ name: "cli_model_sut_dashdash" })
+    let verdict = verify.breaks("sut-dashdash", proof, op: .Some("parse"), kind: .Some(verify.FailureKind.ConformDrift))
+    verdict.assert_caught()
+}
+
+test "cli model: conformance catches a broken SUT that keeps '=' in short values" {
+    let sp = verify.spec<CliModel, CliState, CliAct>(CliModel { bug: 0 })
+    let found = sp.try_explore(.{ name: "cli_model_sut_short" })
+    let broken = BrokenCliSut { state: CliState { phase: 0, fixture: 0, outcome: 0 }, bug: 8u8 }
+    let proof = sp.try_conform(found.space, mut broken, .{ name: "cli_model_sut_short" })
+    let verdict = verify.breaks("sut-short", proof, op: .Some("parse"), kind: .Some(verify.FailureKind.ConformDrift))
+    verdict.assert_caught()
+}

@@ -1875,8 +1875,127 @@ priv fn glob_matches_path(pattern: str, rel: str) -> bool {
     false
 }
 
+priv fn read_ignore_text(path: str) -> Option<str> needs { std.sys.Fs } {
+    try { .Some(std.sys.Fs.read_text(path)?) } catch { std.sys.IoError { .. } => .None, std.Malformed { .. } => .None }
+}
+
+priv fn find_git_root(root: str) -> Option<str> needs { std.sys.Fs } {
+    let clean: str = if root.len() > 1u64 && root.ends_with("/") {
+        root[0..root.len() - 1u64].clone()
+    } else {
+        root.clone()
+    }
+    let cur: str = clean.clone()
+    let guard: u64 = 0u64
+    while guard < 128u64 {
+        let dotgit: str = "${cur}/.git"
+        let exists: bool = try { std.sys.Fs.exists(dotgit)? } catch { std.sys.IoError { .. } => false }
+        if exists {
+            return .Some(cur.clone())
+        }
+        let parent: str = parent_dir(cur) ?? ""
+        if parent.len() == 0u64 || parent == cur {
+            break
+        }
+        cur = parent
+    }
+    .None
+}
+
+priv fn load_ignore_sources(root: str, entries: Vec<std.fs_ops.WalkEntry>) -> Vec<(str, Vec<qmd.gitignore.Rule>)> needs { std.sys.Fs } {
+    let root_clean: str = if root.len() > 1u64 && root.ends_with("/") {
+        root[0..root.len() - 1u64].clone()
+    } else {
+        root.clone()
+    }
+    let dirs: Vec<str> = [root_clean.clone()]
+    for e in entries {
+        if e.is_dir && !dirs.contains(e.path.clone()) {
+            dirs.push(e.path.clone())
+        }
+    }
+    let git_root: Option<str> = find_git_root(root_clean)
+    match git_root {
+        .Some(gr) => {
+            let cur: str = root_clean.clone()
+            let guard: u64 = 0u64
+            while guard < 128u64 && cur.len() > gr.len() {
+                let parent: str = parent_dir(cur) ?? ""
+                if parent.len() == 0u64 || parent == cur {
+                    break
+                }
+                if !dirs.contains(parent.clone()) {
+                    dirs.push(parent.clone())
+                }
+                cur = parent
+            }
+        },
+        .None => (),
+    }
+    let sources: Vec<(str, Vec<qmd.gitignore.Rule>)> = []
+    for dir in dirs {
+        let rules: Vec<qmd.gitignore.Rule> = []
+        match git_root {
+            .Some(gr) => {
+                if gr == dir {
+                    match read_ignore_text("${dir}/.git/info/exclude") {
+                        .Some(ex) => {
+                            for r in qmd.gitignore.parse_rules(ex) {
+                                rules.push(r.clone())
+                            }
+                        },
+                        .None => (),
+                    }
+                }
+            },
+            .None => (),
+        }
+        match read_ignore_text("${dir}/.gitignore") {
+            .Some(git_text) => {
+                for r in qmd.gitignore.parse_rules(git_text) {
+                    rules.push(r.clone())
+                }
+            },
+            .None => (),
+        }
+        match read_ignore_text("${dir}/.ignore") {
+            .Some(ign_text) => {
+                for r in qmd.gitignore.parse_rules(ign_text) {
+                    rules.push(r.clone())
+                }
+            },
+            .None => (),
+        }
+        if rules.len() > 0u64 {
+            sources.push((dir.clone(), rules))
+        }
+    }
+    sources.sort_by({ (a: (str, Vec<qmd.gitignore.Rule>), b: (str, Vec<qmd.gitignore.Rule>)) -> Ordering => {
+        if a.0.len < b.0.len { .Less } else if a.0.len > b.0.len { .Greater } else { .Equal }
+    } })
+    sources
+}
+
+priv fn ignores_path(abs: str, sources: Vec<(str, Vec<qmd.gitignore.Rule>)>) -> bool {
+    let ignored: bool = false
+    for i in 0..sources.len() {
+        let dir: str = sources[i].0.clone()
+        let rules: Vec<qmd.gitignore.Rule> = sources[i].1.clone()
+        let prefix: str = if dir == "/" { "/" } else { "${dir}/" }
+        if abs.starts_with(prefix) {
+            let rel: str = abs[prefix.len()..].clone()
+            match qmd.gitignore.rules_ignore(rules, rel) {
+                .Some(ig) => ignored = ig,
+                .None => (),
+            }
+        }
+    }
+    ignored
+}
+
 pub fn Store.scan_directory(root: str, glob_pattern: str) -> Vec<ScannedFile> needs { std.sys.Fs } fails { qmd.error.Error } {
     let entries: Vec<std.fs_ops.WalkEntry> = try { std.fs_ops.walk_dir(root)? } catch { std.sys.IoError { .. } => fail qmd.error.Error.Io("failed to scan ${root}") }
+    let sources: Vec<(str, Vec<qmd.gitignore.Rule>)> = load_ignore_sources(root, entries.clone())
     let out: Vec<ScannedFile> = []
     for e in entries {
         if e.is_dir {
@@ -1894,6 +2013,9 @@ pub fn Store.scan_directory(root: str, glob_pattern: str) -> Vec<ScannedFile> ne
         let rel_owned: str = rel_view.to_owned()
         let rel: str = rel_owned.replace("\\", "/")
         if rel_has_excluded_dir(rel) {
+            continue
+        }
+        if ignores_path(abs, sources) {
             continue
         }
         if !glob_matches_path(glob_pattern, rel) {
@@ -1917,6 +2039,20 @@ pub fn Store.ingest_collection(
     glob_pattern: str,
     opts: IngestOptions,
 ) -> (u64, u64, u64) needs { std.sys.Clock, std.sys.Env, std.sys.Fs } fails { qmd.error.Error } {
+    let res: (u64, u64, u64, Option<str>) = Store.ingest_collection_note(mut store, collection, root, glob_pattern, opts)?
+    let (a, u, r, _note) = res
+    (a, u, r)
+}
+
+/// Ingest one collection and return the deactivation-guard warning (if any),
+/// matching the Rust `ingest_collection` stderr message.
+pub fn Store.ingest_collection_note(
+    mut store: Store,
+    collection: str,
+    root: str,
+    glob_pattern: str,
+    opts: IngestOptions,
+) -> (u64, u64, u64, Option<str>) needs { std.sys.Clock, std.sys.Env, std.sys.Fs } fails { qmd.error.Error } {
     let now: str = now_rfc3339()
     let scanned: Vec<ScannedFile> = Store.scan_directory(root, glob_pattern)?
     let active_paths: Vec<str> = Store.get_active_document_paths(mut store, collection)?
@@ -1975,6 +2111,16 @@ pub fn Store.ingest_collection(
     }
     let would_remove: u64 = to_deactivate.len()
     let skip: bool = qmd.store_state.deactivation_skip(pre_active, scanned_paths.len(), would_remove, opts.prune)
+    let guard_note: Option<str> = .None
+    if skip {
+        let cliff_base: u64 = pre_active / 4u64
+        let cliff: u64 = if cliff_base > 1u64 { cliff_base } else { 1u64 }
+        if scanned_paths.len() == 0u64 && pre_active > 0u64 {
+            guard_note = .Some("collection '${collection}': scan returned 0 files, skipping deactivation of ${pre_active} docs (use --prune to force)")
+        } else if would_remove > cliff {
+            guard_note = .Some("collection '${collection}': would remove ${would_remove}/${pre_active} (>25%), skipping; use --prune to force")
+        }
+    }
     let removed: u64 = 0
     if !skip {
         for p in to_deactivate {
@@ -1983,7 +2129,7 @@ pub fn Store.ingest_collection(
         }
     }
     let _ = Store.refresh_contexts(mut store)?
-    (added, updated, removed)
+    (added, updated, removed, guard_note)
 }
 
 pub fn Store.drift_needs_reindex(active: u64, disk: u64) -> bool {
