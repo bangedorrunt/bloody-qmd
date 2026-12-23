@@ -113,6 +113,16 @@ pub fn is_eog_text(text: str) -> bool {
         || text == "<|tool_response>" || text == "<｜end▁of▁sentence｜>" || text == "[e~["
 }
 
+/// Whether `id` is an end-of-generation token (llama.cpp `is_eog`: the
+/// special EOG text list, which includes Qwen3's `<|im_end|>` and
+/// `<|endoftext|>`).
+pub fn is_eog(v: Vocab, id: u64) -> bool {
+    if id >= v.tokens.len() {
+        return false
+    }
+    is_eog_text(v.tokens[id])
+}
+
 /// Token attribute flags for `id`.
 pub fn token_attr(v: Vocab, id: u64) -> u32 {
     if id >= v.attrs.len() {

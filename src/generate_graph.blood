@@ -1,0 +1,736 @@
+namespace qmd.generate_graph
+
+// Pure-Blood Qwen3 generation graph, KV cache, and decode loop, ported from
+// llama.cpp `src/models/qwen3.cpp` and qmd `src/generate.rs`. The graph runs
+// on the Phase 3a kernels (`qmd.compute`, `qmd.compute_par`, `qmd.dequant`,
+// `qmd.tokenizer`) and reuses `qmd.embed_graph`'s tensor spans, RoPE table,
+// RMSNorm, and quantized matmul helpers.
+//
+// Forward pass (matches llama.cpp's `qwen3` graph):
+// 1. token embedding lookup (no scaling);
+// 2. per layer: RMSNorm `attn_norm` -> QKV (GQA 2:1, head dim 128) -> per-head
+//    Q/K RMSNorm `attn_q_norm`/`attn_k_norm` -> NEOX RoPE (base 1e6) -> causal
+//    GQA attention over the KV cache (scale 1/sqrt(head_dim)) -> `attn_output`
+//    -> residual -> RMSNorm `ffn_norm` -> SwiGLU (`silu(ffn_gate) * ffn_up`
+//    -> `ffn_down`) -> residual;
+// 3. final RMSNorm `output_norm`, `output.weight` (or `token_embd.weight`
+//    when `output.weight` is absent) -> logits.
+//
+// Generation: prefill the prompt into the KV cache, then sample one token per
+// step (`qmd.sampler`), stop on EOG (`qmd.tokenizer.is_eog`), detokenize each
+// piece with `token_to_piece(special=true)` (lossy UTF-8 per piece, matching
+// qmd), and stop at the context limit.
+
+/// Default context window used by qmd's generation engine (`n_ctx = 4096`).
+pub const DEFAULT_N_CTX: u64 = 4096u64
+
+/// Architecture dimensions read from the GGUF metadata.
+@derive(Eq, Show)
+pub struct Qwen3Config {
+    pub block_count: u64
+    pub embd: u64
+    pub ffn: u64
+    pub n_heads: u64
+    pub n_kv_heads: u64
+    pub head_dim: u64
+    pub context_length: u64
+    pub rope_base: f32
+    pub rms_eps: f32
+    pub vocab_size: u64
+}
+
+/// Per-layer tensor spans (quantized matrices) and dequantized norm weights.
+pub struct Qwen3LayerSpans {
+    pub attn_norm: Vec<f32>
+    pub attn_q: qmd.embed_graph.TensorSpan
+    pub attn_k: qmd.embed_graph.TensorSpan
+    pub attn_v: qmd.embed_graph.TensorSpan
+    pub attn_output: qmd.embed_graph.TensorSpan
+    pub attn_q_norm: Vec<f32>
+    pub attn_k_norm: Vec<f32>
+    pub ffn_norm: Vec<f32>
+    pub ffn_gate: qmd.embed_graph.TensorSpan
+    pub ffn_up: qmd.embed_graph.TensorSpan
+    pub ffn_down: qmd.embed_graph.TensorSpan
+}
+
+/// Loaded Qwen3 model: GGUF file, tokenizer, config, and tensor spans.
+pub struct Qwen3Model {
+    pub path: str
+    pub file: qmd.gguf_loader.ModelFile
+    pub vocab: qmd.tokenizer.Vocab
+    pub cfg: Qwen3Config
+    pub max_tokens: u64
+    pub token_embd: qmd.embed_graph.TensorSpan
+    pub output_norm: Vec<f32>
+    pub output: Option<qmd.embed_graph.TensorSpan>
+    pub layers: Vec<Qwen3LayerSpans>
+}
+
+/// KV cache for one sequence: `[layer][pos][kv_head][head_dim]` in f32.
+pub struct KvCache {
+    pub n_layers: u64
+    pub n_kv_heads: u64
+    pub head_dim: u64
+    pub capacity: u64
+    pub len: u64
+    pub k: Vec<f32>
+    pub v: Vec<f32>
+}
+
+/// Result of one generation run.
+pub struct GenResult {
+    pub tokens: Vec<u64>
+    pub text: str
+    pub prompt_len: u64
+    pub stopped_eog: bool
+    pub steps: u64
+}
+
+priv fn span_of(header: qmd.gguf_loader.Header, name: str) -> Option<qmd.embed_graph.TensorSpan> {
+    let .Some(t) = qmd.gguf_loader.find_tensor(header, name) else { return .None }
+    .Some(qmd.embed_graph.TensorSpan {
+        offset: header.info.data_offset + t.offset,
+        len: t.byte_len,
+        ggml_type: t.ggml_type,
+        n_dims: t.n_dims,
+        dims: t.dims,
+    })
+}
+
+priv fn require_span(header: qmd.gguf_loader.Header, name: str) -> qmd.embed_graph.TensorSpan fails { qmd.error.Error } {
+    match span_of(header, name) {
+        .Some(s) => s,
+        .None => fail qmd.error.Error.Model("missing tensor: ${name}"),
+    }
+}
+
+priv fn load_f32_tensor(all: [u8], span: qmd.embed_graph.TensorSpan, name: str) -> Vec<f32> fails { qmd.error.Error } {
+    let n: u64 = span.dims[0]
+    if n == 0u64 || span.offset + span.len > all.len() {
+        fail qmd.error.Error.Model("invalid tensor span: ${name}")
+    }
+    let out: Vec<f32> = qmd.embed_graph.zeros_f32(n)
+    let dst: [f32] = out.slice_mut(0u64, n)
+    let bytes: [u8] = all[span.offset..span.offset + span.len]
+    if !qmd.dequant.dequant_row(span.ggml_type, bytes, n, mut dst) {
+        fail qmd.error.Error.Model("failed to dequantize tensor: ${name}")
+    }
+    out
+}
+
+/// Default context limit for a model context length (`min(ctx, 4096)`).
+pub fn default_n_ctx(context_length: u64) -> u64 {
+    if context_length > 0u64 {
+        std.num.min(context_length, DEFAULT_N_CTX)
+    } else {
+        DEFAULT_N_CTX
+    }
+}
+
+/// Resolve the context limit from `QMD_MAX_TOKENS` (if parseable) or the
+/// default, clamped to the model context length.
+pub fn resolve_n_ctx(context_length: u64, override: Option<str>) -> u64 {
+    match override {
+        .Some(s) => {
+            let parsed: u64 = try { std.text.parse_u64(s.trim())? } catch {
+                std.Overflow { .. } => 0u64
+                std.Malformed { .. } => 0u64
+            }
+            if parsed > 0u64 {
+                if context_length > 0u64 {
+                    std.num.min(parsed, context_length)
+                } else {
+                    parsed
+                }
+            } else {
+                default_n_ctx(context_length)
+            }
+        },
+        .None => default_n_ctx(context_length),
+    }
+}
+
+/// Load a Qwen3 GGUF model from `path`.
+pub fn load_qwen3_with(path: str) -> Qwen3Model needs { std.sys.Fs } fails { qmd.error.Error } {
+    let file: qmd.gguf_loader.ModelFile = qmd.gguf_loader.load_with(path)?
+    let arch: str = file.header.meta.arch.clone()
+    if arch != "qwen3" {
+        fail qmd.error.Error.Model("unsupported architecture: ${arch}")
+    }
+    let vocab: qmd.tokenizer.Vocab = qmd.tokenizer.load_vocab(file.data, file.header.info)?
+    let embd: u64 = file.header.meta.embedding_length
+    let heads: u64 = file.header.meta.head_count
+    let heads_kv: u64 = file.header.meta.head_count_kv
+    let head_dim: u64 = if file.header.meta.key_length > 0u64 {
+        file.header.meta.key_length
+    } else if heads > 0u64 {
+        embd / heads
+    } else {
+        0u64
+    }
+    let token_embd: qmd.embed_graph.TensorSpan = require_span(file.header, "token_embd.weight")?
+    let vocab_size: u64 = if token_embd.n_dims >= 2u32 { token_embd.dims[1] } else { 0u64 }
+    let cfg: Qwen3Config = Qwen3Config {
+        block_count: file.header.meta.block_count,
+        embd,
+        ffn: file.header.meta.feed_forward_length,
+        n_heads: heads,
+        n_kv_heads: heads_kv,
+        head_dim,
+        context_length: file.header.meta.context_length,
+        rope_base: file.header.meta.rope_freq_base,
+        rms_eps: file.header.meta.rms_epsilon,
+        vocab_size,
+    }
+    if cfg.block_count == 0u64 || cfg.embd == 0u64 || cfg.ffn == 0u64 || cfg.n_heads == 0u64
+        || cfg.n_kv_heads == 0u64 || cfg.head_dim == 0u64 || cfg.vocab_size == 0u64
+        || cfg.n_heads % cfg.n_kv_heads != 0u64 || cfg.n_heads * cfg.head_dim != cfg.embd {
+        fail qmd.error.Error.Model("invalid qwen3 dimensions")
+    }
+    let all: [u8] = file.data.view_of()
+    let output_norm_span: qmd.embed_graph.TensorSpan = require_span(file.header, "output_norm.weight")?
+    let output: Option<qmd.embed_graph.TensorSpan> = span_of(file.header, "output.weight")
+    let layers: Vec<Qwen3LayerSpans> = Vec.with_capacity(cfg.block_count)
+    for il in 0..cfg.block_count {
+        let p: str = "blk.${il}."
+        let attn_norm_span: qmd.embed_graph.TensorSpan = require_span(file.header, "${p}attn_norm.weight")?
+        let attn_q_norm_span: qmd.embed_graph.TensorSpan = require_span(file.header, "${p}attn_q_norm.weight")?
+        let attn_k_norm_span: qmd.embed_graph.TensorSpan = require_span(file.header, "${p}attn_k_norm.weight")?
+        let ffn_norm_span: qmd.embed_graph.TensorSpan = require_span(file.header, "${p}ffn_norm.weight")?
+        layers.push(Qwen3LayerSpans {
+            attn_norm: load_f32_tensor(all, attn_norm_span, "${p}attn_norm.weight")?,
+            attn_q: require_span(file.header, "${p}attn_q.weight")?,
+            attn_k: require_span(file.header, "${p}attn_k.weight")?,
+            attn_v: require_span(file.header, "${p}attn_v.weight")?,
+            attn_output: require_span(file.header, "${p}attn_output.weight")?,
+            attn_q_norm: load_f32_tensor(all, attn_q_norm_span, "${p}attn_q_norm.weight")?,
+            attn_k_norm: load_f32_tensor(all, attn_k_norm_span, "${p}attn_k_norm.weight")?,
+            ffn_norm: load_f32_tensor(all, ffn_norm_span, "${p}ffn_norm.weight")?,
+            ffn_gate: require_span(file.header, "${p}ffn_gate.weight")?,
+            ffn_up: require_span(file.header, "${p}ffn_up.weight")?,
+            ffn_down: require_span(file.header, "${p}ffn_down.weight")?,
+        })
+    }
+    let max_tokens: u64 = default_n_ctx(cfg.context_length)
+    Qwen3Model {
+        path: path.clone(),
+        file,
+        vocab,
+        cfg,
+        max_tokens,
+        token_embd,
+        output_norm: load_f32_tensor(all, output_norm_span, "output_norm.weight")?,
+        output,
+        layers,
+    }
+}
+
+/// Allocate a zero-filled KV cache with `capacity` positions.
+pub fn kv_cache_new(n_layers: u64, n_kv_heads: u64, head_dim: u64, capacity: u64) -> KvCache {
+    let total: u64 = n_layers * capacity * n_kv_heads * head_dim
+    KvCache {
+        n_layers,
+        n_kv_heads,
+        head_dim,
+        capacity,
+        len: 0u64,
+        k: qmd.embed_graph.zeros_f32(total),
+        v: qmd.embed_graph.zeros_f32(total),
+    }
+}
+
+priv fn kv_offset(cache: KvCache, layer: u64, pos: u64) -> u64 {
+    ((layer * cache.capacity + pos) * cache.n_kv_heads) * cache.head_dim
+}
+
+/// Append one position's K/V rows (`[n_kv_heads, head_dim]`) to the cache.
+pub fn kv_cache_append(
+    mut cache: KvCache,
+    layer: u64,
+    pos: u64,
+    k_row: [f32],
+    v_row: [f32],
+) -> bool {
+    let row_len: u64 = cache.n_kv_heads * cache.head_dim
+    if layer >= cache.n_layers || pos >= cache.capacity || k_row.len() < row_len || v_row.len() < row_len {
+        return false
+    }
+    let off: u64 = kv_offset(cache, layer, pos)
+    for i in 0..row_len {
+        cache.k[off + i] = k_row[i]
+        cache.v[off + i] = v_row[i]
+    }
+    true
+}
+
+/// Read one position's K row from the cache.
+pub fn kv_cache_read_k(cache: KvCache, layer: u64, pos: u64, mut out: [f32]) -> bool {
+    let row_len: u64 = cache.n_kv_heads * cache.head_dim
+    if layer >= cache.n_layers || pos >= cache.capacity || out.len() < row_len {
+        return false
+    }
+    let off: u64 = kv_offset(cache, layer, pos)
+    for i in 0..row_len {
+        out[i] = cache.k[off + i]
+    }
+    true
+}
+
+/// Read one position's V row from the cache.
+pub fn kv_cache_read_v(cache: KvCache, layer: u64, pos: u64, mut out: [f32]) -> bool {
+    let row_len: u64 = cache.n_kv_heads * cache.head_dim
+    if layer >= cache.n_layers || pos >= cache.capacity || out.len() < row_len {
+        return false
+    }
+    let off: u64 = kv_offset(cache, layer, pos)
+    for i in 0..row_len {
+        out[i] = cache.v[off + i]
+    }
+    true
+}
+
+/// Apply a precomputed NEOX RoPE table row `pos` to one token's
+/// `[n_heads, head_dim]` vector.
+pub fn apply_rope_table_at(
+    mut x: [f32],
+    pos: u64,
+    n_heads: u64,
+    head_dim: u64,
+    table: qmd.embed_graph.RopeTable,
+) -> bool {
+    if head_dim == 0u64 || head_dim % 2u64 != 0u64 || table.half != head_dim / 2u64 {
+        return false
+    }
+    if pos >= table.seq_len || x.len() < n_heads * head_dim {
+        return false
+    }
+    let toff: u64 = pos * table.half
+    for h in 0..n_heads {
+        let off: u64 = h * head_dim
+        for i in 0..table.half {
+            let c: f32 = table.cos[toff + i]
+            let s: f32 = table.sin[toff + i]
+            let x0: f32 = x[off + i]
+            let x1: f32 = x[off + i + table.half]
+            x[off + i] = x0 * c - x1 * s
+            x[off + i + table.half] = x0 * s + x1 * c
+        }
+    }
+    true
+}
+
+/// Apply per-head RMSNorm to `[n_heads, head_dim]` in place.
+pub fn rms_norm_heads(mut x: [f32], n_heads: u64, head_dim: u64, weight: [f32], eps: f32) -> bool {
+    if head_dim == 0u64 || x.len() < n_heads * head_dim || weight.len() < head_dim {
+        return false
+    }
+    for h in 0..n_heads {
+        let off: u64 = h * head_dim
+        let sum_sq: f32 = 0.0f32
+        for i in 0..head_dim {
+            sum_sq += x[off + i] * x[off + i]
+        }
+        let scale: f32 = 1.0f32 / std.f32.sqrt(sum_sq / head_dim.to_f32() + eps)
+        for i in 0..head_dim {
+            x[off + i] = x[off + i] * scale * weight[i]
+        }
+    }
+    true
+}
+
+/// Causal GQA attention for one query token at `pos` over the KV cache.
+pub fn attention_decode(
+    cache: KvCache,
+    layer: u64,
+    n_heads: u64,
+    q: [f32],
+    pos: u64,
+    mut out: [f32],
+) -> bool {
+    let head_dim: u64 = cache.head_dim
+    let n_kv_heads: u64 = cache.n_kv_heads
+    if n_heads == 0u64 || n_kv_heads == 0u64 || head_dim == 0u64 || n_heads % n_kv_heads != 0u64 {
+        return false
+    }
+    if layer >= cache.n_layers || pos >= cache.capacity || q.len() < n_heads * head_dim || out.len() < n_heads * head_dim {
+        return false
+    }
+    let group: u64 = n_heads / n_kv_heads
+    let scale: f32 = 1.0f32 / std.f32.sqrt(head_dim.to_f32())
+    let scores: Vec<f32> = qmd.embed_graph.zeros_f32(pos + 1u64)
+    for h in 0..n_heads {
+        let kv_h: u64 = h / group
+        let q_off: u64 = h * head_dim
+        let qv: [f32] = q[q_off..q_off + head_dim]
+        let max_s: f32 = -std.f32.INFINITY
+        for j in 0..=pos {
+            let k_off: u64 = kv_offset(cache, layer, j) + kv_h * head_dim
+            let kv: [f32] = cache.k[k_off..k_off + head_dim]
+            let s: f32 = qmd.compute.dot_f32(qv, kv) * scale
+            scores[j] = s
+            if s > max_s {
+                max_s = s
+            }
+        }
+        let sum: f32 = 0.0f32
+        for j in 0..=pos {
+            let e: f32 = std.f32.exp(scores[j] - max_s)
+            scores[j] = e
+            sum += e
+        }
+        for d in 0..head_dim {
+            out[q_off + d] = 0.0f32
+        }
+        if sum <= 0.0f32 {
+            continue
+        }
+        for j in 0..=pos {
+            let w: f32 = scores[j] / sum
+            if w == 0.0f32 {
+                continue
+            }
+            let v_off: u64 = kv_offset(cache, layer, j) + kv_h * head_dim
+            for d in 0..head_dim {
+                out[q_off + d] += w * cache.v[v_off + d]
+            }
+        }
+    }
+    true
+}
+
+priv fn matvec_impl(
+    ggml_type: u32,
+    w_bytes: [u8],
+    in_dim: u64,
+    out_dim: u64,
+    x: [f32],
+    mut out: [f32],
+    par: bool,
+) -> bool needs { std.tasks.Tasks } {
+    if par {
+        qmd.compute_par.matvec_quant_par(ggml_type, w_bytes, in_dim, out_dim, x, mut out)
+    } else {
+        qmd.compute.matvec_quant(ggml_type, w_bytes, in_dim, out_dim, x, mut out)
+    }
+}
+
+/// Compute logits from the final hidden state: `output_norm` RMSNorm then
+/// `output.weight` (or `token_embd.weight` when absent).
+pub fn compute_logits_impl(
+    model: Qwen3Model,
+    hidden: [f32],
+    mut logits: [f32],
+    par: bool,
+) -> bool needs { std.tasks.Tasks } {
+    let embd: u64 = model.cfg.embd
+    let vocab: u64 = model.cfg.vocab_size
+    if hidden.len() < embd || logits.len() < vocab {
+        return false
+    }
+    let normed: Vec<f32> = qmd.embed_graph.zeros_f32(embd)
+    {
+        let nd: [f32] = normed.slice_mut(0u64, embd)
+        if !qmd.compute.rms_norm(hidden, model.output_norm, model.cfg.rms_eps, mut nd) {
+            return false
+        }
+    }
+    let span: qmd.embed_graph.TensorSpan = match model.output {
+        .Some(s) => s,
+        .None => model.token_embd,
+    }
+    let all: [u8] = model.file.data.view_of()
+    let w: [u8] = all[span.offset..span.offset + span.len]
+    matvec_impl(span.ggml_type, w, embd, vocab, normed, mut logits, par)
+}
+
+/// Run one token at position `pos` through the graph, appending its K/V to
+/// the cache and writing the final hidden state to `hidden_out`.
+pub fn forward_token_hidden_impl(
+    model: Qwen3Model,
+    mut cache: KvCache,
+    token_id: u64,
+    pos: u64,
+    rope: qmd.embed_graph.RopeTable,
+    par: bool,
+    mut hidden_out: [f32],
+) -> bool needs { std.tasks.Tasks } {
+    let cfg: Qwen3Config = model.cfg
+    let embd: u64 = cfg.embd
+    let ffn: u64 = cfg.ffn
+    let n_heads: u64 = cfg.n_heads
+    let n_kv_heads: u64 = cfg.n_kv_heads
+    let head_dim: u64 = cfg.head_dim
+    let eps: f32 = cfg.rms_eps
+    let q_dim: u64 = n_heads * head_dim
+    let kv_dim: u64 = n_kv_heads * head_dim
+    if pos >= cache.capacity || cache.n_layers != cfg.block_count || cache.n_kv_heads != n_kv_heads
+        || cache.head_dim != head_dim || hidden_out.len() < embd {
+        return false
+    }
+    let all: [u8] = model.file.data.view_of()
+    let hidden: Vec<f32> = qmd.embed_graph.zeros_f32(embd)
+    {
+        let hd: [f32] = hidden.slice_mut(0u64, embd)
+        if !qmd.rerank_graph.lookup_row(all, model.token_embd, token_id, embd, mut hd) {
+            return false
+        }
+    }
+    let normed: Vec<f32> = qmd.embed_graph.zeros_f32(embd)
+    let q: Vec<f32> = qmd.embed_graph.zeros_f32(q_dim)
+    let k: Vec<f32> = qmd.embed_graph.zeros_f32(kv_dim)
+    let v: Vec<f32> = qmd.embed_graph.zeros_f32(kv_dim)
+    let attn_out: Vec<f32> = qmd.embed_graph.zeros_f32(q_dim)
+    let proj: Vec<f32> = qmd.embed_graph.zeros_f32(embd)
+    let gate: Vec<f32> = qmd.embed_graph.zeros_f32(ffn)
+    let up: Vec<f32> = qmd.embed_graph.zeros_f32(ffn)
+    let ffn_out: Vec<f32> = qmd.embed_graph.zeros_f32(embd)
+    for il in 0..cfg.block_count {
+        let layer = model.layers[il]
+        {
+            let nd: [f32] = normed.slice_mut(0u64, embd)
+            if !qmd.compute.rms_norm(hidden, layer.attn_norm, eps, mut nd) {
+                return false
+            }
+        }
+        {
+            let qd: [f32] = q.slice_mut(0u64, q_dim)
+            let w: [u8] = all[layer.attn_q.offset..layer.attn_q.offset + layer.attn_q.len]
+            if !matvec_impl(layer.attn_q.ggml_type, w, embd, q_dim, normed, mut qd, par) {
+                return false
+            }
+        }
+        {
+            let kd: [f32] = k.slice_mut(0u64, kv_dim)
+            let w: [u8] = all[layer.attn_k.offset..layer.attn_k.offset + layer.attn_k.len]
+            if !matvec_impl(layer.attn_k.ggml_type, w, embd, kv_dim, normed, mut kd, par) {
+                return false
+            }
+        }
+        {
+            let vd: [f32] = v.slice_mut(0u64, kv_dim)
+            let w: [u8] = all[layer.attn_v.offset..layer.attn_v.offset + layer.attn_v.len]
+            if !matvec_impl(layer.attn_v.ggml_type, w, embd, kv_dim, normed, mut vd, par) {
+                return false
+            }
+        }
+        {
+            let qd: [f32] = q.slice_mut(0u64, q_dim)
+            if !rms_norm_heads(mut qd, n_heads, head_dim, layer.attn_q_norm, eps) {
+                return false
+            }
+        }
+        {
+            let kd: [f32] = k.slice_mut(0u64, kv_dim)
+            if !rms_norm_heads(mut kd, n_kv_heads, head_dim, layer.attn_k_norm, eps) {
+                return false
+            }
+        }
+        {
+            let qd: [f32] = q.slice_mut(0u64, q_dim)
+            if !apply_rope_table_at(mut qd, pos, n_heads, head_dim, rope) {
+                return false
+            }
+        }
+        {
+            let kd: [f32] = k.slice_mut(0u64, kv_dim)
+            if !apply_rope_table_at(mut kd, pos, n_kv_heads, head_dim, rope) {
+                return false
+            }
+        }
+        if !kv_cache_append(mut cache, il, pos, k, v) {
+            return false
+        }
+        {
+            let ad: [f32] = attn_out.slice_mut(0u64, q_dim)
+            if !attention_decode(cache, il, n_heads, q, pos, mut ad) {
+                return false
+            }
+        }
+        {
+            let pd: [f32] = proj.slice_mut(0u64, embd)
+            let w: [u8] = all[layer.attn_output.offset..layer.attn_output.offset + layer.attn_output.len]
+            if !matvec_impl(layer.attn_output.ggml_type, w, q_dim, embd, attn_out, mut pd, par) {
+                return false
+            }
+        }
+        for i in 0..embd {
+            hidden[i] = hidden[i] + proj[i]
+        }
+        {
+            let nd: [f32] = normed.slice_mut(0u64, embd)
+            if !qmd.compute.rms_norm(hidden, layer.ffn_norm, eps, mut nd) {
+                return false
+            }
+        }
+        {
+            let gd: [f32] = gate.slice_mut(0u64, ffn)
+            let w: [u8] = all[layer.ffn_gate.offset..layer.ffn_gate.offset + layer.ffn_gate.len]
+            if !matvec_impl(layer.ffn_gate.ggml_type, w, embd, ffn, normed, mut gd, par) {
+                return false
+            }
+        }
+        {
+            let ud: [f32] = up.slice_mut(0u64, ffn)
+            let w: [u8] = all[layer.ffn_up.offset..layer.ffn_up.offset + layer.ffn_up.len]
+            if !matvec_impl(layer.ffn_up.ggml_type, w, embd, ffn, normed, mut ud, par) {
+                return false
+            }
+        }
+        for i in 0..ffn {
+            gate[i] = qmd.compute.silu(gate[i]) * up[i]
+        }
+        {
+            let fd: [f32] = ffn_out.slice_mut(0u64, embd)
+            let w: [u8] = all[layer.ffn_down.offset..layer.ffn_down.offset + layer.ffn_down.len]
+            if !matvec_impl(layer.ffn_down.ggml_type, w, ffn, embd, gate, mut fd, par) {
+                return false
+            }
+        }
+        for i in 0..embd {
+            hidden[i] = hidden[i] + ffn_out[i]
+        }
+    }
+    for i in 0..embd {
+        hidden_out[i] = hidden[i]
+    }
+    if pos + 1u64 > cache.len {
+        cache.len = pos + 1u64
+    }
+    true
+}
+
+/// Run one token at `pos` and return the logits.
+pub fn forward_token_impl(
+    model: Qwen3Model,
+    mut cache: KvCache,
+    token_id: u64,
+    pos: u64,
+    rope: qmd.embed_graph.RopeTable,
+    par: bool,
+    mut logits: [f32],
+) -> bool needs { std.tasks.Tasks } {
+    let hidden: Vec<f32> = qmd.embed_graph.zeros_f32(model.cfg.embd)
+    {
+        let hd: [f32] = hidden.slice_mut(0u64, model.cfg.embd)
+        if !forward_token_hidden_impl(model, mut cache, token_id, pos, rope, par, mut hd) {
+            return false
+        }
+    }
+    compute_logits_impl(model, hidden, mut logits, par)
+}
+
+/// Run the decode loop over pre-tokenized prompt tokens. `n_ctx` is the
+/// context limit (positions); `max_tokens` caps generated tokens. Stops on
+/// EOG or when the context limit is reached.
+pub fn generate_tokens_impl(
+    model: Qwen3Model,
+    prompt_tokens: [u64],
+    max_tokens: u64,
+    n_ctx: u64,
+    cfg: qmd.sampler.SamplerConfig,
+    par: bool,
+) -> GenResult needs { std.tasks.Tasks } fails { qmd.error.Error } {
+    let prompt_len: u64 = prompt_tokens.len()
+    if prompt_len == 0u64 {
+        fail qmd.error.Error.Model("empty prompt token sequence")
+    }
+    let ctx_limit: u64 = if model.cfg.context_length > 0u64 {
+        std.num.min(n_ctx, model.cfg.context_length)
+    } else {
+        n_ctx
+    }
+    if prompt_len > ctx_limit {
+        fail qmd.error.Error.Model("prompt exceeds context length")
+    }
+    if max_tokens == 0u64 {
+        return GenResult { tokens: [], text: "", prompt_len, stopped_eog: false, steps: 0u64 }
+    }
+    let capacity: u64 = std.num.min(ctx_limit, prompt_len + max_tokens)
+    let mut_cache: KvCache = kv_cache_new(model.cfg.block_count, model.cfg.n_kv_heads, model.cfg.head_dim, capacity)
+    let rope: qmd.embed_graph.RopeTable = qmd.embed_graph.build_rope_table(model.cfg.rope_base, capacity, model.cfg.head_dim)
+    let rng: qmd.sampler.Mt19937 = qmd.sampler.mt19937_new(cfg.seed.to_u32())
+    let hidden: Vec<f32> = qmd.embed_graph.zeros_f32(model.cfg.embd)
+    for i in 0..prompt_len {
+        let hd: [f32] = hidden.slice_mut(0u64, model.cfg.embd)
+        if !forward_token_hidden_impl(model, mut mut_cache, prompt_tokens[i], i, rope, par, mut hd) {
+            fail qmd.error.Error.Model("prefill failed at position ${i}")
+        }
+    }
+    let logits: Vec<f32> = qmd.embed_graph.zeros_f32(model.cfg.vocab_size)
+    let out_tokens: Vec<u64> = []
+    let text: str = ""
+    let stopped_eog: bool = false
+    let steps: u64 = 0u64
+    let pos: u64 = prompt_len
+    for _step in 0..max_tokens {
+        if pos >= ctx_limit {
+            break
+        }
+        {
+            let ld: [f32] = logits.slice_mut(0u64, model.cfg.vocab_size)
+            if !compute_logits_impl(model, hidden, mut ld, par) {
+                fail qmd.error.Error.Model("logits computation failed")
+            }
+        }
+        let token: u64 = qmd.sampler.sample_token(logits, cfg, mut rng)
+        steps += 1u64
+        if qmd.tokenizer.is_eog(model.vocab, token) {
+            stopped_eog = true
+            break
+        }
+        out_tokens.push(token)
+        text.push(qmd.tokenizer.token_to_piece(model.vocab, token, true))
+        {
+            let hd: [f32] = hidden.slice_mut(0u64, model.cfg.embd)
+            if !forward_token_hidden_impl(model, mut mut_cache, token, pos, rope, par, mut hd) {
+                fail qmd.error.Error.Model("decode failed at position ${pos}")
+            }
+        }
+        pos += 1u64
+    }
+    GenResult { tokens: out_tokens, text, prompt_len, stopped_eog, steps }
+}
+
+/// Tokenize `prompt` (`add_special=true, parse_special=true`) and run the
+/// decode loop with the model's context limit.
+pub fn generate_text_impl(
+    model: Qwen3Model,
+    prompt: str,
+    max_tokens: u64,
+    cfg: qmd.sampler.SamplerConfig,
+    par: bool,
+) -> GenResult needs { std.tasks.Tasks } fails { qmd.error.Error } {
+    let tokens: Vec<u64> = qmd.tokenizer.tokenize(model.vocab, prompt, qmd.tokenizer.TokenizeOptions.default())
+    if tokens.len() == 0u64 {
+        fail qmd.error.Error.Model("empty prompt token sequence")
+    }
+    generate_tokens_impl(model, tokens, max_tokens, model.max_tokens, cfg, par)?
+}
+
+/// Sequential generation (no task pool).
+pub fn generate_text(
+    model: Qwen3Model,
+    prompt: str,
+    max_tokens: u64,
+    cfg: qmd.sampler.SamplerConfig,
+) -> GenResult fails { qmd.error.Error } {
+    provide { std.tasks.Tasks.Deterministic } {
+        generate_text_impl(model, prompt, max_tokens, cfg, false)?
+    }
+}
+
+/// Row-parallel generation.
+pub fn generate_text_par(
+    model: Qwen3Model,
+    prompt: str,
+    max_tokens: u64,
+    cfg: qmd.sampler.SamplerConfig,
+) -> GenResult needs { std.tasks.Tasks } fails { qmd.error.Error } {
+    generate_text_impl(model, prompt, max_tokens, cfg, true)?
+}
+
+/// Greedy sequential generation (argmax, no RNG draws).
+pub fn generate_greedy(model: Qwen3Model, prompt: str, max_tokens: u64) -> GenResult fails { qmd.error.Error } {
+    generate_text(model, prompt, max_tokens, qmd.sampler.SamplerConfig.greedy())?
+}

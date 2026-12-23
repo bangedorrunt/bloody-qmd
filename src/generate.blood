@@ -67,3 +67,112 @@ pub layer NoopGeneration: GenerationEngine {
         parse_expanded_queries("", query, include_lexical)
     }
 }
+
+/// Load the default GGUF generation model from the model cache.
+/// Honors `QMD_GENERATE_MODEL` (filename override), `QMD_MAX_TOKENS` (context
+/// limit override, clamped to the model context length), and the model cache
+/// path helpers in `qmd.model`.
+pub fn load_default_gguf() -> qmd.generate_graph.Qwen3Model needs { std.sys.Env, std.sys.Fs } fails { qmd.error.Error } {
+    let model_name: str = match std.sys.Env.var("QMD_GENERATE_MODEL") {
+        .Some(v) => v,
+        .None => qmd.model.GENERATE.filename.clone(),
+    }
+    let path: str = qmd.model.get_path(model_name)?
+    let model: qmd.generate_graph.Qwen3Model = qmd.generate_graph.load_qwen3_with(path)?
+    let override: Option<str> = std.sys.Env.var("QMD_MAX_TOKENS")
+    let limit: u64 = qmd.generate_graph.resolve_n_ctx(model.cfg.context_length, override)
+    model.max_tokens = limit
+    model
+}
+
+/// Generate text with a loaded Qwen3 model and explicit sampler config.
+pub fn generate_with_model(
+    model: qmd.generate_graph.Qwen3Model,
+    prompt: str,
+    max_tokens: u64,
+    cfg: qmd.sampler.SamplerConfig,
+    par: bool,
+) -> qmd.generate_graph.GenResult needs { std.tasks.Tasks } fails { qmd.error.Error } {
+    qmd.generate_graph.generate_text_impl(model, prompt, max_tokens, cfg, par)?
+}
+
+/// Generate text sequentially with the default sampler chain.
+pub fn generate_text_with_model(
+    model: qmd.generate_graph.Qwen3Model,
+    prompt: str,
+    max_tokens: u64,
+) -> str fails { qmd.error.Error } {
+    let res: qmd.generate_graph.GenResult = qmd.generate_graph.generate_text(
+        model,
+        prompt,
+        max_tokens,
+        qmd.sampler.SamplerConfig.default(),
+    )?
+    res.text
+}
+
+/// Generate text with row-parallel matmuls and the default sampler chain.
+pub fn generate_text_with_model_par(
+    model: qmd.generate_graph.Qwen3Model,
+    prompt: str,
+    max_tokens: u64,
+) -> str needs { std.tasks.Tasks } fails { qmd.error.Error } {
+    let res: qmd.generate_graph.GenResult = qmd.generate_graph.generate_text_par(
+        model,
+        prompt,
+        max_tokens,
+        qmd.sampler.SamplerConfig.default(),
+    )?
+    res.text
+}
+
+/// Expand a query with a loaded Qwen3 model (prompt + 300-token generation +
+/// `parse_expanded_queries`), matching the Rust `GenerationEngine`.
+pub fn expand_query_with_model(
+    model: qmd.generate_graph.Qwen3Model,
+    query: str,
+    include_lexical: bool,
+) -> Vec<qmd.search.Query> fails { qmd.error.Error } {
+    provide { std.tasks.Tasks.Deterministic } {
+        expand_query_with_model_par(model, query, include_lexical)?
+    }
+}
+
+/// Expand a query with row-parallel matmuls.
+pub fn expand_query_with_model_par(
+    model: qmd.generate_graph.Qwen3Model,
+    query: str,
+    include_lexical: bool,
+) -> Vec<qmd.search.Query> needs { std.tasks.Tasks } fails { qmd.error.Error } {
+    let prompt: str = expand_prompt(query)
+    let res: qmd.generate_graph.GenResult = qmd.generate_graph.generate_text_impl(
+        model,
+        prompt,
+        300u64,
+        qmd.sampler.SamplerConfig.default(),
+        true,
+    )?
+    parse_expanded_queries(res.text, query, include_lexical)
+}
+
+/// GGUF-backed generation engine using the sequential Qwen3 graph.
+pub layer GgufGenerationSeq(engine: qmd.generate_graph.Qwen3Model): GenerationEngine {
+    fn generate(prompt: str, max_tokens: u64) -> str fails { qmd.error.Error } {
+        qmd.generate.generate_text_with_model(engine, prompt, max_tokens)?
+    }
+
+    fn expand_query(query: str, include_lexical: bool) -> Vec<qmd.search.Query> fails { qmd.error.Error } {
+        qmd.generate.expand_query_with_model(engine, query, include_lexical)?
+    }
+}
+
+/// GGUF-backed generation engine using row-parallel matmuls.
+pub layer GgufGeneration(engine: qmd.generate_graph.Qwen3Model): GenerationEngine needs { std.tasks.Tasks } {
+    fn generate(prompt: str, max_tokens: u64) -> str fails { qmd.error.Error } {
+        qmd.generate.generate_text_with_model_par(engine, prompt, max_tokens)?
+    }
+
+    fn expand_query(query: str, include_lexical: bool) -> Vec<qmd.search.Query> fails { qmd.error.Error } {
+        qmd.generate.expand_query_with_model_par(engine, query, include_lexical)?
+    }
+}
