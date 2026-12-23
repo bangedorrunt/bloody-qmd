@@ -100,7 +100,7 @@ tool behavior, payloads, errors, and CLI/HTTP flows. Code/docs commit:
 **Gates (final tree)**
 
 - `blood check` — ok.
-- `blood test` — 453 picked/executed, 453 passed, 0 failed, 0 refused
+- `blood test` — 453 picked, 453 passed (183 cached), 0 failed, 0 refused
   (gated tests return early without env gates).
 - `blood lint src cli/src` — exit 0 (advice only).
 - `blood build` — ok; `./qmd --version` -> `qmd 1.3.0`.
