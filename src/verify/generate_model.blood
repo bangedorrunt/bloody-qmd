@@ -1,0 +1,508 @@
+namespace qmd.verify.generate_model
+
+// Abstract state of the Qwen3 generation loop and KV cache state machine:
+// prompt prefill -> sample -> EOG stop / context limit -> KV cache append.
+// Bounded: prompt 1..4 tokens, max_tokens 0..4, context 2..6, EOG at step
+// 0..4 (0 = never), greedy or default sampler chain. Invariants: the KV cache
+// length equals prompt + generated tokens, positions match the cache, the
+// context limit and max_tokens are respected, EOG stops generation without
+// being counted or appended, the sampler draws once per sample (never when
+// greedy), and idle state is clean.
+
+@derive(Eq, Ord, Hash, Copy)
+pub struct GenerateModelState {
+    pub phase: u8
+    pub prompt_len: u8
+    pub max_tokens: u8
+    pub n_ctx: u8
+    pub eog_at: u8
+    pub greedy: bool
+    pub generated: u8
+    pub cache_len: u8
+    pub pos: u8
+    pub stopped_eog: bool
+    pub samples: u8
+    pub rng_draws: u8
+    pub ok: bool
+}
+
+@derive(Eq, Ord, Hash, Copy)
+pub enum GenerateAct {
+    SetPromptLen { n: u8 }
+    SetMaxTokens { n: u8 }
+    SetNctx { n: u8 }
+    SetEogAt { n: u8 }
+    SetGreedy { on: bool }
+    Run
+}
+
+/// `bug` 0 honest; 1 append after EOG; 2 ignore context limit; 3 skip EOG
+/// stop; 4 greedy still draws RNG; 5 cache length not incremented; 6
+/// max_tokens off-by-one; 7 EOG token counted as generated; 8 RNG draws not
+/// counted.
+@derive(Copy)
+pub struct GenerateModel {
+    pub bug: u8
+}
+
+priv fn initial_state() -> GenerateModelState {
+    GenerateModelState {
+        phase: 0u8,
+        prompt_len: 0u8,
+        max_tokens: 0u8,
+        n_ctx: 0u8,
+        eog_at: 0u8,
+        greedy: false,
+        generated: 0u8,
+        cache_len: 0u8,
+        pos: 0u8,
+        stopped_eog: false,
+        samples: 0u8,
+        rng_draws: 0u8,
+        ok: true,
+    }
+}
+
+priv fn action_name(a: GenerateAct) -> str {
+    match a {
+        GenerateAct.SetPromptLen { n } => "set-prompt ${n}",
+        GenerateAct.SetMaxTokens { n } => "set-max-tokens ${n}",
+        GenerateAct.SetNctx { n } => "set-nctx ${n}",
+        GenerateAct.SetEogAt { n } => "set-eog-at ${n}",
+        GenerateAct.SetGreedy { on } => "set-greedy ${on}",
+        GenerateAct.Run => "run",
+    }
+}
+
+impl verify.Named<GenerateAct> for GenerateModel {
+    fn action_name(_m: Self, a: GenerateAct) -> str { action_name(a) }
+}
+
+priv fn model_step(m: GenerateModel, s: GenerateModelState, a: GenerateAct) -> Option<GenerateModelState> {
+    match a {
+        GenerateAct.SetPromptLen { n } => {
+            if s.phase != 0u8 || n == 0u8 || n > 4u8 { return .None }
+            .Some(GenerateModelState { prompt_len: n, ..s })
+        },
+        GenerateAct.SetMaxTokens { n } => {
+            if s.phase != 0u8 || n > 4u8 { return .None }
+            .Some(GenerateModelState { max_tokens: n, ..s })
+        },
+        GenerateAct.SetNctx { n } => {
+            if s.phase != 0u8 || n < 2u8 || n > 6u8 { return .None }
+            .Some(GenerateModelState { n_ctx: n, ..s })
+        },
+        GenerateAct.SetEogAt { n } => {
+            if s.phase != 0u8 || n > 4u8 { return .None }
+            .Some(GenerateModelState { eog_at: n, ..s })
+        },
+        GenerateAct.SetGreedy { on } => {
+            if s.phase != 0u8 { return .None }
+            .Some(GenerateModelState { greedy: on, ..s })
+        },
+        GenerateAct.Run => {
+            if s.phase != 0u8 || s.prompt_len == 0u8 || s.prompt_len > s.n_ctx { return .None }
+            let generated: u8 = 0u8
+            let cache_len: u8 = s.prompt_len
+            let pos: u8 = s.prompt_len
+            let stopped_eog: bool = false
+            let samples: u8 = 0u8
+            let rng_draws: u8 = 0u8
+            let limit: u8 = if m.bug == 6u8 { s.max_tokens + 1u8 } else { s.max_tokens }
+            for step in 0..limit {
+                if m.bug != 2u8 && pos >= s.n_ctx {
+                    break
+                }
+                samples += 1u8
+                if !s.greedy || m.bug == 4u8 {
+                    if m.bug != 8u8 {
+                        rng_draws += 1u8
+                    }
+                }
+                if s.eog_at > 0u8 && step + 1u8 == s.eog_at {
+                    if m.bug == 7u8 {
+                        generated += 1u8
+                        cache_len += 1u8
+                        pos += 1u8
+                    }
+                    if m.bug != 3u8 {
+                        stopped_eog = true
+                        break
+                    }
+                }
+                generated += 1u8
+                if m.bug != 5u8 {
+                    cache_len += 1u8
+                }
+                pos += 1u8
+            }
+            if m.bug == 1u8 && stopped_eog {
+                cache_len += 1u8
+            }
+            .Some(GenerateModelState {
+                phase: 1u8,
+                generated,
+                cache_len,
+                pos,
+                stopped_eog,
+                samples,
+                rng_draws,
+                ok: true,
+                ..s
+            })
+        },
+    }
+}
+
+priv fn model_check(s: GenerateModelState, mut broken: Vec<verify.FailureId>) {
+    if s.phase == 1u8 {
+        if s.cache_len != s.prompt_len + s.generated {
+            broken.push(verify.FailureId.invariant("cache-len", verify.FailureKind.Custom("wrong-cache-len")))
+        }
+        if s.pos != s.cache_len {
+            broken.push(verify.FailureId.invariant("pos-matches-cache", verify.FailureKind.Custom("pos-drift")))
+        }
+        if s.generated > s.max_tokens {
+            broken.push(verify.FailureId.invariant("max-tokens", verify.FailureKind.Custom("over-max-tokens")))
+        }
+        if s.pos > s.n_ctx {
+            broken.push(verify.FailureId.invariant("context-limit", verify.FailureKind.Custom("over-context")))
+        }
+        let capacity: u8 = if s.prompt_len + s.max_tokens < s.n_ctx { s.prompt_len + s.max_tokens } else { s.n_ctx }
+        if s.cache_len > capacity {
+            broken.push(verify.FailureId.invariant("capacity-limit", verify.FailureKind.Custom("over-capacity")))
+        }
+        let expected_eog: bool = s.eog_at > 0u8 && s.eog_at <= s.max_tokens && s.prompt_len + s.eog_at <= s.n_ctx
+        if expected_eog {
+            if !s.stopped_eog {
+                broken.push(verify.FailureId.invariant("eog-stops", verify.FailureKind.Custom("ignored-eog")))
+            }
+            if s.generated != s.eog_at - 1u8 {
+                broken.push(verify.FailureId.invariant("eog-not-counted", verify.FailureKind.Custom("counted-eog")))
+            }
+            if s.samples != s.eog_at {
+                broken.push(verify.FailureId.invariant("eog-samples", verify.FailureKind.Custom("wrong-eog-samples")))
+            }
+        } else {
+            if s.stopped_eog {
+                broken.push(verify.FailureId.invariant("no-eog", verify.FailureKind.Custom("phantom-eog")))
+            }
+            let room: u8 = s.n_ctx - s.prompt_len
+            let expected_gen: u8 = if s.max_tokens < room { s.max_tokens } else { room }
+            if s.generated != expected_gen {
+                broken.push(verify.FailureId.invariant("generated-count", verify.FailureKind.Custom("wrong-generated")))
+            }
+            if s.samples != s.generated {
+                broken.push(verify.FailureId.invariant("samples-count", verify.FailureKind.Custom("wrong-samples")))
+            }
+        }
+        if s.greedy {
+            if s.rng_draws != 0u8 {
+                broken.push(verify.FailureId.invariant("sampler-state", verify.FailureKind.Custom("greedy-drew-rng")))
+            }
+        } else if s.rng_draws != s.samples {
+            broken.push(verify.FailureId.invariant("sampler-state", verify.FailureKind.Custom("rng-draw-mismatch")))
+        }
+    }
+    if s.phase == 0u8 && (s.generated != 0u8 || s.cache_len != 0u8 || s.pos != 0u8 || s.samples != 0u8 || s.rng_draws != 0u8 || s.stopped_eog) {
+        broken.push(verify.FailureId.invariant("idle-clean", verify.FailureKind.Custom("configured-with-output")))
+    }
+}
+
+impl verify.Model<GenerateModelState, GenerateAct> for GenerateModel {
+    fn init(_m: Self, mut out: Vec<GenerateModelState>) {
+        out.push(initial_state())
+    }
+
+    fn actions(_m: Self, s: GenerateModelState, mut out: Vec<GenerateAct>) {
+        if s.phase == 0u8 {
+            for n in 1..=4u8 {
+                out.push(GenerateAct.SetPromptLen { n })
+            }
+            for n in 0..=4u8 {
+                out.push(GenerateAct.SetMaxTokens { n })
+            }
+            for n in 2..=6u8 {
+                out.push(GenerateAct.SetNctx { n })
+            }
+            for n in 0..=4u8 {
+                out.push(GenerateAct.SetEogAt { n })
+            }
+            out.push(GenerateAct.SetGreedy { on: true })
+            out.push(GenerateAct.SetGreedy { on: false })
+            if s.prompt_len > 0u8 && s.prompt_len <= s.n_ctx {
+                out.push(GenerateAct.Run)
+            }
+        }
+    }
+
+    fn step(m: Self, s: GenerateModelState, a: GenerateAct) -> Option<GenerateModelState> {
+        model_step(m, s, a)
+    }
+
+    fn check(_m: Self, s: GenerateModelState, mut broken: Vec<verify.FailureId>) {
+        model_check(s, mut broken)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// SUT wrapping the real pure sampler, KV cache, and EOG helpers
+// ---------------------------------------------------------------------------
+
+pub struct GenerateSut {
+    pub phase: u8
+    pub prompt_len: u8
+    pub max_tokens: u8
+    pub n_ctx: u8
+    pub eog_at: u8
+    pub greedy: bool
+    pub generated: u8,
+    pub cache_len: u8,
+    pub pos: u8,
+    pub stopped_eog: bool,
+    pub samples: u8,
+    pub rng_draws: u8,
+    pub cache: qmd.generate_graph.KvCache,
+    pub rng: qmd.sampler.Mt19937,
+    pub vocab: qmd.tokenizer.Vocab,
+}
+
+priv fn tiny_vocab() -> qmd.tokenizer.Vocab {
+    let tokens: Vec<str> = ["<|im_end|>", "a", "b", "c", "d", "e", "f", "g"]
+    let types: Vec<u8> = [3u8, 1u8, 1u8, 1u8, 1u8, 1u8, 1u8, 1u8]
+    let attrs: Vec<u32> = [
+        qmd.tokenizer.ATTR_CONTROL,
+        qmd.tokenizer.ATTR_NORMAL,
+        qmd.tokenizer.ATTR_NORMAL,
+        qmd.tokenizer.ATTR_NORMAL,
+        qmd.tokenizer.ATTR_NORMAL,
+        qmd.tokenizer.ATTR_NORMAL,
+        qmd.tokenizer.ATTR_NORMAL,
+        qmd.tokenizer.ATTR_NORMAL,
+    ]
+    qmd.tokenizer.Vocab {
+        model: "gpt2",
+        pre: "qwen2",
+        tokens,
+        scores: [],
+        token_types: types,
+        attrs,
+        merges: [],
+        token_to_id: Map.new(),
+        bpe_ranks: Map.new(),
+        special_ids: [0u64],
+        byte_ids: [std.u64.MAX; 256],
+        max_token_len: 9u64,
+        min_score_normal: 0.0f32,
+        bos_id: .None,
+        eos_id: .Some(0u64),
+        unk_id: .None,
+        pad_id: .None,
+        sep_id: .None,
+        mask_id: .None,
+        add_bos: false,
+        add_eos: false,
+        add_space_prefix: false,
+        remove_extra_whitespaces: false,
+        escape_whitespaces: false,
+        clean_spaces: false,
+        precompiled_charsmap: [],
+    }
+}
+
+priv fn new_sut() -> GenerateSut {
+    GenerateSut {
+        phase: 0u8,
+        prompt_len: 0u8,
+        max_tokens: 0u8,
+        n_ctx: 0u8,
+        eog_at: 0u8,
+        greedy: false,
+        generated: 0u8,
+        cache_len: 0u8,
+        pos: 0u8,
+        stopped_eog: false,
+        samples: 0u8,
+        rng_draws: 0u8,
+        cache: qmd.generate_graph.kv_cache_new(1u64, 1u64, 2u64, 1u64),
+        rng: qmd.sampler.mt19937_new(42u32),
+        vocab: tiny_vocab(),
+    }
+}
+
+priv fn reset_sut(mut sut: GenerateSut) {
+    sut.phase = 0u8
+    sut.prompt_len = 0u8
+    sut.max_tokens = 0u8
+    sut.n_ctx = 0u8
+    sut.eog_at = 0u8
+    sut.greedy = false
+    sut.generated = 0u8
+    sut.cache_len = 0u8
+    sut.pos = 0u8
+    sut.stopped_eog = false
+    sut.samples = 0u8
+    sut.rng_draws = 0u8
+    sut.cache = qmd.generate_graph.kv_cache_new(1u64, 1u64, 2u64, 1u64)
+    sut.rng = qmd.sampler.mt19937_new(42u32)
+}
+
+priv fn apply_sut(mut sut: GenerateSut, a: GenerateAct, bug: u8) fails { verify.Refused } {
+    match a {
+        GenerateAct.SetPromptLen { n } => {
+            if sut.phase != 0u8 || n == 0u8 || n > 4u8 { fail verify.Refused {} }
+            sut.prompt_len = n
+        },
+        GenerateAct.SetMaxTokens { n } => {
+            if sut.phase != 0u8 || n > 4u8 { fail verify.Refused {} }
+            sut.max_tokens = n
+        },
+        GenerateAct.SetNctx { n } => {
+            if sut.phase != 0u8 || n < 2u8 || n > 6u8 { fail verify.Refused {} }
+            sut.n_ctx = n
+        },
+        GenerateAct.SetEogAt { n } => {
+            if sut.phase != 0u8 || n > 4u8 { fail verify.Refused {} }
+            sut.eog_at = n
+        },
+        GenerateAct.SetGreedy { on } => {
+            if sut.phase != 0u8 { fail verify.Refused {} }
+            sut.greedy = on
+        },
+        GenerateAct.Run => {
+            if sut.phase != 0u8 || sut.prompt_len == 0u8 || sut.prompt_len > sut.n_ctx { fail verify.Refused {} }
+            let capacity: u8 = if sut.prompt_len + sut.max_tokens < sut.n_ctx {
+                sut.prompt_len + sut.max_tokens
+            } else {
+                sut.n_ctx
+            }
+            sut.cache = qmd.generate_graph.kv_cache_new(1u64, 1u64, 2u64, capacity.to_u64())
+            let k_row: Vec<f32> = [1.0f32, 0.0f32]
+            let v_row: Vec<f32> = [1.0f32, 0.0f32]
+            for i in 0..sut.prompt_len.to_u64() {
+                let _ok: bool = qmd.generate_graph.kv_cache_append(mut sut.cache, 0u64, i, k_row, v_row)
+            }
+            sut.cache.len = sut.prompt_len.to_u64()
+            sut.rng = qmd.sampler.mt19937_new(42u32)
+            let cfg: qmd.sampler.SamplerConfig = if sut.greedy {
+                qmd.sampler.SamplerConfig.greedy()
+            } else {
+                qmd.sampler.SamplerConfig.default()
+            }
+            let generated: u8 = 0u8
+            let pos: u8 = sut.prompt_len
+            let stopped_eog: bool = false
+            let samples: u8 = 0u8
+            let rng_draws: u8 = 0u8
+            let limit: u8 = if bug == 6u8 { sut.max_tokens + 1u8 } else { sut.max_tokens }
+            let logits: Vec<f32> = qmd.embed_graph.zeros_f32(8u64)
+            for step in 0..limit {
+                if bug != 2u8 && pos >= sut.n_ctx {
+                    break
+                }
+                for i in 0..8u64 {
+                    logits[i] = 0.0f32
+                }
+                let eog_now: bool = sut.eog_at > 0u8 && step + 1u8 == sut.eog_at
+                if eog_now {
+                    logits[0] = 100.0f32
+                } else {
+                    let normal_id: u64 = 1u64 + (step.to_u64() % 7u64)
+                    logits[normal_id] = 100.0f32
+                }
+                let token: u64 = qmd.sampler.sample_token(logits, cfg, mut sut.rng)
+                samples += 1u8
+                if !sut.greedy || bug == 4u8 {
+                    if bug == 4u8 && sut.greedy {
+                        let _r: f64 = qmd.sampler.uniform_double(mut sut.rng)
+                    }
+                    if bug != 8u8 {
+                        rng_draws += 1u8
+                    }
+                }
+                let is_eog: bool = qmd.tokenizer.is_eog(sut.vocab, token)
+                if is_eog {
+                    if bug == 7u8 {
+                        generated += 1u8
+                        let _ok2: bool = qmd.generate_graph.kv_cache_append(mut sut.cache, 0u64, pos.to_u64(), k_row, v_row)
+                        sut.cache.len = pos.to_u64() + 1u64
+                        pos += 1u8
+                    }
+                    if bug != 3u8 {
+                        stopped_eog = true
+                        break
+                    }
+                }
+                generated += 1u8
+                if bug != 5u8 {
+                    let _ok: bool = qmd.generate_graph.kv_cache_append(mut sut.cache, 0u64, pos.to_u64(), k_row, v_row)
+                    sut.cache.len = pos.to_u64() + 1u64
+                }
+                pos += 1u8
+            }
+            if bug == 1u8 && stopped_eog {
+                sut.cache.len = sut.cache.len + 1u64
+            }
+            sut.generated = generated
+            sut.cache_len = sut.cache.len.to_u8()
+            sut.pos = pos
+            sut.stopped_eog = stopped_eog
+            sut.samples = samples
+            sut.rng_draws = rng_draws
+            sut.phase = 1u8
+        },
+    }
+}
+
+priv fn observe_sut(sut: GenerateSut) -> GenerateModelState {
+    GenerateModelState {
+        phase: sut.phase,
+        prompt_len: sut.prompt_len,
+        max_tokens: sut.max_tokens,
+        n_ctx: sut.n_ctx,
+        eog_at: sut.eog_at,
+        greedy: sut.greedy,
+        generated: sut.generated,
+        cache_len: sut.cache_len,
+        pos: sut.pos,
+        stopped_eog: sut.stopped_eog,
+        samples: sut.samples,
+        rng_draws: sut.rng_draws,
+        ok: true,
+    }
+}
+
+impl verify.Sut<GenerateModelState, GenerateAct> for GenerateSut {
+    fn reset(mut sut: Self) {
+        reset_sut(mut sut)
+    }
+
+    fn apply(mut sut: Self, a: GenerateAct) fails { verify.Refused } {
+        apply_sut(mut sut, a, 0u8)?
+    }
+
+    fn observe(sut: Self) -> GenerateModelState {
+        observe_sut(sut)
+    }
+}
+
+/// Deliberately broken SUT over the real pure helpers: `bug` mirrors the
+/// model bug codes.
+pub struct BrokenGenerateSut {
+    pub sut: GenerateSut,
+    pub bug: u8,
+}
+
+impl verify.Sut<GenerateModelState, GenerateAct> for BrokenGenerateSut {
+    fn reset(mut sut: Self) {
+        reset_sut(mut sut.sut)
+    }
+
+    fn apply(mut sut: Self, a: GenerateAct) fails { verify.Refused } {
+        apply_sut(mut sut.sut, a, sut.bug)?
+    }
+
+    fn observe(sut: Self) -> GenerateModelState {
+        observe_sut(sut.sut)
+    }
+}

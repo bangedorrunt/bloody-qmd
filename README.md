@@ -4,18 +4,20 @@ A pure-Blood port of [qmd](https://github.com/bangedorrunt/qmd) v1.3.0 — a
 local-first knowledge-base search engine. No Rust, no C, no FFI: the library,
 CLI, verification harness, and GGUF inference engine core are all Blood.
 
-**Status: Phase 3c — BERT reranker graph + GGUF rerank engine.** The pure
-core, the SQLite-backed store, the remote LLM drivers (Ollama and
-OpenAI-compatible embed/chat, plus a llama.cpp-style `/rerank` client), the
-embedding/rerank/generation engine interfaces, the hybrid search pipeline, the
-GGUF engine core (loader, dequantization, compute kernels, tokenizers,
-fixtures, property tests, and benchmarks), the pure-Blood EmbeddingGemma
-inference graph with its GGUF-backed `EmbeddingEngine` service layer, and the
-pure-Blood BERT cross-encoder reranker graph with its GGUF-backed
-`RerankEngine` service layer are ported and tested. The CLI is still a
-version/usage stub; the Qwen3 generation graph (KV cache + sampler), the full
-CLI command surface, and the MCP server land in later phases. The offline
-gates (`blood check`, `blood test`, `blood lint`, `blood build`) are green.
+**Status: Phase 3d — Qwen3 generation graph + KV cache/sampler + GGUF
+generation engine.** The pure core, the SQLite-backed store, the remote LLM
+drivers (Ollama and OpenAI-compatible embed/chat, plus a llama.cpp-style
+`/rerank` client), the embedding/rerank/generation engine interfaces, the
+hybrid search pipeline, the GGUF engine core (loader, dequantization, compute
+kernels, tokenizers, fixtures, property tests, and benchmarks), the pure-Blood
+EmbeddingGemma inference graph with its GGUF-backed `EmbeddingEngine` service
+layer, the pure-Blood BERT cross-encoder reranker graph with its GGUF-backed
+`RerankEngine` service layer, and the pure-Blood Qwen3 generation graph with
+its KV cache, sampler chain, detokenizer, and GGUF-backed `GenerationEngine`
+service layer are ported and tested. The CLI is still a version/usage stub;
+the engine facade, the full CLI command surface, and the MCP server land in
+later phases. The offline gates (`blood check`, `blood test`, `blood lint`,
+`blood build`) are green.
 
 ## Requirements
 
@@ -35,7 +37,7 @@ gates (`blood check`, `blood test`, `blood lint`, `blood build`) are green.
 export PATH="$HOME/.blood/bin:$PATH"
 
 blood check          # type/ownership/effect check
-blood test           # 312 tests (unit, property, fixture, model conformance, mutation)
+blood test           # 355 tests (unit, property, fixture, model conformance, mutation)
 blood lint src cli/src   # 0 findings
 blood build          # builds ./qmd
 ./qmd --version      # qmd 1.3.0
@@ -43,8 +45,11 @@ blood bench          # -O3 microbenchmarks (dot, matvec, quant matvec, batch mat
 blood test --release src/bench_par_tests.blood   # threading benchmark/correctness
 QMD_BENCH=1 blood test --release src/bench_embed_tests.blood   # 512-token embedding benchmark
 QMD_BENCH=1 blood test --release src/bench_rerank_tests.blood  # 20-candidate rerank benchmark
+QMD_BENCH=1 blood test --release src/bench_generate_tests.blood --timeout=600  # 300-token generation benchmark
 QMD_PARITY_FULL=1 blood test --release src/embed_graph_tests.blood -k 'embed_graph parity: full'   # full real-model parity
 QMD_PARITY_FULL=1 blood test --release src/rerank_graph_tests.blood -k 'rerank_graph parity: full' # full rerank parity
+QMD_PARITY_REAL=1 blood test --release src/generate_graph_tests.blood -k 'parity: real' --timeout=120  # generation parity subset
+QMD_PARITY_FULL=1 blood test --release src/generate_graph_tests.blood -k 'parity: full' --timeout=1200 # full generation parity
 ```
 
 `blood test` exits 2 when no test matches a filter; use `blood test --list` to
@@ -86,7 +91,9 @@ do not invent new behavior.
 | `src/store_fts.blood` | Pure FTS5 support: unicode61 (remove_diacritics=1) + porter tokenizer ported from bsqlite/SQLite, FTS5 query parser/renderer, phrase hit counting, BM25 magnitude with FTS5 weight semantics, docsize varint decoder. |
 | `src/store.blood` | `bsqlite`-backed `Store` (linear): schema + FTS triggers/migration, content/document CRUD, FTS5/BM25 search, vector storage + brute-force cosine search, LLM cache, cleanup, vacuum, stats, snapshots, backups, directory scan + hash-based ingest, fuzzy/glob file lookup, raw SQL, and the hybrid search pipeline (`expand_queries`, `apply_reranking`, `execute_search_pipeline`, `structured_search`, `search_with_queries`, `attach_context`). |
 | `src/formatter.blood` | `Format` (JSON/CSV/XML/MD/Files/CLI/explain), `FormatOptions`, `ResultRow`, result/document formatting, escaping, hyperlinks, editor URIs, fixed float formatting. |
-| `src/generate.blood` | `QueryExpander`/`TextGenerator` traits, expansion prompt, LLM output parsing, `expand_query_with`, `GenerationEngine` service, `RemoteGeneration` and `NoopGeneration` layers. |
+| `src/generate.blood` | `QueryExpander`/`TextGenerator` traits, expansion prompt, LLM output parsing, `expand_query_with`, `GenerationEngine` service, `RemoteGeneration` and `NoopGeneration` layers, `load_default_gguf` (honors `QMD_GENERATE_MODEL`/`QMD_MAX_TOKENS` and the model cache), and the `GgufGeneration` (row-parallel) / `GgufGenerationSeq` (sequential) layers. |
+| `src/generate_graph.blood` | Pure-Blood Qwen3 generation graph: GGUF loader (`Qwen3Model`, `load_qwen3_with`), token embedding, per-head Q/K RMSNorm, NEOX RoPE (base 1e6), causal GQA 2:1 attention over an f32 KV cache, SwiGLU FFN, output norm + `output.weight` logits, KV cache append/read, decode loop with EOG stop and context limit, detokenizer. |
+| `src/sampler.blood` | Token sampler chain ported from llama.cpp: MT19937 (`std::mt19937`), `std::uniform_real_distribution<double>` (`generate_canonical`), temp 0.7, top_k 40, top_p 0.9, dist seed 42, and greedy argmax. |
 | `src/models/engine.blood` | `RemoteDriver` (Ollama/OpenAI-compatible URLs, embed/chat request builders, response parsers, `embed`/`complete`/`expand_query`), `Transport` service + `HttpTransport` layer over `http.Client`, `InferenceEngine` enum, `LlmDriver` service + `RemoteLlm` layer. |
 | `src/embed.blood` | `cosine_similarity`, `fmt_document`/`fmt_query`, `EmbeddingEngine` service, `RemoteEmbedding` and `NoopEmbedding` layers, `load_default_gguf` (honors `QMD_EMBED_MODEL`/`QMD_MAX_TOKENS` and the model cache), and the `GgufEmbedding` (row-parallel) / `GgufEmbeddingSeq` (sequential) layers. |
 | `src/embed_graph.blood` | Pure-Blood EmbeddingGemma (`gemma-embedding`) graph: GGUF model loader (`GemmaModel`, `load_gemma_with`), token embedding lookup + `sqrt(n_embd)` scaling, per-layer SWA 5:1 pattern and RoPE bases (1e4/1e6), NEOX RoPE table, GQA bidirectional attention with symmetric SWA mask, RMSNorm, GEGLU FFN, mean pool, dense_2/dense_3 head, batched quantized matmul (sequential and row-parallel), document/query embedding helpers. |
@@ -111,10 +118,13 @@ do not invent new behavior.
 | `src/bench_embed_tests.blood` | Gated (`QMD_BENCH=1`) 512-token document and query latency benchmark (sequential vs row-parallel). |
 | `src/rerank_graph_tests.blood` | BERT graph component tests, tiny-model fixture parity, gated real-model parity vs HF (subset by default, full with `QMD_PARITY_FULL=1`), loader/env tests, and GGUF rerank service tests. |
 | `src/bench_rerank_tests.blood` | Gated (`QMD_BENCH=1`) 20-candidate rerank latency benchmark (sequential vs row-parallel). |
-| `fixtures/` | Dequant reference blocks, `tiny.gguf`, tokenizer-only GGUFs and `llama-tokenize` corpora, `fixtures/embed/` (tiny EmbeddingGemma GGUF + reference vectors, real-model parity corpus), and `fixtures/rerank/` (tiny BERT GGUF + reference logits, HF/llama.cpp parity corpus). |
+| `src/generate_graph_tests.blood` | Qwen3 graph component tests (KV cache, causal attention, per-head RMSNorm, RoPE, context limit, EOG stop), tiny-model fixture parity, gated real-model parity vs Rust llama.cpp (`QMD_PARITY_REAL=1` subset, `QMD_PARITY_FULL=1` full corpus), loader/env tests, and GGUF generation service tests. |
+| `src/bench_generate_tests.blood` | Gated (`QMD_BENCH=1`) 300-token generation latency benchmark (sequential vs row-parallel) and end-to-end query expansion timing. |
+| `fixtures/` | Dequant reference blocks, `tiny.gguf`, tokenizer-only GGUFs and `llama-tokenize` corpora, `fixtures/embed/` (tiny EmbeddingGemma GGUF + reference vectors, real-model parity corpus), `fixtures/rerank/` (tiny BERT GGUF + reference logits, HF/llama.cpp parity corpus), and `fixtures/generate/` (tiny Qwen3 GGUFs + reference logits/greedy tokens, Rust llama.cpp query-expansion parity corpus). |
 | `src/verify/chunk_model.blood` | `pkg/verify` model of `SmartChunker` line chunking: state invariants, conformance SUT, broken SUTs. |
 | `src/verify/store_model.blood` | `pkg/verify` model of the store protocol: document/content/vector/cache/FTS invariants, conformance SUT over `qmd.store_state`, broken SUTs. |
 | `src/verify/search_model.blood` | `pkg/verify` model of the hybrid search pipeline: expansion, list fusion, normalization, rerank, limit, ordering invariants, conformance SUT over `qmd.search`/`qmd.rerank`, broken SUTs. |
+| `src/verify/generate_model.blood` | `pkg/verify` model of the generation loop / KV cache state machine: cache length, context limit, EOG stop, sampler state invariants, conformance SUT over `qmd.sampler`/`qmd.generate_graph`/`qmd.tokenizer`, broken SUTs. |
 | `docs/gguf-inference-plan.md` | GGUF feasibility study: `pkg/gguf` scope, model inventory, dequant/tokenizer/graph/sampler plan, measured throughput, risks. |
 
 Each `src/*.blood` module has a sibling `*_tests.blood` (and
@@ -166,9 +176,27 @@ rerank blend -> limit) over three keys, 0..3 hits per backend, 1..3 limit, and
   each bug, and an honest `Survives` check proves the mutation gate is not
   vacuous.
 
+`src/verify/generate_model.blood` models the generation loop and KV cache
+state machine (prompt 1..4 tokens, max_tokens 0..4, context 2..6, EOG at step
+0..4, greedy or default sampler) and checks:
+
+- the KV cache length equals prompt + generated tokens and positions match the
+  cache; the context limit, capacity, and max_tokens are respected; EOG stops
+  generation without being counted or appended; the sampler draws once per
+  sample and never when greedy; idle state is clean;
+- `GenerateSut` conforms the model to the real pure `qmd.sampler`,
+  `qmd.generate_graph` KV cache, and `qmd.tokenizer.is_eog` helpers;
+- `BrokenGenerateSut` variants (append after EOG, ignore context limit, skip
+  EOG stop, greedy draws RNG, cache not grown, over-generate, count EOG, hide
+  RNG draws) prove conformance catches real defects;
+- eight planted-bug mutation checks (`verify.breaks`) prove the model catches
+  each bug, and an honest `Survives` check proves the mutation gate is not
+  vacuous.
+
 `src/verify/chunk_model_tests.blood` contains 11 model tests,
-`src/verify/store_model_tests.blood` contains 15, and
-`src/verify/search_model_tests.blood` contains 14. Input-shaped logic (parsers,
+`src/verify/store_model_tests.blood` contains 15,
+`src/verify/search_model_tests.blood` contains 14, and
+`src/verify/generate_model_tests.blood` contains 18. Input-shaped logic (parsers,
 heuristics, formatting, tokenizers) uses property tests and fixtures in the
 sibling test files. `src/store_tests.blood` includes a BM25 fixture whose scores
 are checked against SQLite FTS5's `bm25()` reference values.
@@ -373,6 +401,80 @@ kernels:
   dot; activations are not quantized to Q8_K, so the engine is not bit-identical
   to llama.cpp's quantized server; only the BERT cls-head path is implemented
   (no Qwen3-reranker dispatch).
+
+## Qwen3 generation graph + GGUF generation engine (Phase 3d)
+
+`qmd.generate_graph` implements the `qwen3` generation graph from llama.cpp
+(`src/models/qwen3.cpp`) and qmd's decode loop (`qmd/src/generate.rs`) in pure
+Blood on top of the Phase 3a kernels:
+
+- **Model loading.** `load_qwen3_with(path)` loads the GGUF whole-file, checks
+  `general.architecture == "qwen3"`, loads the BPE qwen2 vocabulary, and
+  precomputes tensor spans plus dequantized norm weights. `Qwen3Model` holds
+  the file, vocab, config, context limit, and per-layer spans.
+- **Forward pass.** Token embedding lookup (no scaling); per layer: RMSNorm
+  `attn_norm` → QKV (GQA 2:1, head dim 128) → per-head Q/K RMSNorm
+  `attn_q_norm`/`attn_k_norm` → NEOX RoPE (base 1e6) → causal GQA attention
+  over the KV cache (scale `1/sqrt(head_dim)`) → `attn_output` → residual →
+  RMSNorm `ffn_norm` → SwiGLU (`silu(ffn_gate) * ffn_up` → `ffn_down`) →
+  residual; final RMSNorm `output_norm`; `output.weight` (or
+  `token_embd.weight` when absent) → logits.
+- **KV cache.** `KvCache` stores f32 K/V as `[layer][pos][kv_head][head_dim]`
+  with `kv_cache_new`, `kv_cache_append`, `kv_cache_read_k`/`v`, and
+  `attention_decode` (causal GQA over positions `0..=pos`). The decode loop
+  sizes the cache to `min(context_length, n_ctx, prompt_len + max_tokens)`
+  (default `n_ctx = 4096`, matching qmd) and stops at the context limit.
+- **Sampler.** `qmd.sampler` ports llama.cpp's chain: `temp 0.7`, `top_k 40`,
+  `top_p 0.9`, `dist seed 42`, plus greedy argmax. The RNG is `std::mt19937`
+  seeded with 42 and `std::uniform_real_distribution<double>(0, 1)`
+  (`generate_canonical`), matching a C++ reference sequence exactly. Greedy
+  sampling does not advance the RNG.
+- **Detokenizer / stop.** Each generated token is appended with
+  `token_to_piece(vocab, id, special=true)` (lossy UTF-8 per piece, matching
+  qmd); generation stops on EOG (`qmd.tokenizer.is_eog`, which covers
+  `<|im_end|>` and `<|endoftext|>`) or the context limit.
+- **Service layer.** `qmd.generate.load_default_gguf` resolves the model
+  through `qmd.model.get_path` (honoring `QMD_GENERATE_MODEL` and
+  `QMD_MAX_TOKENS`, clamped to the model context length), and
+  `GgufGeneration` (row-parallel) / `GgufGenerationSeq` (sequential) implement
+  the Phase 2 `GenerationEngine` service: `generate` returns the generated
+  text, and `expand_query` runs the expansion prompt for up to 300 tokens and
+  parses the result with `parse_expanded_queries`. `RemoteGeneration` and
+  `NoopGeneration` are unchanged.
+- **Parity.** Reference outputs were generated with a small Rust harness using
+  `llama-cpp-2` 0.1.158 (the same crate as qmd) that mirrors
+  `qmd/src/generate.rs` on the cached `qmd-query-expansion-1.7B-q4_k_m.gguf`
+  model, stored in `fixtures/generate/parity.json` (8 query-expansion prompts,
+  greedy max 64 tokens, default sampler max 300 tokens, top-10 logits).
+  Results on Mikasa:
+  - tiny synthetic model: 4 cases, max logit diff **1.67e-6**, greedy tokens
+    exact; the EOG tiny model stops after 1 sample with 0 tokens;
+  - real model full corpus: prompt tokens exact for all 8 queries; greedy
+    **426/461 tokens exact (7/8 queries fully exact, min prefix 29)**;
+    default sampler **1407/2151 tokens exact (4/8 queries fully exact, min
+    prefix 22)**; max top-10 logit diff **0.508**;
+  - subset test (query 1): 8 greedy + 8 sampled tokens exact, max top-10
+    logit diff **0.328**.
+  - **Divergence note.** The pure engine dequantizes weights to f32 and uses
+    f32 dot products, while llama.cpp uses quantized dot products (Q4_K/Q6_K
+    weights × Q8_K activations). Logits differ by up to ~0.5, so greedy and
+    sampled tokens match until a near-tie in the distribution; the first
+    divergence is at token 29 (greedy) and token 22 (sampled) on the corpus.
+    Structure and semantics (prompt tokens, top-1 logit, generated text
+    parsing) match.
+- **Benchmarks** (`QMD_BENCH=1 blood test --release src/bench_generate_tests.blood --timeout=900`,
+  Mikasa M4 Max, 14 threads, 300 tokens including logits, prompt 55 tokens):
+  sequential **315.97 s** (0.95 tok/s); row-parallel **33.88 s** (8.86 tok/s),
+  speedup **9.33×**, max logit diff **0.0**; end-to-end `generate_text_par`
+  with the default sampler for 300 tokens: **38.86 s**.
+- **Gaps.** The real-model parity and benchmark tests are gated on the cached
+  model and on env vars (`QMD_PARITY_REAL=1`, `QMD_PARITY_FULL=1`,
+  `QMD_BENCH=1`); they need `--release` to stay under the test timeout. The
+  model is loaded whole (1.28 GiB) rather than mmap'd; the KV cache is f32
+  (≈940 MiB at 4096 context) rather than f16; quantized weights are
+  dequantized to f32 scratch before the SIMD dot (no fused quantized dot);
+  activations are not quantized to Q8_K, so logits are not bit-identical to
+  llama.cpp's quantized path; attention is not parallelized (only matvecs).
 
 ## Conventions
 

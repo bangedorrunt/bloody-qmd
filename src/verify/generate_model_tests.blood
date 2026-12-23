@@ -1,0 +1,157 @@
+namespace qmd.verify.generate_model
+
+test "generate model: exhaustive exploration and conformance over real pure helpers" {
+    let model = GenerateModel { bug: 0 }
+    let sp = verify.spec<GenerateModel, GenerateModelState, GenerateAct>(model)
+    let found = sp.try_explore(.{ name: "generate_model", deadlock: false })
+    if found.verdict is verify.Proof.Proved { stats: verify.ProofStats.Graph { states, edges, .. } } {
+        assert states > 0u64 && edges > 0u64
+    } else {
+        assert false
+    }
+    let sut = new_sut()
+    let proof = sp.try_conform(found.space, mut sut, .{ name: "generate_model" })
+    if proof is verify.Proof.Proved { .. } {
+        assert true
+    } else {
+        assert false
+    }
+}
+
+test "generate model: planted append-after-eog bug is caught" {
+    let mutant = verify.spec<GenerateModel, GenerateModelState, GenerateAct>(GenerateModel { bug: 1 })
+    let proof = mutant.try_explore(.{ name: "generate_model_mutant_append" }).verdict
+    let verdict = verify.breaks("append-after-eog", proof, op: .Some("cache-len"), kind: .Some(verify.FailureKind.Custom("wrong-cache-len")))
+    verdict.assert_caught()
+}
+
+test "generate model: planted ignore-context-limit bug is caught" {
+    let mutant = verify.spec<GenerateModel, GenerateModelState, GenerateAct>(GenerateModel { bug: 2 })
+    let proof = mutant.try_explore(.{ name: "generate_model_mutant_ctx" }).verdict
+    let verdict = verify.breaks("ignore-context-limit", proof, op: .Some("context-limit"), kind: .Some(verify.FailureKind.Custom("over-context")))
+    verdict.assert_caught()
+}
+
+test "generate model: planted skip-eog-stop bug is caught" {
+    let mutant = verify.spec<GenerateModel, GenerateModelState, GenerateAct>(GenerateModel { bug: 3 })
+    let proof = mutant.try_explore(.{ name: "generate_model_mutant_eog" }).verdict
+    let verdict = verify.breaks("skip-eog-stop", proof, op: .Some("eog-stops"), kind: .Some(verify.FailureKind.Custom("ignored-eog")))
+    verdict.assert_caught()
+}
+
+test "generate model: planted greedy-draws-rng bug is caught" {
+    let mutant = verify.spec<GenerateModel, GenerateModelState, GenerateAct>(GenerateModel { bug: 4 })
+    let proof = mutant.try_explore(.{ name: "generate_model_mutant_greedy" }).verdict
+    let verdict = verify.breaks("greedy-draws-rng", proof, op: .Some("sampler-state"), kind: .Some(verify.FailureKind.Custom("greedy-drew-rng")))
+    verdict.assert_caught()
+}
+
+test "generate model: planted cache-len-not-incremented bug is caught" {
+    let mutant = verify.spec<GenerateModel, GenerateModelState, GenerateAct>(GenerateModel { bug: 5 })
+    let proof = mutant.try_explore(.{ name: "generate_model_mutant_cache" }).verdict
+    let verdict = verify.breaks("cache-len-not-incremented", proof, op: .Some("cache-len"), kind: .Some(verify.FailureKind.Custom("wrong-cache-len")))
+    verdict.assert_caught()
+}
+
+test "generate model: planted max-tokens-off-by-one bug is caught" {
+    let mutant = verify.spec<GenerateModel, GenerateModelState, GenerateAct>(GenerateModel { bug: 6 })
+    let proof = mutant.try_explore(.{ name: "generate_model_mutant_max" }).verdict
+    let verdict = verify.breaks("max-tokens-off-by-one", proof, op: .Some("max-tokens"), kind: .Some(verify.FailureKind.Custom("over-max-tokens")))
+    verdict.assert_caught()
+}
+
+test "generate model: planted eog-counted-as-generated bug is caught" {
+    let mutant = verify.spec<GenerateModel, GenerateModelState, GenerateAct>(GenerateModel { bug: 7 })
+    let proof = mutant.try_explore(.{ name: "generate_model_mutant_eogcount" }).verdict
+    let verdict = verify.breaks("eog-counted", proof, op: .Some("eog-not-counted"), kind: .Some(verify.FailureKind.Custom("counted-eog")))
+    verdict.assert_caught()
+}
+
+test "generate model: planted rng-draws-not-counted bug is caught" {
+    let mutant = verify.spec<GenerateModel, GenerateModelState, GenerateAct>(GenerateModel { bug: 8 })
+    let proof = mutant.try_explore(.{ name: "generate_model_mutant_rng" }).verdict
+    let verdict = verify.breaks("rng-draws-not-counted", proof, op: .Some("sampler-state"), kind: .Some(verify.FailureKind.Custom("rng-draw-mismatch")))
+    verdict.assert_caught()
+}
+
+test "generate model: honest proof survives the mutation gate" {
+    let honest = verify.spec<GenerateModel, GenerateModelState, GenerateAct>(GenerateModel { bug: 0 })
+    let proof = honest.try_explore(.{ name: "generate_model_honest" }).verdict
+    let verdict = verify.breaks("honest", proof, .{})
+    match verdict {
+        .Survived { .. } => assert true,
+        _ => assert false,
+    }
+}
+
+test "generate model: conformance catches a broken SUT that appends after EOG" {
+    let sp = verify.spec<GenerateModel, GenerateModelState, GenerateAct>(GenerateModel { bug: 0 })
+    let found = sp.try_explore(.{ name: "generate_model_sut_append" })
+    let broken = BrokenGenerateSut { sut: new_sut(), bug: 1 }
+    let proof = sp.try_conform(found.space, mut broken, .{ name: "generate_model_sut_append" })
+    let verdict = verify.breaks("sut-append", proof, op: .Some("run"), kind: .Some(verify.FailureKind.ConformDrift))
+    verdict.assert_caught()
+}
+
+test "generate model: conformance catches a broken SUT that ignores the context limit" {
+    let sp = verify.spec<GenerateModel, GenerateModelState, GenerateAct>(GenerateModel { bug: 0 })
+    let found = sp.try_explore(.{ name: "generate_model_sut_ctx" })
+    let broken = BrokenGenerateSut { sut: new_sut(), bug: 2 }
+    let proof = sp.try_conform(found.space, mut broken, .{ name: "generate_model_sut_ctx" })
+    let verdict = verify.breaks("sut-ctx", proof, op: .Some("run"), kind: .Some(verify.FailureKind.ConformDrift))
+    verdict.assert_caught()
+}
+
+test "generate model: conformance catches a broken SUT that skips EOG stop" {
+    let sp = verify.spec<GenerateModel, GenerateModelState, GenerateAct>(GenerateModel { bug: 0 })
+    let found = sp.try_explore(.{ name: "generate_model_sut_eog" })
+    let broken = BrokenGenerateSut { sut: new_sut(), bug: 3 }
+    let proof = sp.try_conform(found.space, mut broken, .{ name: "generate_model_sut_eog" })
+    let verdict = verify.breaks("sut-eog", proof, op: .Some("run"), kind: .Some(verify.FailureKind.ConformDrift))
+    verdict.assert_caught()
+}
+
+test "generate model: conformance catches a broken SUT that draws RNG when greedy" {
+    let sp = verify.spec<GenerateModel, GenerateModelState, GenerateAct>(GenerateModel { bug: 0 })
+    let found = sp.try_explore(.{ name: "generate_model_sut_greedy" })
+    let broken = BrokenGenerateSut { sut: new_sut(), bug: 4 }
+    let proof = sp.try_conform(found.space, mut broken, .{ name: "generate_model_sut_greedy" })
+    let verdict = verify.breaks("sut-greedy", proof, op: .Some("run"), kind: .Some(verify.FailureKind.ConformDrift))
+    verdict.assert_caught()
+}
+
+test "generate model: conformance catches a broken SUT that does not grow the cache" {
+    let sp = verify.spec<GenerateModel, GenerateModelState, GenerateAct>(GenerateModel { bug: 0 })
+    let found = sp.try_explore(.{ name: "generate_model_sut_cache" })
+    let broken = BrokenGenerateSut { sut: new_sut(), bug: 5 }
+    let proof = sp.try_conform(found.space, mut broken, .{ name: "generate_model_sut_cache" })
+    let verdict = verify.breaks("sut-cache", proof, op: .Some("run"), kind: .Some(verify.FailureKind.ConformDrift))
+    verdict.assert_caught()
+}
+
+test "generate model: conformance catches a broken SUT that over-generates" {
+    let sp = verify.spec<GenerateModel, GenerateModelState, GenerateAct>(GenerateModel { bug: 0 })
+    let found = sp.try_explore(.{ name: "generate_model_sut_max" })
+    let broken = BrokenGenerateSut { sut: new_sut(), bug: 6 }
+    let proof = sp.try_conform(found.space, mut broken, .{ name: "generate_model_sut_max" })
+    let verdict = verify.breaks("sut-max", proof, op: .Some("run"), kind: .Some(verify.FailureKind.ConformDrift))
+    verdict.assert_caught()
+}
+
+test "generate model: conformance catches a broken SUT that counts EOG" {
+    let sp = verify.spec<GenerateModel, GenerateModelState, GenerateAct>(GenerateModel { bug: 0 })
+    let found = sp.try_explore(.{ name: "generate_model_sut_eogcount" })
+    let broken = BrokenGenerateSut { sut: new_sut(), bug: 7 }
+    let proof = sp.try_conform(found.space, mut broken, .{ name: "generate_model_sut_eogcount" })
+    let verdict = verify.breaks("sut-eogcount", proof, op: .Some("run"), kind: .Some(verify.FailureKind.ConformDrift))
+    verdict.assert_caught()
+}
+
+test "generate model: conformance catches a broken SUT that hides RNG draws" {
+    let sp = verify.spec<GenerateModel, GenerateModelState, GenerateAct>(GenerateModel { bug: 0 })
+    let found = sp.try_explore(.{ name: "generate_model_sut_rng" })
+    let broken = BrokenGenerateSut { sut: new_sut(), bug: 8 }
+    let proof = sp.try_conform(found.space, mut broken, .{ name: "generate_model_sut_rng" })
+    let verdict = verify.breaks("sut-rng", proof, op: .Some("run"), kind: .Some(verify.FailureKind.ConformDrift))
+    verdict.assert_caught()
+}

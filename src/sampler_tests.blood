@@ -1,0 +1,102 @@
+namespace qmd.sampler_tests
+
+test "sampler: mt19937 matches std::mt19937 seed 42" {
+    let rng: qmd.sampler.Mt19937 = qmd.sampler.mt19937_new(42u32)
+    let want: [u32; 5] = [1608637542u32, 3421126067u32, 4083286876u32, 787846414u32, 3143890026u32]
+    for i in 0..5u64 {
+        let got: u32 = qmd.sampler.mt19937_next(mut rng)
+        assert got == want[i]
+    }
+}
+
+test "sampler: uniform_double matches std::uniform_real_distribution" {
+    let rng: qmd.sampler.Mt19937 = qmd.sampler.mt19937_new(42u32)
+    let want: [f64; 5] = [0.79654298428784598f64, 0.18343478789336848f64, 0.77969099761266125f64, 0.59685016158005655f64, 0.44583275754843343f64]
+    for i in 0..5u64 {
+        let got: f64 = qmd.sampler.uniform_double(mut rng)
+        assert std.f64.abs(got - want[i]) < 1e-15f64
+    }
+}
+
+test "sampler: mt19937 twist matches std::mt19937 after 624 draws" {
+    let rng: qmd.sampler.Mt19937 = qmd.sampler.mt19937_new(42u32)
+    for _ in 0..624u64 {
+        let _x: u32 = qmd.sampler.mt19937_next(mut rng)
+    }
+    // C++ std::mt19937(42) output 624 (0-based) is 108880612.
+    let got: u32 = qmd.sampler.mt19937_next(mut rng)
+    assert got == 108880612u32
+}
+
+test "sampler: greedy argmax picks first maximum" {
+    let logits: Vec<f32> = [1.0f32, 3.0f32, 3.0f32, 2.0f32]
+    assert qmd.sampler.argmax_token(logits) == 1u64
+    let empty: Vec<f32> = []
+    assert qmd.sampler.argmax_token(empty) == 0u64
+}
+
+test "sampler: greedy does not advance the rng" {
+    let logits: Vec<f32> = [0.1f32, 2.0f32, 0.5f32]
+    let rng: qmd.sampler.Mt19937 = qmd.sampler.mt19937_new(42u32)
+    let before: u32 = rng.state[0]
+    let idx_before: u64 = rng.index
+    let tok: u64 = qmd.sampler.sample_token(logits, qmd.sampler.SamplerConfig.greedy(), mut rng)
+    assert tok == 1u64
+    assert rng.state[0] == before
+    assert rng.index == idx_before
+}
+
+test "sampler: default chain matches C++ reference sequence" {
+    let logits: Vec<f32> = []
+    for i in 0..50u64 {
+        let v: f32 = std.f32.sin(i.to_f32()) * 3.0f32 + (i % 7u64).to_f32() * 0.1f32
+        logits.push(v)
+    }
+    let want: [u64; 10] = [45u64, 27u64, 26u64, 8u64, 39u64, 33u64, 2u64, 46u64, 20u64, 15u64]
+    let rng: qmd.sampler.Mt19937 = qmd.sampler.mt19937_new(42u32)
+    for step in 0..10u64 {
+        let tok: u64 = qmd.sampler.sample_token(logits, qmd.sampler.SamplerConfig.default(), mut rng)
+        assert tok == want[step]
+        logits[tok] = logits[tok] - 1.5f32
+    }
+}
+
+test "sampler: top_k 1 always picks the argmax" {
+    let logits: Vec<f32> = [0.2f32, 0.4f32, 5.0f32, 0.1f32]
+    let cfg: qmd.sampler.SamplerConfig = qmd.sampler.SamplerConfig { temp: 0.7f32, top_k: 1u64, top_p: 1.0f32, seed: 42u64, greedy: false }
+    let rng: qmd.sampler.Mt19937 = qmd.sampler.mt19937_new(42u32)
+    for _ in 0..5u64 {
+        let tok: u64 = qmd.sampler.sample_token(logits, cfg, mut rng)
+        assert tok == 2u64
+    }
+}
+
+test "sampler: top_p keeps only the dominant token when it exceeds p" {
+    let logits: Vec<f32> = [10.0f32, 0.0f32, 0.0f32, 0.0f32]
+    let cfg: qmd.sampler.SamplerConfig = qmd.sampler.SamplerConfig { temp: 1.0f32, top_k: 0u64, top_p: 0.9f32, seed: 7u64, greedy: false }
+    let rng: qmd.sampler.Mt19937 = qmd.sampler.mt19937_new(7u32)
+    for _ in 0..5u64 {
+        let tok: u64 = qmd.sampler.sample_token(logits, cfg, mut rng)
+        assert tok == 0u64
+    }
+}
+
+test "sampler: same seed yields the same sequence" {
+    let logits: Vec<f32> = []
+    for i in 0..32u64 {
+        logits.push((i % 5u64).to_f32() * 0.3f32 + 0.1f32)
+    }
+    let r1: qmd.sampler.Mt19937 = qmd.sampler.mt19937_new(42u32)
+    let r2: qmd.sampler.Mt19937 = qmd.sampler.mt19937_new(42u32)
+    for _ in 0..8u64 {
+        let a: u64 = qmd.sampler.sample_token(logits, qmd.sampler.SamplerConfig.default(), mut r1)
+        let b: u64 = qmd.sampler.sample_token(logits, qmd.sampler.SamplerConfig.default(), mut r2)
+        assert a == b
+    }
+}
+
+test "sampler: empty logits return 0" {
+    let empty: Vec<f32> = []
+    let rng: qmd.sampler.Mt19937 = qmd.sampler.mt19937_new(1u32)
+    assert qmd.sampler.sample_token(empty, qmd.sampler.SamplerConfig.default(), mut rng) == 0u64
+}

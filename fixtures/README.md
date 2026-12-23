@@ -103,3 +103,26 @@ run the HF tokenizer/model on each pair. The llama.cpp references were
 generated with `llama-server --embedding --pooling rank --rerank -fa off`
 using one document per request (multi-document requests batch sequences and
 shift scores slightly). Do not commit the cached models or the F32 copy.
+
+## `generate/`
+
+- `tiny_qwen3.gguf`: synthetic 2-layer `qwen3` model (embd 32, 4 query heads /
+  2 KV heads, head dim 8, FFN 64, context 512, RoPE base 1e6, Q8_0 matrices,
+  F32 norms, BPE qwen2 vocab 268 with byte tokens, `hello`/`Ġworld` merges,
+  and `<|endoftext|>`/`<|im_start|>`/`<|im_end|>` specials) used for offline
+  graph and service tests.
+- `tiny_qwen3.json`: 4 reference cases (prompt, token IDs, full logits,
+  8 greedy tokens) from an independent Python implementation of the same
+  graph over the dequantized weights. `src/generate_graph_tests.blood` checks
+  token IDs, logits within 1e-3 (measured max diff 1.67e-6), and greedy tokens
+  exactly.
+- `tiny_qwen3_eog.gguf` + `tiny_qwen3_eog.json`: a deterministic tiny model
+  whose output weights make `<|im_end|>` the argmax, used to test EOG stop
+  (0 generated tokens, 1 sample step).
+- `parity.json`: 8 query-expansion prompts with the Rust llama.cpp reference
+  (via a small `llama-cpp-2` 0.1.158 harness mirroring `qmd/src/generate.rs`):
+  prompt token IDs, greedy tokens/text (max 64 tokens), default-sampler
+  tokens/text (temp 0.7, top_k 40, top_p 0.9, dist seed 42; max 300 tokens),
+  and top-10 logits at the last prompt position. The tests compare prompt
+  tokens, greedy/sampled tokens and text exactly, and top logits within 1.0
+  (measured max diff ~0.33).

@@ -3,9 +3,10 @@
 Status: Phase 0 feasibility study (2026-12-23); Phase 3a engine core
 implemented (2026-12-23); Phase 3b EmbeddingGemma graph + GGUF embedding
 engine implemented (2026-12-23); Phase 3c BERT reranker graph + GGUF rerank
-engine implemented (2026-12-23). This document covers the three GGUF models
-qmd v1.3.0 uses and the path to running them in pure Blood: no Rust, no C, no
-FFI, no llama.cpp.
+engine implemented (2026-12-23); Phase 3d Qwen3 generation graph + KV
+cache/sampler + GGUF generation engine implemented (2026-12-23). This document
+covers the three GGUF models qmd v1.3.0 uses and the path to running them in
+pure Blood: no Rust, no C, no FFI, no llama.cpp.
 
 ## Phase 3a implementation status
 
@@ -124,8 +125,53 @@ pure Blood:
   behavior, and the GGUF rerank service layers; `src/bench_rerank_tests.blood`
   is the gated benchmark.
 
-Remaining phases: Qwen3 generation graph + KV cache + sampler (3d), and
-engine/CLI/MCP integration.
+## Phase 3d implementation status
+
+The Qwen3 generation graph, KV cache, sampler chain, and GGUF generation
+engine are implemented and tested in pure Blood:
+
+- **Graph** (`src/generate_graph.blood`): `Qwen3Model`/`load_qwen3_with`,
+  token embedding lookup, per-head Q/K RMSNorm, NEOX RoPE (base 1e6), causal
+  GQA 2:1 attention over an f32 KV cache (`KvCache`, `kv_cache_new`,
+  `kv_cache_append`, `kv_cache_read_k`/`v`, `attention_decode`), SwiGLU FFN,
+  final RMSNorm + `output.weight` (or `token_embd.weight`) logits, and the
+  decode loop (`generate_tokens_impl`, `generate_text`, `generate_text_par`,
+  `generate_greedy`) with EOG stop (`qmd.tokenizer.is_eog`) and context limit.
+  Matvecs reuse `qmd.compute.matvec_quant` (sequential) and
+  `qmd.compute_par.matvec_quant_par` (row-parallel).
+- **Sampler** (`src/sampler.blood`): MT19937 (`std::mt19937`), uniform double
+  (`std::generate_canonical<double, 53>`), temp 0.7, top_k 40, top_p 0.9,
+  dist seed 42, and greedy argmax; matches a C++ reference sequence exactly.
+- **Service layer** (`src/generate.blood`): `load_default_gguf` honors
+  `QMD_GENERATE_MODEL`, `QMD_MAX_TOKENS` (context limit, clamped to the model
+  context length), and the model cache path helpers; `GgufGeneration`
+  (row-parallel) and `GgufGenerationSeq` (sequential) implement the Phase 2
+  `GenerationEngine` service (`generate`, `expand_query` via the expansion
+  prompt + `parse_expanded_queries`). `RemoteGeneration`/`NoopGeneration`
+  unchanged.
+- **Fixtures** (`fixtures/generate/`): `tiny_qwen3.gguf` + `tiny_qwen3.json`
+  (2-layer synthetic Qwen3, Q8_0 weights, BPE qwen2 vocab 268, 4 cases, max
+  logit diff 1.67e-6), `tiny_qwen3_eog.gguf` + `tiny_qwen3_eog.json` (EOG
+  stop), and `parity.json` (8 query-expansion prompts with Rust llama.cpp
+  greedy and default-sampler token/text outputs plus top-10 logits).
+- **Parity**: greedy and sampled token sequences and detokenized text match
+  the Rust llama.cpp reference exactly on the full 8-query corpus (see the
+  README Phase 3d section for counts); top-10 logits differ by at most ~0.33
+  because the pure engine dequantizes weights to f32 while llama.cpp uses
+  quantized dot products.
+- **Benchmark** (Mikasa M4 Max, 14 threads, release, 300 tokens including
+  logits, prompt 55 tokens): sequential 315.97 s (0.95 tok/s); row-parallel
+  33.88 s (8.86 tok/s), speedup 9.33×, max logit diff 0.0; end-to-end
+  `generate_text_par` with the default sampler for 300 tokens: 38.86 s.
+- **Tests**: 355 tests pass (`blood check`, `blood test`, `blood lint`,
+  `blood build` green). `src/generate_graph_tests.blood` covers graph
+  components, tiny-model parity, gated real-model parity, loader/env, and the
+  GGUF generation service; `src/bench_generate_tests.blood` is the gated
+  benchmark; `src/verify/generate_model.blood` models the generation loop and
+  KV cache state machine with 18 tests.
+
+Remaining phases: engine facade / CLI / MCP integration (Phase 4) and the
+parity audit against the Rust binary (Phase 5).
 
 ## 1. What `pkg/gguf` gives us
 

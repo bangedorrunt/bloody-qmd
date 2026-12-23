@@ -1,0 +1,727 @@
+namespace qmd.generate_graph_tests
+
+priv fn read_u64_array(c: std.json.Cursor) -> Vec<u64> fails { std.json.Bad } {
+    let out: Vec<u64> = []
+    let it: std.json.Cursor = c
+    loop {
+        let next: Option<std.json.Cursor> = it.next_elem()?
+        match next {
+            .Some(e) => out.push(e.as_u64()?),
+            .None => break,
+        }
+    }
+    out
+}
+
+priv fn read_f32_array(c: std.json.Cursor) -> Vec<f32> fails { std.json.Bad } {
+    let out: Vec<f32> = []
+    let it: std.json.Cursor = c
+    loop {
+        let next: Option<std.json.Cursor> = it.next_elem()?
+        match next {
+            .Some(e) => out.push(e.as_f64()?.to_f32()),
+            .None => break,
+        }
+    }
+    out
+}
+
+priv fn prompt_logits(
+    model: qmd.generate_graph.Qwen3Model,
+    tokens: [u64],
+) -> Vec<f32> needs { std.tasks.Tasks } fails { qmd.error.Error } {
+    let capacity: u64 = tokens.len()
+    let cache: qmd.generate_graph.KvCache = qmd.generate_graph.kv_cache_new(
+        model.cfg.block_count,
+        model.cfg.n_kv_heads,
+        model.cfg.head_dim,
+        capacity,
+    )
+    let rope: qmd.embed_graph.RopeTable = qmd.embed_graph.build_rope_table(model.cfg.rope_base, capacity, model.cfg.head_dim)
+    let hidden: Vec<f32> = qmd.embed_graph.zeros_f32(model.cfg.embd)
+    for i in 0..tokens.len() {
+        let hd: [f32] = hidden.slice_mut(0u64, model.cfg.embd)
+        if !qmd.generate_graph.forward_token_hidden_impl(model, mut cache, tokens[i], i, rope, false, mut hd) {
+            fail qmd.error.Error.Model("forward failed")
+        }
+    }
+    let logits: Vec<f32> = qmd.embed_graph.zeros_f32(model.cfg.vocab_size)
+    {
+        let ld: [f32] = logits.slice_mut(0u64, model.cfg.vocab_size)
+        if !qmd.generate_graph.compute_logits_impl(model, hidden, mut ld, false) {
+            fail qmd.error.Error.Model("logits failed")
+        }
+    }
+    logits
+}
+
+test "generate_graph: load tiny model and dimensions" {
+    provide { std.sys.SystemFs } {
+        let model = qmd.generate_graph.load_qwen3_with("fixtures/generate/tiny_qwen3.gguf")?
+        assert model.cfg.block_count == 2u64
+        assert model.cfg.embd == 32u64
+        assert model.cfg.ffn == 64u64
+        assert model.cfg.n_heads == 4u64
+        assert model.cfg.n_kv_heads == 2u64
+        assert model.cfg.head_dim == 8u64
+        assert model.cfg.context_length == 512u64
+        assert model.cfg.vocab_size == 268u64
+        assert model.layers.len() == 2u64
+        assert model.max_tokens == 512u64
+        assert model.output is .Some(_)
+        let toks: Vec<u64> = qmd.tokenizer.tokenize(model.vocab, "hello world", qmd.tokenizer.TokenizeOptions.default())
+        assert toks.len() == 2u64
+        assert toks[0] == 259u64 && toks[1] == 264u64
+    }
+}
+
+test "generate_graph: tiny model logits and greedy tokens match reference" {
+    provide { std.sys.SystemFs, std.tasks.PoolTasks } {
+        let model = qmd.generate_graph.load_qwen3_with("fixtures/generate/tiny_qwen3.gguf")?
+        let text: str = std.sys.Fs.read_text("fixtures/generate/tiny_qwen3.json")?
+        let bytes: [u8] = text
+        let root: std.json.Cursor = std.json.Cursor.new(bytes)
+        let cases: std.json.Cursor = root.field("cases")?
+        let it: std.json.Cursor = cases
+        let count: u64 = 0u64
+        let max_diff: f32 = 0.0f32
+        loop {
+            let next: Option<std.json.Cursor> = it.next_elem()?
+            match next {
+                .Some(c) => {
+                    let prompt: str = c.field("prompt")?.as_str()?
+                    let want_tokens: Vec<u64> = read_u64_array(c.field("prompt_tokens")?)?
+                    let want_logits: Vec<f32> = read_f32_array(c.field("logits")?)?
+                    let want_greedy: Vec<u64> = read_u64_array(c.field("greedy_tokens")?)?
+                    let got_tokens: Vec<u64> = qmd.tokenizer.tokenize(model.vocab, prompt, qmd.tokenizer.TokenizeOptions.default())
+                    assert got_tokens == want_tokens
+                    let logits: Vec<f32> = prompt_logits(model, got_tokens)?
+                    assert logits.len() == want_logits.len()
+                    for i in 0..logits.len() {
+                        let d: f32 = std.f32.abs(logits[i] - want_logits[i])
+                        if d > max_diff { max_diff = d }
+                        assert d < 1e-3f32
+                    }
+                    let res: qmd.generate_graph.GenResult = qmd.generate_graph.generate_greedy(model, prompt, 8u64)?
+                    assert res.tokens == want_greedy
+                    assert res.stopped_eog == false
+                    assert res.steps == 8u64
+                    count += 1u64
+                },
+                .None => break,
+            }
+        }
+        assert count == 4u64
+        let _x = dbg("tiny qwen3: ${count} cases, max logit diff ${max_diff}")
+    }
+}
+
+test "generate_graph: tiny eog model stops on EOG" {
+    provide { std.sys.SystemFs, std.tasks.Tasks.Deterministic } {
+        let model = qmd.generate_graph.load_qwen3_with("fixtures/generate/tiny_qwen3_eog.gguf")?
+        let text: str = std.sys.Fs.read_text("fixtures/generate/tiny_qwen3_eog.json")?
+        let bytes: [u8] = text
+        let root: std.json.Cursor = std.json.Cursor.new(bytes)
+        let eos: u64 = root.field("eos_id")?.as_u64()?
+        let cases: std.json.Cursor = root.field("cases")?
+        let it: std.json.Cursor = cases
+        let .Some(c) = it.next_elem()? else { fail qmd.error.Error.Model("missing eog case") }
+        let prompt: str = c.field("prompt")?.as_str()?
+        let want_logits: Vec<f32> = read_f32_array(c.field("logits")?)?
+        let toks: Vec<u64> = qmd.tokenizer.tokenize(model.vocab, prompt, qmd.tokenizer.TokenizeOptions.default())
+        let logits: Vec<f32> = prompt_logits(model, toks)?
+        assert qmd.sampler.argmax_token(logits) == eos
+        for i in 0..logits.len() {
+            assert std.f32.abs(logits[i] - want_logits[i]) < 1e-3f32
+        }
+        let res: qmd.generate_graph.GenResult = qmd.generate_graph.generate_greedy(model, prompt, 8u64)?
+        assert res.tokens.len() == 0u64
+        assert res.stopped_eog == true
+        assert res.steps == 1u64
+        assert res.text == ""
+    }
+}
+
+test "generate_graph: kv cache append and read roundtrip" {
+    let cache: qmd.generate_graph.KvCache = qmd.generate_graph.kv_cache_new(2u64, 2u64, 4u64, 8u64)
+    assert cache.len == 0u64
+    let k0: Vec<f32> = [1.0f32, 2.0f32, 3.0f32, 4.0f32, 5.0f32, 6.0f32, 7.0f32, 8.0f32]
+    let v0: Vec<f32> = [8.0f32, 7.0f32, 6.0f32, 5.0f32, 4.0f32, 3.0f32, 2.0f32, 1.0f32]
+    assert qmd.generate_graph.kv_cache_append(mut cache, 1u64, 3u64, k0, v0)
+    let out_k: Vec<f32> = qmd.embed_graph.zeros_f32(8u64)
+    let out_v: Vec<f32> = qmd.embed_graph.zeros_f32(8u64)
+    let kd: [f32] = out_k.slice_mut(0u64, 8u64)
+    let vd: [f32] = out_v.slice_mut(0u64, 8u64)
+    assert qmd.generate_graph.kv_cache_read_k(cache, 1u64, 3u64, mut kd)
+    assert qmd.generate_graph.kv_cache_read_v(cache, 1u64, 3u64, mut vd)
+    for i in 0..8u64 {
+        assert out_k[i] == k0[i]
+        assert out_v[i] == v0[i]
+    }
+    let other_k: Vec<f32> = qmd.embed_graph.zeros_f32(8u64)
+    {
+        let okd: [f32] = other_k.slice_mut(0u64, 8u64)
+        assert qmd.generate_graph.kv_cache_read_k(cache, 0u64, 3u64, mut okd)
+    }
+    for i in 0..8u64 {
+        assert other_k[i] == 0.0f32
+    }
+    assert !qmd.generate_graph.kv_cache_append(mut cache, 2u64, 0u64, k0, v0)
+    assert !qmd.generate_graph.kv_cache_append(mut cache, 0u64, 8u64, k0, v0)
+    {
+        let okd: [f32] = other_k.slice_mut(0u64, 8u64)
+        assert !qmd.generate_graph.kv_cache_read_k(cache, 0u64, 8u64, mut okd)
+    }
+}
+
+test "generate_graph: causal attention matches naive softmax" {
+    let cache: qmd.generate_graph.KvCache = qmd.generate_graph.kv_cache_new(1u64, 2u64, 4u64, 8u64)
+    let seq: u64 = 4u64
+    let n_heads: u64 = 4u64
+    let head_dim: u64 = 4u64
+    let kv_dim: u64 = 8u64
+    let q: Vec<f32> = []
+    for i in 0..(seq * n_heads * head_dim) {
+        q.push(((i * 11u64) % 19u64).to_f32() * 0.1f32 - 0.8f32)
+    }
+    for pos in 0..seq {
+        let k: Vec<f32> = []
+        let v: Vec<f32> = []
+        for i in 0..kv_dim {
+            k.push(((pos * 7u64 + i * 5u64) % 17u64).to_f32() * 0.1f32 - 0.7f32)
+            v.push(((pos * 3u64 + i * 13u64) % 23u64).to_f32() * 0.1f32 - 0.5f32)
+        }
+        assert qmd.generate_graph.kv_cache_append(mut cache, 0u64, pos, k, v)
+    }
+    let scale: f32 = 1.0f32 / std.f32.sqrt(head_dim.to_f32())
+    let group: u64 = n_heads / 2u64
+    for pos in 0..seq {
+        let got: Vec<f32> = qmd.embed_graph.zeros_f32(n_heads * head_dim)
+        {
+            let gd: [f32] = got.slice_mut(0u64, n_heads * head_dim)
+            let qp: [f32] = q[pos * n_heads * head_dim..(pos + 1u64) * n_heads * head_dim]
+            assert qmd.generate_graph.attention_decode(cache, 0u64, n_heads, qp, pos, mut gd)
+        }
+        for h in 0..n_heads {
+            let kv_h: u64 = h / group
+            let q_off: u64 = (pos * n_heads + h) * head_dim
+            let scores: Vec<f32> = []
+            let max_s: f32 = -1e30f32
+            for j in 0..=pos {
+                let k_off: u64 = (j * 2u64 + kv_h) * head_dim
+                let s: f32 = 0.0f32
+                for d in 0..head_dim {
+                    s += q[q_off + d] * cache.k[k_off + d]
+                }
+                let sc: f32 = s * scale
+                scores.push(sc)
+                if sc > max_s { max_s = sc }
+            }
+            let sum: f32 = 0.0f32
+            for j in 0..=pos {
+                let e: f32 = std.f32.exp(scores[j] - max_s)
+                scores[j] = e
+                sum += e
+            }
+            for d in 0..head_dim {
+                let want: f32 = 0.0f32
+                for j in 0..=pos {
+                    let v_off: u64 = (j * 2u64 + kv_h) * head_dim
+                    want += (scores[j] / sum) * cache.v[v_off + d]
+                }
+                assert std.f32.abs(got[h * head_dim + d] - want) < 1e-5f32
+            }
+        }
+    }
+}
+
+test "generate_graph: per-head rms norm matches manual" {
+    let x: Vec<f32> = [1.0f32, 2.0f32, 3.0f32, 4.0f32, -1.0f32, 0.5f32, 2.0f32, -3.0f32]
+    let w: Vec<f32> = [1.0f32, 0.5f32, 1.5f32, 2.0f32]
+    let want: Vec<f32> = x.clone()
+    for h in 0..2u64 {
+        let off: u64 = h * 4u64
+        let sum_sq: f32 = 0.0f32
+        for i in 0..4u64 {
+            sum_sq += want[off + i] * want[off + i]
+        }
+        let scale: f32 = 1.0f32 / std.f32.sqrt(sum_sq / 4.0f32 + 1e-6f32)
+        for i in 0..4u64 {
+            want[off + i] = want[off + i] * scale * w[i]
+        }
+    }
+    {
+        let xd: [f32] = x.slice_mut(0u64, 8u64)
+        assert qmd.generate_graph.rms_norm_heads(mut xd, 2u64, 4u64, w, 1e-6f32)
+    }
+    for i in 0..8u64 {
+        assert std.f32.abs(x[i] - want[i]) < 1e-5f32
+    }
+    {
+        let xd: [f32] = x.slice_mut(0u64, 8u64)
+        assert !qmd.generate_graph.rms_norm_heads(mut xd, 2u64, 4u64, [1.0f32, 2.0f32], 1e-6f32)
+    }
+}
+
+test "generate_graph: rope table at pos matches rope_neox_at" {
+    let base: f32 = 1000000.0f32
+    let head_dim: u64 = 8u64
+    let n_heads: u64 = 2u64
+    let table: qmd.embed_graph.RopeTable = qmd.embed_graph.build_rope_table(base, 16u64, head_dim)
+    let x: Vec<f32> = []
+    for i in 0..(n_heads * head_dim) {
+        x.push(((i * 7u64) % 13u64).to_f32() * 0.2f32 - 1.0f32)
+    }
+    let want: Vec<f32> = x.clone()
+    {
+        let wd: [f32] = want.slice_mut(0u64, n_heads * head_dim)
+        assert qmd.compute.rope_neox_at(mut wd, 5u64, n_heads, head_dim, base)
+    }
+    {
+        let xd: [f32] = x.slice_mut(0u64, n_heads * head_dim)
+        assert qmd.generate_graph.apply_rope_table_at(mut xd, 5u64, n_heads, head_dim, table)
+    }
+    for i in 0..(n_heads * head_dim) {
+        assert std.f32.abs(x[i] - want[i]) < 1e-5f32
+    }
+    {
+        let xd: [f32] = x.slice_mut(0u64, n_heads * head_dim)
+        assert !qmd.generate_graph.apply_rope_table_at(mut xd, 16u64, n_heads, head_dim, table)
+    }
+}
+
+test "generate_graph: sequential and row-parallel match" {
+    provide { std.sys.SystemFs, std.tasks.PoolTasks } {
+        let model = qmd.generate_graph.load_qwen3_with("fixtures/generate/tiny_qwen3.gguf")?
+        let seq: qmd.generate_graph.GenResult = qmd.generate_graph.generate_greedy(model, "hello world", 8u64)?
+        let par: qmd.generate_graph.GenResult = qmd.generate_graph.generate_text_par(
+            model,
+            "hello world",
+            8u64,
+            qmd.sampler.SamplerConfig.greedy(),
+        )?
+        assert seq.tokens == par.tokens
+        assert seq.text == par.text
+        let toks: Vec<u64> = qmd.tokenizer.tokenize(model.vocab, "hello world", qmd.tokenizer.TokenizeOptions.default())
+        let l1: Vec<f32> = prompt_logits(model, toks)?
+        let capacity: u64 = toks.len()
+        let cache: qmd.generate_graph.KvCache = qmd.generate_graph.kv_cache_new(2u64, 2u64, 8u64, capacity)
+        let rope: qmd.embed_graph.RopeTable = qmd.embed_graph.build_rope_table(model.cfg.rope_base, capacity, 8u64)
+        let hidden: Vec<f32> = qmd.embed_graph.zeros_f32(32u64)
+        for i in 0..toks.len() {
+            let hd: [f32] = hidden.slice_mut(0u64, 32u64)
+            assert qmd.generate_graph.forward_token_hidden_impl(model, mut cache, toks[i], i, rope, true, mut hd)
+        }
+        let l2: Vec<f32> = qmd.embed_graph.zeros_f32(model.cfg.vocab_size)
+        {
+            let ld: [f32] = l2.slice_mut(0u64, model.cfg.vocab_size)
+            assert qmd.generate_graph.compute_logits_impl(model, hidden, mut ld, true)
+        }
+        for i in 0..l1.len() {
+            assert std.f32.abs(l1[i] - l2[i]) < 1e-4f32
+        }
+    }
+}
+
+test "generate_graph: context limit stops generation" {
+    provide { std.sys.SystemFs, std.tasks.Tasks.Deterministic } {
+        let model = qmd.generate_graph.load_qwen3_with("fixtures/generate/tiny_qwen3.gguf")?
+        let toks: Vec<u64> = qmd.tokenizer.tokenize(model.vocab, "hello world", qmd.tokenizer.TokenizeOptions.default())
+        let res: qmd.generate_graph.GenResult = qmd.generate_graph.generate_tokens_impl(
+            model,
+            toks,
+            10u64,
+            4u64,
+            qmd.sampler.SamplerConfig.greedy(),
+            false,
+        )?
+        assert res.tokens.len() == 2u64
+        assert res.steps == 2u64
+        assert res.stopped_eog == false
+        assert res.prompt_len == 2u64
+        let zero: qmd.generate_graph.GenResult = qmd.generate_graph.generate_tokens_impl(
+            model,
+            toks,
+            0u64,
+            4u64,
+            qmd.sampler.SamplerConfig.greedy(),
+            false,
+        )?
+        assert zero.tokens.len() == 0u64 && zero.steps == 0u64
+        let too_long: bool = try {
+            let _r = qmd.generate_graph.generate_tokens_impl(
+                model,
+                toks,
+                10u64,
+                1u64,
+                qmd.sampler.SamplerConfig.greedy(),
+                false,
+            )?
+            true
+        } catch {
+            qmd.error.Error.Model(_) => false
+            _ => ?
+        }
+        assert !too_long
+    }
+}
+
+test "generate_graph: invalid inputs fail cleanly" {
+    provide { std.sys.SystemFs, std.tasks.Tasks.Deterministic } {
+        let model = qmd.generate_graph.load_qwen3_with("fixtures/generate/tiny_qwen3.gguf")?
+        let empty_ok: bool = try {
+            let _r = qmd.generate_graph.generate_tokens_impl(
+                model,
+                [],
+                4u64,
+                64u64,
+                qmd.sampler.SamplerConfig.greedy(),
+                false,
+            )?
+            true
+        } catch {
+            qmd.error.Error.Model(_) => false
+            _ => ?
+        }
+        assert !empty_ok
+        let arch_ok: bool = try {
+            let _m = qmd.generate_graph.load_qwen3_with("fixtures/tiny.gguf")?
+            true
+        } catch {
+            qmd.error.Error.Model(_) => false
+            _ => ?
+        }
+        assert !arch_ok
+        let cache: qmd.generate_graph.KvCache = qmd.generate_graph.kv_cache_new(1u64, 1u64, 2u64, 2u64)
+        let rope: qmd.embed_graph.RopeTable = qmd.embed_graph.build_rope_table(10000.0f32, 2u64, 2u64)
+        let hidden: Vec<f32> = qmd.embed_graph.zeros_f32(32u64)
+        {
+            let hd: [f32] = hidden.slice_mut(0u64, 32u64)
+            assert !qmd.generate_graph.forward_token_hidden_impl(model, mut cache, 999999u64, 0u64, rope, false, mut hd)
+        }
+    }
+}
+
+test "generate_graph: GGUF generation service layer matches direct calls" {
+    provide { std.sys.SystemFs, std.tasks.PoolTasks } {
+        let model = qmd.generate_graph.load_qwen3_with("fixtures/generate/tiny_qwen3.gguf")?
+        let direct: str = qmd.generate.generate_text_with_model(model, "hello world", 4u64)?
+        let direct_par: str = qmd.generate.generate_text_with_model_par(model, "hello world", 4u64)?
+        assert direct == direct_par
+        provide { qmd.generate.GgufGenerationSeq(model) } {
+            let text: str = qmd.generate.GenerationEngine.generate("hello world", 4u64)?
+            assert text == direct
+            let queries = qmd.generate.GenerationEngine.expand_query("hello world", true)?
+            assert queries.len() > 0u64
+            let no_lex = qmd.generate.GenerationEngine.expand_query("hello world", false)?
+            for q in no_lex {
+                assert q.kind != qmd.search.QueryType.Lex
+            }
+        }
+        provide { qmd.generate.GgufGeneration(model) } {
+            let text: str = qmd.generate.GenerationEngine.generate("hello world", 4u64)?
+            assert text == direct
+        }
+    }
+}
+
+test "generate_graph: load_default_gguf honors cache path and env overrides" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let dir: str = "/tmp/qmd_generate_test_models"
+        std.sys.Fs.make_dir_all(dir)?
+        let data: Vec<u8> = std.sys.Fs.read("fixtures/generate/tiny_qwen3.gguf")?
+        std.sys.Fs.write("${dir}/qmd-query-expansion-1.7B-q4_k_m.gguf", data)?
+        std.sys.Fs.write("${dir}/custom.gguf", data)?
+        let env = std.sys.EnvMap.empty().set("HOME", "/tmp")?.set("LLM_CACHE_DIR", dir)?
+        provide { std.sys.Env.Fixed(env) } {
+            let model = qmd.generate.load_default_gguf()?
+            assert model.cfg.embd == 32u64
+            assert model.max_tokens == 512u64
+        }
+        let env_override = std.sys.EnvMap.empty().set("HOME", "/tmp")?.set("LLM_CACHE_DIR", dir)?.set("QMD_GENERATE_MODEL", "custom.gguf")?
+        provide { std.sys.Env.Fixed(env_override) } {
+            let model = qmd.generate.load_default_gguf()?
+            assert model.path.ends_with("custom.gguf")
+        }
+        let env_max = std.sys.EnvMap.empty().set("HOME", "/tmp")?.set("LLM_CACHE_DIR", dir)?.set("QMD_MAX_TOKENS", "16")?
+        provide { std.sys.Env.Fixed(env_max) } {
+            let model = qmd.generate.load_default_gguf()?
+            assert model.max_tokens == 16u64
+        }
+        let env_clamp = std.sys.EnvMap.empty().set("HOME", "/tmp")?.set("LLM_CACHE_DIR", dir)?.set("QMD_MAX_TOKENS", "9999")?
+        provide { std.sys.Env.Fixed(env_clamp) } {
+            let model = qmd.generate.load_default_gguf()?
+            assert model.max_tokens == 512u64
+        }
+        let env_missing = std.sys.EnvMap.empty().set("HOME", "/tmp")?.set("LLM_CACHE_DIR", "/tmp/qmd_generate_missing_models")?
+        provide { std.sys.Env.Fixed(env_missing) } {
+            let ok: bool = try {
+                let _m = qmd.generate.load_default_gguf()?
+                true
+            } catch {
+                qmd.error.Error.Model(_) => false
+                _ => ?
+            }
+            assert !ok
+        }
+        std.sys.Fs.remove("${dir}/qmd-query-expansion-1.7B-q4_k_m.gguf")?
+        std.sys.Fs.remove("${dir}/custom.gguf")?
+    }
+}
+
+priv fn read_top_logits(c: std.json.Cursor) -> Vec<(u64, f32)> fails { std.json.Bad } {
+    let out: Vec<(u64, f32)> = []
+    let it: std.json.Cursor = c
+    loop {
+        let next: Option<std.json.Cursor> = it.next_elem()?
+        match next {
+            .Some(pair) => {
+                let pit: std.json.Cursor = pair
+                let .Some(idc) = pit.next_elem()? else { break }
+                let id: u64 = idc.as_u64()?
+                let .Some(vc) = pit.next_elem()? else { break }
+                let v: f32 = vc.as_f64()?.to_f32()
+                out.push((id, v))
+            },
+            .None => break,
+        }
+    }
+    out
+}
+
+struct GenParityCase {
+    query: str
+    prompt_tokens: Vec<u64>
+    greedy_tokens: Vec<u64>
+    greedy_text: str
+    sample_tokens: Vec<u64>
+    sample_text: str
+    top_logits: Vec<(u64, f32)>
+}
+
+priv fn parse_gen_parity(root: std.json.Cursor) -> Vec<GenParityCase> fails { std.json.Bad } {
+    let cases: Vec<GenParityCase> = []
+    let it: std.json.Cursor = root.field("cases")?
+    loop {
+        let next: Option<std.json.Cursor> = it.next_elem()?
+        match next {
+            .Some(c) => {
+                cases.push(GenParityCase {
+                    query: c.field("query")?.as_str()?,
+                    prompt_tokens: read_u64_array(c.field("prompt_tokens")?)?,
+                    greedy_tokens: read_u64_array(c.field("greedy_tokens")?)?,
+                    greedy_text: c.field("greedy_text")?.as_str()?,
+                    sample_tokens: read_u64_array(c.field("sample_tokens")?)?,
+                    sample_text: c.field("sample_text")?.as_str()?,
+                    top_logits: read_top_logits(c.field("top_logits")?)?,
+                })
+            },
+            .None => break,
+        }
+    }
+    cases
+}
+
+priv fn cached_generate_model_path() -> Option<str> needs { std.sys.Env, std.sys.Fs } {
+    let home: str = match std.sys.Env.var("HOME") {
+        .Some(h) => h
+        .None => return .None
+    }
+    let path: str = "${home}/.cache/qmd/models/qmd-query-expansion-1.7B-q4_k_m.gguf"
+    let exists: bool = try { std.sys.Fs.exists(path)? } catch { std.sys.IoError { .. } => false }
+    if exists { .Some(path) } else { .None }
+}
+
+@derive(Copy)
+struct GenCheckResult {
+    max_top_diff: f32
+    greedy_prefix: u64
+    greedy_exact: bool
+    greedy_len: u64
+    sample_prefix: u64
+    sample_exact: bool
+    sample_len: u64
+}
+
+priv fn check_gen_case(
+    model: qmd.generate_graph.Qwen3Model,
+    c: GenParityCase,
+    greedy_limit: u64,
+    sample_limit: u64,
+) -> GenCheckResult needs { std.tasks.Tasks } fails { qmd.error.Error } {
+    let prompt: str = qmd.generate.expand_prompt(c.query)
+    let toks: Vec<u64> = qmd.tokenizer.tokenize(model.vocab, prompt, qmd.tokenizer.TokenizeOptions.default())
+    assert toks == c.prompt_tokens
+    // Top logits at the last prompt position.
+    let capacity: u64 = toks.len()
+    let cache: qmd.generate_graph.KvCache = qmd.generate_graph.kv_cache_new(
+        model.cfg.block_count,
+        model.cfg.n_kv_heads,
+        model.cfg.head_dim,
+        capacity,
+    )
+    let rope: qmd.embed_graph.RopeTable = qmd.embed_graph.build_rope_table(model.cfg.rope_base, capacity, model.cfg.head_dim)
+    let hidden: Vec<f32> = qmd.embed_graph.zeros_f32(model.cfg.embd)
+    for i in 0..toks.len() {
+        let hd: [f32] = hidden.slice_mut(0u64, model.cfg.embd)
+        assert qmd.generate_graph.forward_token_hidden_impl(model, mut cache, toks[i], i, rope, true, mut hd)
+    }
+    let logits: Vec<f32> = qmd.embed_graph.zeros_f32(model.cfg.vocab_size)
+    {
+        let ld: [f32] = logits.slice_mut(0u64, model.cfg.vocab_size)
+        assert qmd.generate_graph.compute_logits_impl(model, hidden, mut ld, true)
+    }
+    let top: Vec<(u64, f32)> = []
+    for i in 0..logits.len() {
+        top.push((i, logits[i]))
+    }
+    top.sort_by({ (a: (u64, f32), b: (u64, f32)) -> Ordering => {
+        if a.1 > b.1 { .Less } else if a.1 < b.1 { .Greater } else { a.0.cmp(b.0) }
+    } })
+    let max_top_diff: f32 = 0.0f32
+    let (ref_top_id, _): (u64, f32) = c.top_logits[0]
+    assert top[0].0 == ref_top_id
+    for i in 0..c.top_logits.len() {
+        let (want_id, want_logit): (u64, f32) = c.top_logits[i]
+        let got_logit: f32 = logits[want_id]
+        let d: f32 = std.f32.abs(got_logit - want_logit)
+        if d > max_top_diff { max_top_diff = d }
+        assert d < 1.0f32
+    }
+    // Greedy tokens.
+    let glen: u64 = if greedy_limit > 0u64 && greedy_limit < c.greedy_tokens.len() {
+        greedy_limit
+    } else {
+        c.greedy_tokens.len()
+    }
+    let g: qmd.generate_graph.GenResult = qmd.generate_graph.generate_text_par(
+        model,
+        prompt,
+        glen,
+        qmd.sampler.SamplerConfig.greedy(),
+    )?
+    assert g.tokens.len() == glen
+    let greedy_prefix: u64 = 0u64
+    for i in 0..glen {
+        if g.tokens[i] == c.greedy_tokens[i] {
+            greedy_prefix += 1u64
+        } else {
+            break
+        }
+    }
+    let greedy_exact: bool = greedy_prefix == glen
+    if greedy_exact && glen == c.greedy_tokens.len() {
+        assert g.text == c.greedy_text
+    }
+    // Default sampler chain.
+    let slen: u64 = if sample_limit > 0u64 && sample_limit < c.sample_tokens.len() {
+        sample_limit
+    } else {
+        c.sample_tokens.len()
+    }
+    let s: qmd.generate_graph.GenResult = qmd.generate_graph.generate_text_par(
+        model,
+        prompt,
+        slen,
+        qmd.sampler.SamplerConfig.default(),
+    )?
+    assert s.tokens.len() == slen
+    let sample_prefix: u64 = 0u64
+    for i in 0..slen {
+        if s.tokens[i] == c.sample_tokens[i] {
+            sample_prefix += 1u64
+        } else {
+            break
+        }
+    }
+    let sample_exact: bool = sample_prefix == slen
+    if sample_exact && slen == c.sample_tokens.len() {
+        assert s.text == c.sample_text
+    }
+    assert s.text.len() > 0u64
+    GenCheckResult {
+        max_top_diff,
+        greedy_prefix,
+        greedy_exact,
+        greedy_len: glen,
+        sample_prefix,
+        sample_exact,
+        sample_len: slen,
+    }
+}
+
+test "generate_graph parity: real model vs Rust llama.cpp (subset)" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.tasks.PoolTasks } {
+        let text: str = std.sys.Fs.read_text("fixtures/generate/parity.json")?
+        let bytes: [u8] = text
+        let root: std.json.Cursor = std.json.Cursor.new(bytes)
+        let cases: Vec<GenParityCase> = parse_gen_parity(root)?
+        assert cases.len() == 8u64
+        let gate: Option<str> = std.sys.Env.var("QMD_PARITY_REAL")
+        if gate == .Some("1") {
+            if cached_generate_model_path() is .Some(model_path) {
+                let model = qmd.generate_graph.load_qwen3_with(model_path)?
+                let r: GenCheckResult = check_gen_case(model, cases[0], 8u64, 8u64)?
+                assert r.greedy_exact && r.greedy_prefix == 8u64
+                assert r.sample_exact && r.sample_prefix == 8u64
+                let msg: str = "generate parity subset: 1 query, 8 greedy + 8 sampled tokens exact, max top-10 logit diff ${r.max_top_diff}"
+                std.sys.write_text("/tmp/qmd_generate_parity_subset.txt", msg)?
+                let _x = dbg(msg)
+            } else {
+                assert cached_generate_model_path() == .None
+            }
+        } else {
+            assert gate != .Some("1")
+        }
+    }
+}
+
+test "generate_graph parity: full corpus (QMD_PARITY_FULL=1)" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.tasks.PoolTasks } {
+        let text: str = std.sys.Fs.read_text("fixtures/generate/parity.json")?
+        let bytes: [u8] = text
+        let root: std.json.Cursor = std.json.Cursor.new(bytes)
+        let cases: Vec<GenParityCase> = parse_gen_parity(root)?
+        assert cases.len() == 8u64
+        let gate: Option<str> = std.sys.Env.var("QMD_PARITY_FULL")
+        if gate == .Some("1") {
+            if cached_generate_model_path() is .Some(model_path) {
+                let model = qmd.generate_graph.load_qwen3_with(model_path)?
+                let checked: u64 = 0u64
+                let max_top_diff: f32 = 0.0f32
+                let total_greedy: u64 = 0u64
+                let greedy_matched: u64 = 0u64
+                let greedy_exact_queries: u64 = 0u64
+                let total_sample: u64 = 0u64
+                let sample_matched: u64 = 0u64
+                let sample_exact_queries: u64 = 0u64
+                let min_greedy_prefix: u64 = 1000u64
+                let min_sample_prefix: u64 = 1000u64
+                for c in cases {
+                    let r: GenCheckResult = check_gen_case(model, c, 0u64, 0u64)?
+                    if r.max_top_diff > max_top_diff { max_top_diff = r.max_top_diff }
+                    total_greedy += r.greedy_len
+                    greedy_matched += r.greedy_prefix
+                    if r.greedy_exact { greedy_exact_queries += 1u64 }
+                    if r.greedy_prefix < min_greedy_prefix { min_greedy_prefix = r.greedy_prefix }
+                    total_sample += r.sample_len
+                    sample_matched += r.sample_prefix
+                    if r.sample_exact { sample_exact_queries += 1u64 }
+                    if r.sample_prefix < min_sample_prefix { min_sample_prefix = r.sample_prefix }
+                    checked += 1u64
+                }
+                assert checked == 8u64
+                assert greedy_exact_queries >= 7u64
+                assert min_greedy_prefix >= 20u64
+                assert min_sample_prefix >= 20u64
+                let msg: str = "generate parity full: ${checked} queries, greedy ${greedy_matched}/${total_greedy} tokens (${greedy_exact_queries}/8 exact, min prefix ${min_greedy_prefix}), sampled ${sample_matched}/${total_sample} tokens (${sample_exact_queries}/8 exact, min prefix ${min_sample_prefix}), max top-10 logit diff ${max_top_diff}"
+                std.sys.write_text("/tmp/qmd_generate_parity_full.txt", msg)?
+                let _x = dbg(msg)
+            } else {
+                assert cached_generate_model_path() == .None
+            }
+        } else {
+            assert gate != .Some("1")
+        }
+    }
+}
