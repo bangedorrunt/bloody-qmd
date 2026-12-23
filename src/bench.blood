@@ -16,7 +16,7 @@ pub fn make_zeros(n: u64) -> Vec<f32> {
     out
 }
 
-priv fn make_f32_weights(out_dim: u64, in_dim: u64) -> Vec<f32> {
+pub fn make_f32_weights(out_dim: u64, in_dim: u64) -> Vec<f32> {
     let w: Vec<f32> = Vec.with_capacity(out_dim * in_dim)
     for r in 0..out_dim {
         for c in 0..in_dim {
@@ -41,7 +41,7 @@ pub fn make_q8_0(out_dim: u64, in_dim: u64) -> Vec<u8> {
     w
 }
 
-priv fn make_q4_k(out_dim: u64, in_dim: u64) -> Vec<u8> {
+pub fn make_q4_k(out_dim: u64, in_dim: u64) -> Vec<u8> {
     let n_blocks: u64 = in_dim / 256u64
     let w: Vec<u8> = Vec.with_capacity(out_dim * n_blocks * 144u64)
     for r in 0..out_dim {
@@ -61,7 +61,7 @@ priv fn make_q4_k(out_dim: u64, in_dim: u64) -> Vec<u8> {
     w
 }
 
-priv fn make_q6_k(out_dim: u64, in_dim: u64) -> Vec<u8> {
+pub fn make_q6_k(out_dim: u64, in_dim: u64) -> Vec<u8> {
     let n_blocks: u64 = in_dim / 256u64
     let w: Vec<u8> = Vec.with_capacity(out_dim * n_blocks * 210u64)
     for r in 0..out_dim {
@@ -80,137 +80,4 @@ priv fn make_q6_k(out_dim: u64, in_dim: u64) -> Vec<u8> {
         }
     }
     w
-}
-
-/// Microbenchmark: f32 dot product over 768 elements with `f32x8`.
-pub fn bench_dot_f32(mut b: std.perf.Bencher) -> u64 {
-    let n: u64 = 768u64
-    let a: Vec<f32> = make_x(n)
-    let c: Vec<f32> = make_x(n)
-    let acc: f32 = 0.0f32
-    while b.step() {
-        acc += qmd.compute.dot_f32(a, c)
-    }
-    std.f32.to_bits(acc).to_u64()
-}
-
-/// Microbenchmark: 768x768 f32 matvec.
-pub fn bench_matvec_f32(mut b: std.perf.Bencher) -> u64 {
-    let in_dim: u64 = 768u64
-    let out_dim: u64 = 768u64
-    let w: Vec<f32> = make_f32_weights(out_dim, in_dim)
-    let x: Vec<f32> = make_x(in_dim)
-    let out: Vec<f32> = make_zeros(out_dim)
-    let dst: [f32] = out.slice_mut(0u64, out_dim)
-    let acc: f32 = 0.0f32
-    while b.step() {
-        if qmd.compute.matvec_f32(w, x, mut dst) {
-            acc += dst[0] + dst[out_dim - 1u64]
-        }
-    }
-    std.f32.to_bits(acc).to_u64()
-}
-
-/// Microbenchmark: 768x768 Q8_0 matvec (dequant row + f32x8 dot).
-pub fn bench_matvec_q8_0(mut b: std.perf.Bencher) -> u64 {
-    let in_dim: u64 = 768u64
-    let out_dim: u64 = 768u64
-    let w: Vec<u8> = make_q8_0(out_dim, in_dim)
-    let x: Vec<f32> = make_x(in_dim)
-    let out: Vec<f32> = make_zeros(out_dim)
-    let dst: [f32] = out.slice_mut(0u64, out_dim)
-    let acc: f32 = 0.0f32
-    while b.step() {
-        if qmd.compute.matvec_quant(8u32, w, in_dim, out_dim, x, mut dst) {
-            acc += dst[0] + dst[out_dim - 1u64]
-        }
-    }
-    std.f32.to_bits(acc).to_u64()
-}
-
-/// Microbenchmark: 768x768 Q4_K matvec.
-pub fn bench_matvec_q4_k(mut b: std.perf.Bencher) -> u64 {
-    let in_dim: u64 = 768u64
-    let out_dim: u64 = 768u64
-    let w: Vec<u8> = make_q4_k(out_dim, in_dim)
-    let x: Vec<f32> = make_x(in_dim)
-    let out: Vec<f32> = make_zeros(out_dim)
-    let dst: [f32] = out.slice_mut(0u64, out_dim)
-    let acc: f32 = 0.0f32
-    while b.step() {
-        if qmd.compute.matvec_quant(12u32, w, in_dim, out_dim, x, mut dst) {
-            acc += dst[0] + dst[out_dim - 1u64]
-        }
-    }
-    std.f32.to_bits(acc).to_u64()
-}
-
-/// Microbenchmark: 768x768 Q6_K matvec.
-pub fn bench_matvec_q6_k(mut b: std.perf.Bencher) -> u64 {
-    let in_dim: u64 = 768u64
-    let out_dim: u64 = 768u64
-    let w: Vec<u8> = make_q6_k(out_dim, in_dim)
-    let x: Vec<f32> = make_x(in_dim)
-    let out: Vec<f32> = make_zeros(out_dim)
-    let dst: [f32] = out.slice_mut(0u64, out_dim)
-    let acc: f32 = 0.0f32
-    while b.step() {
-        if qmd.compute.matvec_quant(14u32, w, in_dim, out_dim, x, mut dst) {
-            acc += dst[0] + dst[out_dim - 1u64]
-        }
-    }
-    std.f32.to_bits(acc).to_u64()
-}
-
-/// Microbenchmark: 768x768 Q8_0 matmul with batch 8.
-pub fn bench_matmul_q8_0(mut b: std.perf.Bencher) -> u64 {
-    let in_dim: u64 = 768u64
-    let out_dim: u64 = 768u64
-    let batch: u64 = 8u64
-    let w: Vec<u8> = make_q8_0(out_dim, in_dim)
-    let x: Vec<f32> = make_x(batch * in_dim)
-    let out: Vec<f32> = make_zeros(batch * out_dim)
-    let dst: [f32] = out.slice_mut(0u64, batch * out_dim)
-    let acc: f32 = 0.0f32
-    while b.step() {
-        if qmd.compute.matmul_quant(8u32, w, in_dim, out_dim, x, mut dst, batch) {
-            acc += dst[0] + dst[batch * out_dim - 1u64]
-        }
-    }
-    std.f32.to_bits(acc).to_u64()
-}
-
-/// Threading benchmark: 768x768 Q8_0 matvec split across the task pool.
-pub fn bench_par_matvec_q8_0(mut b: std.perf.Bencher) -> u64 needs { std.tasks.Tasks } {
-    let in_dim: u64 = 768u64
-    let out_dim: u64 = 768u64
-    let w: Vec<u8> = make_q8_0(out_dim, in_dim)
-    let x: Vec<f32> = make_x(in_dim)
-    let out: Vec<f32> = make_zeros(out_dim)
-    let dst: [f32] = out.slice_mut(0u64, out_dim)
-    let acc: f32 = 0.0f32
-    while b.step() {
-        if qmd.compute_par.matvec_quant_par(8u32, w, in_dim, out_dim, x, mut dst) {
-            acc += dst[0] + dst[out_dim - 1u64]
-        }
-    }
-    std.f32.to_bits(acc).to_u64()
-}
-
-/// Threading benchmark: 768x768 Q8_0 matmul with batch 8 on the task pool.
-pub fn bench_par_matmul_q8_0(mut b: std.perf.Bencher) -> u64 needs { std.tasks.Tasks } {
-    let in_dim: u64 = 768u64
-    let out_dim: u64 = 768u64
-    let batch: u64 = 8u64
-    let w: Vec<u8> = make_q8_0(out_dim, in_dim)
-    let x: Vec<f32> = make_x(batch * in_dim)
-    let out: Vec<f32> = make_zeros(batch * out_dim)
-    let dst: [f32] = out.slice_mut(0u64, batch * out_dim)
-    let acc: f32 = 0.0f32
-    while b.step() {
-        if qmd.compute_par.matmul_quant_par(8u32, w, in_dim, out_dim, x, mut dst, batch) {
-            acc += dst[0] + dst[batch * out_dim - 1u64]
-        }
-    }
-    std.f32.to_bits(acc).to_u64()
 }
