@@ -1488,7 +1488,7 @@ priv fn Store.search_fts_postings(
     let sizes: Vec<(u64, u64)> = []
     let cs_start: u64 = 0u64
     while cs_start < candidates.len() {
-        let cs_end: u64 = if cs_start + 500u64 < candidates.len() { cs_start + 500u64 } else { candidates.len() }
+        let cs_end: u64 = if cs_start + 100u64 < candidates.len() { cs_start + 100u64 } else { candidates.len() }
         let in_list: str = ""
         let ci2: u64 = cs_start
         while ci2 < cs_end {
@@ -1512,7 +1512,7 @@ priv fn Store.search_fts_postings(
     }
     let scored: Vec<FtsCandidateScore> = []
     for cand in candidates {
-        let dl: u64 = fts_docsize_lookup(sizes.clone(), cand.0.to_u64())
+        let dl: u64 = fts_docsize_lookup(sizes, cand.0.to_u64())
         let mag: f64 = qmd.store_fts.bm25_magnitude_counts(parsed.positive.clone(), cand.1.clone(), [10.0, 2.0, 1.0, 1.5], dl, n_rows, avgdl, n_hits.clone())
         scored.push(FtsCandidateScore { rowid: cand.0, score: qmd.search.normalize_bm25(mag) })
     }
