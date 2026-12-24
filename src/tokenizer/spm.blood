@@ -77,7 +77,6 @@ priv fn try_add_bigram(
     text: str,
     symbols: [Symbol],
     mut heap: Vec<Bigram>,
-    mut rev_merge: Map<str, (i64, i64)>,
     left: i64,
     right: i64,
 ) {
@@ -93,7 +92,6 @@ priv fn try_add_bigram(
         .Some(id) => {
             let score: f32 = if id < v.scores.len() { v.scores[id] } else { 0.0f32 }
             heap_push(mut heap, Bigram { left, right, score, size: total })
-            rev_merge.insert("${s}", (left, right))
         },
         .None => {},
     }
@@ -103,7 +101,6 @@ priv fn resegment(
     v: qmd.tokenizer.Vocab,
     text: str,
     symbols: [Symbol],
-    rev_merge: Map<str, (i64, i64)>,
     idx: i64,
     mut output: Vec<u64>,
 ) {
@@ -118,15 +115,6 @@ priv fn resegment(
     match v.token_to_id.lookup(s) {
         .Some(id) => {
             output.push(id)
-            return
-        },
-        .None => {},
-    }
-    match rev_merge.lookup(s) {
-        .Some(pair) => {
-            let (l, r) = pair
-            resegment(v, text, symbols, rev_merge, l, mut output)
-            resegment(v, text, symbols, rev_merge, r, mut output)
             return
         },
         .None => {},
@@ -152,9 +140,8 @@ priv fn tokenize_session(v: qmd.tokenizer.Vocab, text: str, mut output: Vec<u64>
         index += 1i64
     }
     let heap: Vec<Bigram> = []
-    let rev_merge: Map<str, (i64, i64)> = Map.new()
     for i in 1..symbols.len() {
-        try_add_bigram(v, text, symbols, mut heap, mut rev_merge, i.to_i64() - 1i64, i.to_i64())
+        try_add_bigram(v, text, symbols, mut heap, i.to_i64() - 1i64, i.to_i64())
     }
     while heap.len() > 0u64 {
         let .Some(bigram) = heap_pop(mut heap) else { break }
@@ -174,12 +161,12 @@ priv fn tokenize_session(v: qmd.tokenizer.Vocab, text: str, mut output: Vec<u64>
         if right_sym.next >= 0i64 {
             symbols[right_sym.next.to_u64()].prev = bigram.left
         }
-        try_add_bigram(v, text, symbols, mut heap, mut rev_merge, left_sym.prev, bigram.left)
-        try_add_bigram(v, text, symbols, mut heap, mut rev_merge, bigram.left, symbols[li].next)
+        try_add_bigram(v, text, symbols, mut heap, left_sym.prev, bigram.left)
+        try_add_bigram(v, text, symbols, mut heap, bigram.left, symbols[li].next)
     }
     let i: i64 = 0i64
     while i != -1i64 {
-        resegment(v, text, symbols, rev_merge, i, mut output)
+        resegment(v, text, symbols, i, mut output)
         i = symbols[i.to_u64()].next
     }
 }
