@@ -161,7 +161,7 @@ test "embed_graph: matmul_quant_rows matches matmul_quant" {
 }
 
 test "embed_graph: matmul_quant_rows_par matches sequential" {
-    provide { std.tasks.PoolTasks } {
+    provide { qmd.gpu.GpuHost,  std.tasks.PoolTasks } {
         let in_dim: u64 = 128u64
         let out_dim: u64 = 24u64
         let batch: u64 = 40u64
@@ -195,7 +195,7 @@ test "embed_graph: token limit resolution" {
 }
 
 test "embed_graph: tiny model matches reference vectors" {
-    provide { std.sys.SystemFs } {
+    provide { qmd.gpu.GpuHost,  std.sys.SystemFs } {
         let model = qmd.embed_graph.load_gemma_with("fixtures/embed/tiny_embed.gguf")?
         assert model.cfg.block_count == 6u64
         assert model.cfg.embd == 32u64
@@ -242,7 +242,7 @@ test "embed_graph: tiny model matches reference vectors" {
 }
 
 test "embed_graph: tiny model parallel matches sequential" {
-    provide { std.sys.SystemFs, std.tasks.PoolTasks } {
+    provide { qmd.gpu.GpuHost,  std.sys.SystemFs, std.tasks.PoolTasks } {
         let model = qmd.embed_graph.load_gemma_with("fixtures/embed/tiny_embed.gguf")?
         let tokens: Vec<u64> = qmd.embed_graph.tokenize_for_embed(model, "hello world test hello", 0u64)?
         let seq: Vec<f32> = qmd.embed_graph.embed_tokens(model, tokens)?
@@ -255,7 +255,7 @@ test "embed_graph: tiny model parallel matches sequential" {
 }
 
 test "embed_graph: document and query prefixes" {
-    provide { std.sys.SystemFs } {
+    provide { qmd.gpu.GpuHost,  std.sys.SystemFs } {
         let model = qmd.embed_graph.load_gemma_with("fixtures/embed/tiny_embed.gguf")?
         let doc: Vec<f32> = qmd.embed_graph.embed_document(model, "hello world", .Some("Title"))?
         let want_doc: Vec<f32> = qmd.embed_graph.embed_formatted(model, "title: Title | text: hello world")?
@@ -268,7 +268,7 @@ test "embed_graph: document and query prefixes" {
 }
 
 test "embed_graph: invalid inputs fail cleanly" {
-    provide { std.sys.SystemFs } {
+    provide { qmd.gpu.GpuHost,  std.sys.SystemFs } {
         let model = qmd.embed_graph.load_gemma_with("fixtures/embed/tiny_embed.gguf")?
         let empty_ok: bool = try {
             let _v = qmd.embed_graph.embed_tokens(model, [])?
@@ -298,17 +298,17 @@ test "embed_graph: invalid inputs fail cleanly" {
 }
 
 test "embed_graph: GGUF embedding service layer matches direct calls" {
-    provide { std.sys.SystemFs, std.tasks.PoolTasks } {
+    provide { qmd.gpu.GpuHost,  std.sys.SystemFs, std.tasks.PoolTasks } {
         let model = qmd.embed_graph.load_gemma_with("fixtures/embed/tiny_embed.gguf")?
         let direct_doc: Vec<f32> = qmd.embed_graph.embed_document(model, "hello world", .Some("T"))?
         let direct_q: Vec<f32> = qmd.embed_graph.embed_query(model, "hello world")?
-        provide { qmd.embed.GgufEmbedding(model) } {
+        provide { qmd.gpu.GpuHost,  qmd.embed.GgufEmbedding(model) } {
             let via_doc: Vec<f32> = qmd.embed.EmbeddingEngine.embed_document("hello world", .Some("T"))?
             let via_q: Vec<f32> = qmd.embed.EmbeddingEngine.embed_query("hello world")?
             assert qmd.embed.cosine_similarity(direct_doc, via_doc) > 0.9999f32
             assert qmd.embed.cosine_similarity(direct_q, via_q) > 0.9999f32
         }
-        provide { qmd.embed.GgufEmbeddingSeq(model) } {
+        provide { qmd.gpu.GpuHost,  qmd.embed.GgufEmbeddingSeq(model) } {
             let via_doc: Vec<f32> = qmd.embed.EmbeddingEngine.embed_document("hello world", .Some("T"))?
             let via_q: Vec<f32> = qmd.embed.EmbeddingEngine.embed_query("hello world")?
             assert qmd.embed.cosine_similarity(direct_doc, via_doc) > 0.9999f32
@@ -362,7 +362,7 @@ priv fn allowed_contains(allowed: Vec<str>, name: str) -> bool {
     false
 }
 
-priv fn check_parity_docs(model: qmd.embed_graph.GemmaModel, docs: Vec<ParityDoc>, allowed: Vec<str>) -> (u64, f32) needs { std.tasks.Tasks } fails { qmd.error.Error } {
+priv fn check_parity_docs(model: qmd.embed_graph.GemmaModel, docs: Vec<ParityDoc>, allowed: Vec<str>) -> (u64, f32) needs { std.tasks.Tasks, qmd.gpu.Gpu } fails { qmd.error.Error } {
     let chunker = qmd.chunk.Chunker.default()
     let checked: u64 = 0u64
     let min_cos: f32 = 1.0f32
@@ -388,7 +388,7 @@ priv fn check_parity_docs(model: qmd.embed_graph.GemmaModel, docs: Vec<ParityDoc
     (checked, min_cos)
 }
 
-priv fn check_parity_queries(model: qmd.embed_graph.GemmaModel, root: std.json.Cursor, docs: Vec<ParityDoc>, allowed: Vec<str>) -> (u64, f32) needs { std.tasks.Tasks } fails { qmd.error.Error, std.json.Bad } {
+priv fn check_parity_queries(model: qmd.embed_graph.GemmaModel, root: std.json.Cursor, docs: Vec<ParityDoc>, allowed: Vec<str>) -> (u64, f32) needs { std.tasks.Tasks, qmd.gpu.Gpu } fails { qmd.error.Error, std.json.Bad } {
     let qit: std.json.Cursor = root.field("queries")?
     let qcount: u64 = 0u64
     let max_diff: f32 = 0.0f32
@@ -438,7 +438,7 @@ priv fn check_parity_queries(model: qmd.embed_graph.GemmaModel, root: std.json.C
 }
 
 test "embed_graph parity: real model vs Rust qmd (subset)" {
-    provide { std.sys.SystemFs, std.sys.SystemEnv, std.tasks.PoolTasks } {
+    provide { qmd.gpu.GpuHost,  std.sys.SystemFs, std.sys.SystemEnv, std.tasks.PoolTasks } {
         let text: str = std.sys.Fs.read_text("fixtures/embed/parity.json")?
         let bytes: [u8] = text
         let root: std.json.Cursor = std.json.Cursor.new(bytes)
@@ -458,7 +458,7 @@ test "embed_graph parity: real model vs Rust qmd (subset)" {
 }
 
 test "embed_graph parity: full corpus (QMD_PARITY_FULL=1)" {
-    provide { std.sys.SystemFs, std.sys.SystemEnv, std.tasks.PoolTasks } {
+    provide { qmd.gpu.GpuHost,  std.sys.SystemFs, std.sys.SystemEnv, std.tasks.PoolTasks } {
         let text: str = std.sys.Fs.read_text("fixtures/embed/parity.json")?
         let bytes: [u8] = text
         let root: std.json.Cursor = std.json.Cursor.new(bytes)
@@ -491,7 +491,7 @@ test "embed_graph parity: full corpus (QMD_PARITY_FULL=1)" {
 }
 
 test "embed_graph: token embedding lookup matches dequantized row" {
-    provide { std.sys.SystemFs } {
+    provide { qmd.gpu.GpuHost,  std.sys.SystemFs } {
         let model = qmd.embed_graph.load_gemma_with("fixtures/embed/tiny_embed.gguf")?
         let out: Vec<f32> = qmd.embed_graph.zeros_f32(32u64)
         let dst: [f32] = out.slice_mut(0u64, 32u64)
@@ -514,7 +514,7 @@ test "embed_graph: token embedding lookup matches dequantized row" {
 }
 
 test "embed_graph: dense head matches manual matvec" {
-    provide { std.sys.SystemFs } {
+    provide { qmd.gpu.GpuHost,  std.sys.SystemFs } {
         let model = qmd.embed_graph.load_gemma_with("fixtures/embed/tiny_embed.gguf")?
         let pooled: Vec<f32> = []
         for i in 0..32u64 {
@@ -609,30 +609,30 @@ test "embed_graph: rope table property over bases and shapes" {
 
 
 test "embed_graph: load_default_gguf honors cache path and env overrides" {
-    provide { std.sys.SystemFs, std.sys.SystemProcess } {
+    provide { qmd.gpu.GpuHost,  std.sys.SystemFs, std.sys.SystemProcess } {
         let dir: str = "/tmp/qmd_embed_test_models"
         std.sys.Fs.make_dir_all(dir)?
         let data: Vec<u8> = std.sys.Fs.read("fixtures/embed/tiny_embed.gguf")?
         std.sys.Fs.write("${dir}/embeddinggemma-300M-Q8_0.gguf", data)?
         std.sys.Fs.write("${dir}/custom.gguf", data)?
         let env = std.sys.EnvMap.empty().set("HOME", "/tmp")?.set("LLM_CACHE_DIR", dir)?
-        provide { std.sys.Env.Fixed(env) } {
+        provide { qmd.gpu.GpuHost,  std.sys.Env.Fixed(env) } {
             let model = qmd.embed.load_default_gguf()?
             assert model.cfg.embd == 32u64
             assert model.max_tokens == 64u64
         }
         let env_override = std.sys.EnvMap.empty().set("HOME", "/tmp")?.set("LLM_CACHE_DIR", dir)?.set("QMD_EMBED_MODEL", "custom.gguf")?
-        provide { std.sys.Env.Fixed(env_override) } {
+        provide { qmd.gpu.GpuHost,  std.sys.Env.Fixed(env_override) } {
             let model = qmd.embed.load_default_gguf()?
             assert model.path.ends_with("custom.gguf")
         }
         let env_max = std.sys.EnvMap.empty().set("HOME", "/tmp")?.set("LLM_CACHE_DIR", dir)?.set("QMD_MAX_TOKENS", "32")?
-        provide { std.sys.Env.Fixed(env_max) } {
+        provide { qmd.gpu.GpuHost,  std.sys.Env.Fixed(env_max) } {
             let model = qmd.embed.load_default_gguf()?
             assert model.max_tokens == 32u64
         }
         let env_missing = std.sys.EnvMap.empty().set("HOME", "/tmp")?.set("LLM_CACHE_DIR", "/tmp/qmd_embed_missing_models")?
-        provide { std.sys.Env.Fixed(env_missing) } {
+        provide { qmd.gpu.GpuHost,  std.sys.Env.Fixed(env_missing) } {
             let ok: bool = try {
                 let _m = qmd.embed.load_default_gguf()?
                 true

@@ -113,7 +113,7 @@ priv fn embed_context_error(context: str, e: qmd.error.Error) -> qmd.error.Error
     qmd.error.Error.Context("${context}: ${qmd.error.Error.message(e)}")
 }
 
-pub fn build_semantic() -> EngineBuild needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { qmd.error.Error } {
+pub fn build_semantic() -> EngineBuild needs { std.sys.Env, std.sys.Fs, std.sys.Process, qmd.gpu.Gpu } fails { qmd.error.Error } {
     let llm_cfg: qmd.config.LlmConfig = qmd.config.load_llm_config()
     let plan: qmd.engine.EnginePlan = qmd.engine.plan(
         llm_cfg,
@@ -159,7 +159,7 @@ pub fn build_semantic() -> EngineBuild needs { std.sys.Env, std.sys.Fs, std.sys.
     EngineBuild { embed, generate, rerank, notes }
 }
 
-pub fn build_embed_only(context: str) -> EngineBuild needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { qmd.error.Error } {
+pub fn build_embed_only(context: str) -> EngineBuild needs { std.sys.Env, std.sys.Fs, std.sys.Process, qmd.gpu.Gpu } fails { qmd.error.Error } {
     let llm_cfg: qmd.config.LlmConfig = qmd.config.load_llm_config()
     let plan: qmd.engine.EnginePlan = qmd.engine.plan(
         llm_cfg,
@@ -186,7 +186,7 @@ pub fn build_embed_only(context: str) -> EngineBuild needs { std.sys.Env, std.sy
     }
 }
 
-pub fn build_mcp_http() -> EngineBuild needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { qmd.error.Error } {
+pub fn build_mcp_http() -> EngineBuild needs { std.sys.Env, std.sys.Fs, std.sys.Process, qmd.gpu.Gpu } fails { qmd.error.Error } {
     let llm_cfg: qmd.config.LlmConfig = qmd.config.load_llm_config()
     let plan: qmd.engine.EnginePlan = qmd.engine.plan(
         llm_cfg,
@@ -317,7 +317,17 @@ pub fn run_phase1(
         qmd.store.Store.close(move stdio_store)
         return .McpStdio { db_path, index: cfg_mgr.index_name.clone(), cfg, home, busy_ms }
     }
-    let store: qmd.store.Store = match try { qmd.store.Store.with_index(index)? } {
+    let readonly: bool = path == "search" || path == "get" || path == "multi-get" || path == "ls" || path == "status" || path == "doctor" || path == "context list" || path == "context check" || path == "collection list" || path == "collections"
+    let store_res: Result<qmd.store.Store, qmd.error.Error> = try {
+        if readonly {
+            .Ok(qmd.store.Store.open_readonly_index(index)?)
+        } else {
+            .Ok(qmd.store.Store.with_index(index)?)
+        }
+    } catch {
+        e => .Err(e),
+    }
+    let store: qmd.store.Store = match store_res {
         .Ok(s) => s,
         .Err(e) => fail qmd.error.Error.Context("failed to open index '${index}': ${qmd.error.Error.message(e)}"),
     }

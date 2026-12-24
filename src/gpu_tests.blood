@@ -1,0 +1,302 @@
+namespace qmd.gpu_tests
+
+priv fn make_q8_packed(out_dim: u64, in_dim: u64) -> Vec<u8> {
+    let n_blocks: u64 = in_dim / 32u64
+    let packed: Vec<u8> = Vec.with_capacity(out_dim * n_blocks * 34u64)
+    for r in 0..out_dim {
+        for b in 0..n_blocks {
+            let sc: f32 = 0.01f32 + ((r * 7u64 + b * 3u64) % 11u64).to_f32() * 0.002f32
+            let bits: u16 = sc.to_f16().to_bits()
+            packed.push((bits & 0xffu16).to_u8())
+            packed.push((bits >> 8u16).to_u8())
+            for j in 0..32u64 {
+                let v: i32 = (((r * 13u64 + b * 5u64 + j * 3u64) % 31u64).to_i32()) - 15i32
+                packed.push(v.to_i8().to_u8())
+            }
+        }
+    }
+    packed
+}
+
+test "gpu: q8_0 matmul matches cpu for batch 1 and 4" {
+    provide { qmd.gpu.GpuHost, std.tasks.PoolTasks, std.sys.SystemFs } {
+        assert qmd.gpu.Gpu.available()
+        let out_dim: u64 = 64u64
+        let in_dim: u64 = 256u64
+        let packed: Vec<u8> = make_q8_packed(out_dim, in_dim)
+        let fast = qmd.quant.prepare_weight(8u32, packed, in_dim, out_dim)
+        assert fast.kind == 8u32
+        let handle: u64 = qmd.gpu.Gpu.upload(8u32, in_dim, out_dim, packed, [], [])
+        assert handle > 0u64
+        for batch in [1u64, 4u64] {
+            let x: Vec<f32> = Vec.with_capacity(batch * in_dim)
+            for t in 0..batch {
+                for k in 0..in_dim {
+                    x.push((((t * 17u64 + k * 5u64) % 23u64).to_f32() - 11.0f32) * 0.1f32)
+                }
+            }
+            let gpu_out: Vec<f32> = qmd.embed_graph.zeros_f32(batch * out_dim)
+            assert qmd.gpu.Gpu.matmul(handle, x, mut gpu_out, batch)
+            let cpu_out: Vec<f32> = qmd.embed_graph.zeros_f32(batch * out_dim)
+            assert qmd.quant.matmul_fast_seq(fast, packed, in_dim, out_dim, x, mut cpu_out, batch, true)
+            let max_diff: f32 = 0.0f32
+            let max_ref: f32 = 0.0f32
+            for i in 0..batch * out_dim {
+                let d: f32 = std.f32.abs(gpu_out[i] - cpu_out[i])
+                if d > max_diff { max_diff = d }
+                if std.f32.abs(cpu_out[i]) > max_ref { max_ref = std.f32.abs(cpu_out[i]) }
+            }
+            let rel: f32 = max_diff / (max_ref + 1e-6f32)
+            let msg: str = "batch ${batch}: max diff ${max_diff}, max ref ${max_ref}, rel ${rel}\n"
+            std.sys.write_text("/tmp/qmd_gpu_test.txt", msg)?
+            let _x = dbg(msg)
+            assert rel < 0.01f32
+        }
+    }
+}
+
+test "gpu: qwen3 decode matches cpu logits" {
+    provide { qmd.gpu.GpuHost, std.sys.SystemFs, std.sys.SystemEnv, std.tasks.PoolTasks } {
+        let home: str = std.sys.Env.var("HOME") ?? ""
+        let path: str = "${home}/.cache/qmd/models/qmd-query-expansion-1.7B-q4_k_m.gguf"
+        let exists: bool = try { std.sys.Fs.exists(path)? } catch { std.sys.IoError { .. } => false }
+        if !exists {
+            return
+        }
+        assert qmd.gpu.Gpu.available()
+        let model = qmd.generate_graph.load_qwen3_with(path)?
+        let cfg = model.cfg
+        let prompt: str = "hybrid search ranking"
+        let toks: Vec<u64> = qmd.tokenizer.tokenize(model.vocab, prompt, qmd.tokenizer.TokenizeOptions.default())
+        let n_prompt: u64 = toks.len()
+        let capacity: u64 = n_prompt + 16u64
+        let rope: qmd.embed_graph.RopeTable = qmd.embed_graph.build_rope_table(cfg.rope_base, capacity, cfg.head_dim)
+        let all: [u8] = model.file.data.view_of()
+
+        // Upload weights.
+        let handles: Vec<u64> = Vec.with_capacity(cfg.block_count * 11u64 + 2u64)
+        for il in 0..cfg.block_count {
+            let layer = model.layers[il]
+            let spans: [qmd.embed_graph.TensorSpan; 7] = [layer.attn_q, layer.attn_k, layer.attn_v, layer.attn_output, layer.ffn_gate, layer.ffn_up, layer.ffn_down]
+            let fasts: [qmd.quant.FastWeight; 7] = [layer.attn_q_fast, layer.attn_k_fast, layer.attn_v_fast, layer.attn_output_fast, layer.ffn_gate_fast, layer.ffn_up_fast, layer.ffn_down_fast]
+            for j in 0..7u64 {
+                let sp = spans[j]
+                let fw = fasts[j]
+                let w: [u8] = all[sp.offset..sp.offset + sp.len]
+                let h: u64 = if fw.kind == 8u32 {
+                    qmd.gpu.Gpu.upload(8u32, fw.in_dim, fw.out_dim, w, fw.scales, [])
+                } else if fw.kind == 12u32 || fw.kind == 14u32 {
+                    qmd.gpu.Gpu.upload(fw.kind, fw.in_dim, fw.out_dim, w, [], [])
+                } else {
+                    0u64
+                }
+                handles.push(h)
+            }
+        }
+        for il in 0..cfg.block_count {
+            let layer = model.layers[il]
+            handles.push(qmd.gpu.Gpu.upload_vec(layer.attn_norm))
+            handles.push(qmd.gpu.Gpu.upload_vec(layer.attn_q_norm))
+            handles.push(qmd.gpu.Gpu.upload_vec(layer.attn_k_norm))
+            handles.push(qmd.gpu.Gpu.upload_vec(layer.ffn_norm))
+        }
+        handles.push(qmd.gpu.Gpu.upload_vec(model.output_norm))
+        let out_span: qmd.embed_graph.TensorSpan = match model.output {
+            .Some(s) => s,
+            .None => model.token_embd,
+        }
+        let out_fast: qmd.quant.FastWeight = match model.output_fast {
+            .Some(f) => f,
+            .None => qmd.quant.prepare_weight(out_span.ggml_type, all[out_span.offset..out_span.offset + out_span.len], cfg.embd, cfg.vocab_size),
+        }
+        let out_w: [u8] = all[out_span.offset..out_span.offset + out_span.len]
+        let out_h: u64 = if out_fast.kind == 8u32 {
+            qmd.gpu.Gpu.upload(8u32, out_fast.in_dim, out_fast.out_dim, out_w, out_fast.scales, [])
+        } else if out_fast.kind == 12u32 || out_fast.kind == 14u32 {
+            qmd.gpu.Gpu.upload(out_fast.kind, out_fast.in_dim, out_fast.out_dim, out_w, [], [])
+        } else {
+            0u64
+        }
+        handles.push(out_h)
+        let gcfg = qmd.gpu.Qwen3GpuCfg {
+            block_count: cfg.block_count,
+            embd: cfg.embd,
+            ffn: cfg.ffn,
+            n_heads: cfg.n_heads,
+            n_kv_heads: cfg.n_kv_heads,
+            head_dim: cfg.head_dim,
+            vocab_size: cfg.vocab_size,
+            capacity,
+            rms_eps: cfg.rms_eps,
+            rope_base: cfg.rope_base,
+        }
+        let gmodel: u64 = qmd.gpu.Gpu.qwen3_register(gcfg, handles)
+        assert gmodel > 0u64
+
+        let cache: qmd.generate_graph.KvCache = qmd.generate_graph.kv_cache_new(cfg.block_count, cfg.n_kv_heads, cfg.head_dim, capacity)
+        let hidden: Vec<f32> = qmd.embed_graph.zeros_f32(cfg.embd)
+        let cpu_logits: Vec<f32> = qmd.embed_graph.zeros_f32(cfg.vocab_size)
+        let gpu_logits: Vec<f32> = qmd.embed_graph.zeros_f32(cfg.vocab_size)
+        let max_diff: f32 = 0.0f32
+        let max_ref: f32 = 0.0f32
+        let cpu_top: u64 = 0u64
+        let gpu_top: u64 = 0u64
+        let emb: Vec<f32> = qmd.embed_graph.zeros_f32(cfg.embd)
+        for pos in 0..n_prompt {
+            let ed: [f32] = emb.slice_mut(0u64, cfg.embd)
+            assert qmd.rerank_graph.lookup_row(all, model.token_embd, toks[pos], cfg.embd, mut ed)
+            let hd: [f32] = hidden.slice_mut(0u64, cfg.embd)
+            assert qmd.generate_graph.forward_token_hidden_impl(model, mut cache, toks[pos], pos, rope, false, mut hd)
+            assert qmd.generate_graph.compute_logits_impl(model, hidden, mut cpu_logits, false)
+            assert qmd.gpu.Gpu.qwen3_decode(gmodel, emb, pos, mut gpu_logits)
+            let mut_cpu: f32 = -1e30f32
+            let mut_gpu: f32 = -1e30f32
+            for i in 0..cfg.vocab_size {
+                let d: f32 = std.f32.abs(gpu_logits[i] - cpu_logits[i])
+                if d > max_diff { max_diff = d }
+                if std.f32.abs(cpu_logits[i]) > max_ref { max_ref = std.f32.abs(cpu_logits[i]) }
+                if cpu_logits[i] > mut_cpu { mut_cpu = cpu_logits[i]; cpu_top = i }
+                if gpu_logits[i] > mut_gpu { mut_gpu = gpu_logits[i]; gpu_top = i }
+            }
+        }
+        let msg: str = "qwen3 decode: max logit diff ${max_diff}, max ref ${max_ref}, cpu top ${cpu_top}, gpu top ${gpu_top}\n"
+        std.sys.write_text("/tmp/qmd_gpu_qwen3.txt", msg)?
+        let _x = dbg(msg)
+        assert cpu_top == gpu_top
+        assert max_diff < 0.5f32
+    }
+}
+
+test "gpu: f16 gemm matches cpu for batch 1 and 4" {
+    provide { qmd.gpu.GpuHost, std.sys.SystemFs } {
+        assert qmd.gpu.Gpu.available()
+        let out_dim: u64 = 128u64
+        let in_dim: u64 = 256u64
+        let packed: Vec<u8> = make_q8_packed(out_dim, in_dim)
+        let handle: u64 = qmd.gpu.Gpu.upload_f16(8u32, in_dim, out_dim, packed)
+        assert handle > 0u64
+        let fast = qmd.quant.prepare_weight(8u32, packed, in_dim, out_dim)
+        for batch in [1u64, 4u64] {
+            let x: Vec<f32> = Vec.with_capacity(batch * in_dim)
+            for t in 0..batch {
+                for k in 0..in_dim {
+                    x.push((((t * 17u64 + k * 5u64) % 23u64).to_f32() - 11.0f32) * 0.1f32)
+                }
+            }
+            let gpu_out: Vec<f32> = qmd.embed_graph.zeros_f32(batch * out_dim)
+            assert qmd.gpu.Gpu.matmul_f16(handle, x, mut gpu_out, batch)
+            let cpu_out: Vec<f32> = qmd.embed_graph.zeros_f32(batch * out_dim)
+            assert qmd.quant.matmul_fast_seq(fast, packed, in_dim, out_dim, x, mut cpu_out, batch, true)
+            let max_diff: f32 = 0.0f32
+            let max_ref: f32 = 0.0f32
+            for i in 0..batch * out_dim {
+                let d: f32 = std.f32.abs(gpu_out[i] - cpu_out[i])
+                if d > max_diff { max_diff = d }
+                if std.f32.abs(cpu_out[i]) > max_ref { max_ref = std.f32.abs(cpu_out[i]) }
+            }
+            let rel: f32 = max_diff / (max_ref + 1e-6f32)
+            let msg: str = "f16 gemm batch ${batch}: max diff ${max_diff}, max ref ${max_ref}, rel ${rel}
+"
+            std.sys.write_text("/tmp/qmd_gpu_f16.txt", msg)?
+            let _x = dbg(msg)
+            assert rel < 0.01f32
+        }
+    }
+}
+
+priv fn make_q4k_packed(out_dim: u64, in_dim: u64) -> Vec<u8> {
+    let n_blocks: u64 = in_dim / 256u64
+    let packed: Vec<u8> = Vec.with_capacity(out_dim * n_blocks * 144u64)
+    for r in 0..out_dim {
+        for b in 0..n_blocks {
+            let d: u16 = (0.01f32 + ((r * 3u64 + b) % 7u64).to_f32() * 0.001f32).to_f16().to_bits()
+            let dm: u16 = (0.005f32 + ((r + b * 5u64) % 5u64).to_f32() * 0.0005f32).to_f16().to_bits()
+            packed.push((d & 0xffu16).to_u8())
+            packed.push((d >> 8u16).to_u8())
+            packed.push((dm & 0xffu16).to_u8())
+            packed.push((dm >> 8u16).to_u8())
+            for j in 0..12u64 {
+                packed.push(((r * 7u64 + b * 3u64 + j * 11u64) % 64u64).to_u8())
+            }
+            for j in 0..128u64 {
+                packed.push(((r * 13u64 + b * 5u64 + j * 7u64) % 256u64).to_u8())
+            }
+        }
+    }
+    packed
+}
+
+priv fn make_q6k_packed(out_dim: u64, in_dim: u64) -> Vec<u8> {
+    let n_blocks: u64 = in_dim / 256u64
+    let packed: Vec<u8> = Vec.with_capacity(out_dim * n_blocks * 210u64)
+    for r in 0..out_dim {
+        for b in 0..n_blocks {
+            for j in 0..128u64 {
+                packed.push(((r * 17u64 + b * 3u64 + j * 5u64) % 256u64).to_u8())
+            }
+            for j in 0..64u64 {
+                packed.push(((r * 11u64 + b * 7u64 + j * 9u64) % 256u64).to_u8())
+            }
+            for j in 0..16u64 {
+                let sc: i32 = (((r + b + j * 3u64) % 9u64).to_i32()) - 4i32
+                packed.push(sc.to_i8().to_u8())
+            }
+            let d: u16 = (0.01f32 + ((r * 5u64 + b) % 7u64).to_f32() * 0.001f32).to_f16().to_bits()
+            packed.push((d & 0xffu16).to_u8())
+            packed.push((d >> 8u16).to_u8())
+        }
+    }
+    packed
+}
+
+test "gpu: q4k and q6k gemm match cpu for batch 1, 5, 64, 100" {
+    provide { qmd.gpu.GpuHost, std.tasks.PoolTasks, std.sys.SystemFs } {
+        assert qmd.gpu.Gpu.available()
+        let out_dim: u64 = 128u64
+        let in_dim: u64 = 512u64
+        let q4: Vec<u8> = make_q4k_packed(out_dim, in_dim)
+        let q6: Vec<u8> = make_q6k_packed(out_dim, in_dim)
+        let h4: u64 = qmd.gpu.Gpu.upload(12u32, in_dim, out_dim, q4, [], [])
+        let h6: u64 = qmd.gpu.Gpu.upload(14u32, in_dim, out_dim, q6, [], [])
+        assert h4 > 0u64
+        assert h6 > 0u64
+        let f4 = qmd.quant.prepare_weight(12u32, q4, in_dim, out_dim)
+        let f6 = qmd.quant.prepare_weight(14u32, q6, in_dim, out_dim)
+        for batch in [1u64, 5u64, 64u64, 100u64] {
+            let x: Vec<f32> = Vec.with_capacity(batch * in_dim)
+            for t in 0..batch {
+                for k in 0..in_dim {
+                    x.push((((t * 17u64 + k * 5u64) % 23u64).to_f32() - 11.0f32) * 0.1f32)
+                }
+            }
+            for which in 0..2u64 {
+                let gpu_out: Vec<f32> = qmd.embed_graph.zeros_f32(batch * out_dim)
+                let ok: bool = if which == 0u64 {
+                    qmd.gpu.Gpu.matmul_quant(h4, x, mut gpu_out, batch)
+                } else {
+                    qmd.gpu.Gpu.matmul_quant(h6, x, mut gpu_out, batch)
+                }
+                assert ok
+                let cpu_out: Vec<f32> = qmd.embed_graph.zeros_f32(batch * out_dim)
+                let cpu_ok: bool = if which == 0u64 {
+                    qmd.quant.matmul_fast_seq(f4, q4, in_dim, out_dim, x, mut cpu_out, batch, true)
+                } else {
+                    qmd.quant.matmul_fast_seq(f6, q6, in_dim, out_dim, x, mut cpu_out, batch, true)
+                }
+                assert cpu_ok
+                let max_diff: f32 = 0.0f32
+                let max_ref: f32 = 0.0f32
+                for i in 0..batch * out_dim {
+                    let d: f32 = std.f32.abs(gpu_out[i] - cpu_out[i])
+                    if d > max_diff { max_diff = d }
+                    if std.f32.abs(cpu_out[i]) > max_ref { max_ref = std.f32.abs(cpu_out[i]) }
+                }
+                let rel: f32 = max_diff / (max_ref + 1e-6f32)
+                let msg: str = "quant gemm kind ${which} batch ${batch}: max diff ${max_diff}, max ref ${max_ref}, rel ${rel}\n"
+                std.sys.write_text("/tmp/qmd_gpu_quant.txt", msg)?
+                let _x = dbg(msg)
+                assert rel < 0.01f32
+            }
+        }
+    }
+}

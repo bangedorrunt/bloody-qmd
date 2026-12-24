@@ -29,7 +29,7 @@ priv fn read_f32_array(c: std.json.Cursor) -> Vec<f32> fails { std.json.Bad } {
 priv fn prompt_logits(
     model: qmd.generate_graph.Qwen3Model,
     tokens: [u64],
-) -> Vec<f32> needs { std.tasks.Tasks } fails { qmd.error.Error } {
+) -> Vec<f32> needs { std.tasks.Tasks, qmd.gpu.Gpu } fails { qmd.error.Error } {
     let capacity: u64 = tokens.len()
     let cache: qmd.generate_graph.KvCache = qmd.generate_graph.kv_cache_new(
         model.cfg.block_count,
@@ -56,7 +56,7 @@ priv fn prompt_logits(
 }
 
 test "generate_graph: load tiny model and dimensions" {
-    provide { std.sys.SystemFs } {
+    provide { qmd.gpu.Gpu.Cpu, std.sys.SystemFs } {
         let model = qmd.generate_graph.load_qwen3_with("fixtures/generate/tiny_qwen3.gguf")?
         assert model.cfg.block_count == 2u64
         assert model.cfg.embd == 32u64
@@ -76,7 +76,7 @@ test "generate_graph: load tiny model and dimensions" {
 }
 
 test "generate_graph: tiny model logits and greedy tokens match reference" {
-    provide { std.sys.SystemFs, std.tasks.PoolTasks } {
+    provide { qmd.gpu.Gpu.Cpu, std.sys.SystemFs, std.tasks.PoolTasks } {
         let model = qmd.generate_graph.load_qwen3_with("fixtures/generate/tiny_qwen3.gguf")?
         let text: str = std.sys.Fs.read_text("fixtures/generate/tiny_qwen3.json")?
         let bytes: [u8] = text
@@ -117,7 +117,7 @@ test "generate_graph: tiny model logits and greedy tokens match reference" {
 }
 
 test "generate_graph: tiny eog model stops on EOG" {
-    provide { std.sys.SystemFs, std.tasks.Tasks.Deterministic } {
+    provide { qmd.gpu.Gpu.Cpu, std.sys.SystemFs, std.tasks.Tasks.Deterministic } {
         let model = qmd.generate_graph.load_qwen3_with("fixtures/generate/tiny_qwen3_eog.gguf")?
         let text: str = std.sys.Fs.read_text("fixtures/generate/tiny_qwen3_eog.json")?
         let bytes: [u8] = text
@@ -291,7 +291,7 @@ test "generate_graph: rope table at pos matches rope_neox_at" {
 }
 
 test "generate_graph: sequential and row-parallel match" {
-    provide { std.sys.SystemFs, std.tasks.PoolTasks } {
+    provide { qmd.gpu.Gpu.Cpu, std.sys.SystemFs, std.tasks.PoolTasks } {
         let model = qmd.generate_graph.load_qwen3_with("fixtures/generate/tiny_qwen3.gguf")?
         let seq: qmd.generate_graph.GenResult = qmd.generate_graph.generate_greedy(model, "hello world", 8u64)?
         let par: qmd.generate_graph.GenResult = qmd.generate_graph.generate_text_par(
@@ -324,7 +324,7 @@ test "generate_graph: sequential and row-parallel match" {
 }
 
 test "generate_graph: context limit stops generation" {
-    provide { std.sys.SystemFs, std.tasks.Tasks.Deterministic } {
+    provide { qmd.gpu.Gpu.Cpu, std.sys.SystemFs, std.tasks.Tasks.Deterministic } {
         let model = qmd.generate_graph.load_qwen3_with("fixtures/generate/tiny_qwen3.gguf")?
         let toks: Vec<u64> = qmd.tokenizer.tokenize(model.vocab, "hello world", qmd.tokenizer.TokenizeOptions.default())
         let res: qmd.generate_graph.GenResult = qmd.generate_graph.generate_tokens_impl(
@@ -367,7 +367,7 @@ test "generate_graph: context limit stops generation" {
 }
 
 test "generate_graph: invalid inputs fail cleanly" {
-    provide { std.sys.SystemFs, std.tasks.Tasks.Deterministic } {
+    provide { qmd.gpu.Gpu.Cpu, std.sys.SystemFs, std.tasks.Tasks.Deterministic } {
         let model = qmd.generate_graph.load_qwen3_with("fixtures/generate/tiny_qwen3.gguf")?
         let empty_ok: bool = try {
             let _r = qmd.generate_graph.generate_tokens_impl(
@@ -403,12 +403,12 @@ test "generate_graph: invalid inputs fail cleanly" {
 }
 
 test "generate_graph: GGUF generation service layer matches direct calls" {
-    provide { std.sys.SystemFs, std.tasks.PoolTasks } {
+    provide { qmd.gpu.Gpu.Cpu, std.sys.SystemFs, std.tasks.PoolTasks } {
         let model = qmd.generate_graph.load_qwen3_with("fixtures/generate/tiny_qwen3.gguf")?
         let direct: str = qmd.generate.generate_text_with_model(model, "hello world", 4u64)?
         let direct_par: str = qmd.generate.generate_text_with_model_par(model, "hello world", 4u64)?
         assert direct == direct_par
-        provide { qmd.generate.GgufGenerationSeq(model) } {
+        provide { qmd.gpu.Gpu.Cpu, qmd.generate.GgufGenerationSeq(model) } {
             let text: str = qmd.generate.GenerationEngine.generate("hello world", 4u64)?
             assert text == direct
             let queries = qmd.generate.GenerationEngine.expand_query("hello world", true)?
@@ -418,7 +418,7 @@ test "generate_graph: GGUF generation service layer matches direct calls" {
                 assert q.kind != qmd.search.QueryType.Lex
             }
         }
-        provide { qmd.generate.GgufGeneration(model) } {
+        provide { qmd.gpu.Gpu.Cpu, qmd.generate.GgufGeneration(model) } {
             let text: str = qmd.generate.GenerationEngine.generate("hello world", 4u64)?
             assert text == direct
         }
@@ -426,35 +426,35 @@ test "generate_graph: GGUF generation service layer matches direct calls" {
 }
 
 test "generate_graph: load_default_gguf honors cache path and env overrides" {
-    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+    provide { qmd.gpu.Gpu.Cpu, std.sys.SystemFs, std.sys.SystemEnv } {
         let dir: str = "/tmp/qmd_generate_test_models"
         std.sys.Fs.make_dir_all(dir)?
         let data: Vec<u8> = std.sys.Fs.read("fixtures/generate/tiny_qwen3.gguf")?
         std.sys.Fs.write("${dir}/qmd-query-expansion-1.7B-q4_k_m.gguf", data)?
         std.sys.Fs.write("${dir}/custom.gguf", data)?
         let env = std.sys.EnvMap.empty().set("HOME", "/tmp")?.set("LLM_CACHE_DIR", dir)?
-        provide { std.sys.Env.Fixed(env) } {
+        provide { qmd.gpu.Gpu.Cpu, std.sys.Env.Fixed(env) } {
             let model = qmd.generate.load_default_gguf()?
             assert model.cfg.embd == 32u64
             assert model.max_tokens == 512u64
         }
         let env_override = std.sys.EnvMap.empty().set("HOME", "/tmp")?.set("LLM_CACHE_DIR", dir)?.set("QMD_GENERATE_MODEL", "custom.gguf")?
-        provide { std.sys.Env.Fixed(env_override) } {
+        provide { qmd.gpu.Gpu.Cpu, std.sys.Env.Fixed(env_override) } {
             let model = qmd.generate.load_default_gguf()?
             assert model.path.ends_with("custom.gguf")
         }
         let env_max = std.sys.EnvMap.empty().set("HOME", "/tmp")?.set("LLM_CACHE_DIR", dir)?.set("QMD_MAX_TOKENS", "16")?
-        provide { std.sys.Env.Fixed(env_max) } {
+        provide { qmd.gpu.Gpu.Cpu, std.sys.Env.Fixed(env_max) } {
             let model = qmd.generate.load_default_gguf()?
             assert model.max_tokens == 16u64
         }
         let env_clamp = std.sys.EnvMap.empty().set("HOME", "/tmp")?.set("LLM_CACHE_DIR", dir)?.set("QMD_MAX_TOKENS", "9999")?
-        provide { std.sys.Env.Fixed(env_clamp) } {
+        provide { qmd.gpu.Gpu.Cpu, std.sys.Env.Fixed(env_clamp) } {
             let model = qmd.generate.load_default_gguf()?
             assert model.max_tokens == 512u64
         }
         let env_missing = std.sys.EnvMap.empty().set("HOME", "/tmp")?.set("LLM_CACHE_DIR", "/tmp/qmd_generate_missing_models")?
-        provide { std.sys.Env.Fixed(env_missing) } {
+        provide { qmd.gpu.Gpu.Cpu, std.sys.Env.Fixed(env_missing) } {
             let ok: bool = try {
                 let _m = qmd.generate.load_default_gguf()?
                 true
@@ -548,7 +548,7 @@ priv fn check_gen_case(
     c: GenParityCase,
     greedy_limit: u64,
     sample_limit: u64,
-) -> GenCheckResult needs { std.tasks.Tasks } fails { qmd.error.Error } {
+) -> GenCheckResult needs { std.tasks.Tasks, qmd.gpu.Gpu } fails { qmd.error.Error } {
     let prompt: str = qmd.generate.expand_prompt(c.query)
     let toks: Vec<u64> = qmd.tokenizer.tokenize(model.vocab, prompt, qmd.tokenizer.TokenizeOptions.default())
     assert toks == c.prompt_tokens
@@ -651,7 +651,7 @@ priv fn check_gen_case(
 }
 
 test "generate_graph parity: real model vs Rust llama.cpp (subset)" {
-    provide { std.sys.SystemFs, std.sys.SystemEnv, std.tasks.PoolTasks } {
+    provide { qmd.gpu.GpuHost, std.sys.SystemFs, std.sys.SystemEnv, std.tasks.PoolTasks } {
         let text: str = std.sys.Fs.read_text("fixtures/generate/parity.json")?
         let bytes: [u8] = text
         let root: std.json.Cursor = std.json.Cursor.new(bytes)
@@ -677,7 +677,7 @@ test "generate_graph parity: real model vs Rust llama.cpp (subset)" {
 }
 
 test "generate_graph parity: full corpus (QMD_PARITY_FULL=1)" {
-    provide { std.sys.SystemFs, std.sys.SystemEnv, std.tasks.PoolTasks } {
+    provide { qmd.gpu.GpuHost, std.sys.SystemFs, std.sys.SystemEnv, std.tasks.PoolTasks } {
         let text: str = std.sys.Fs.read_text("fixtures/generate/parity.json")?
         let bytes: [u8] = text
         let root: std.json.Cursor = std.json.Cursor.new(bytes)

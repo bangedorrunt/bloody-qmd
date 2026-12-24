@@ -137,7 +137,7 @@ pub enum RerankSource {
 pub fn build_embed_source(
     p: EnginePlan,
     cfg: qmd.config.LlmConfig,
-) -> EmbedSource needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { qmd.error.Error } {
+) -> EmbedSource needs { std.sys.Env, std.sys.Fs, std.sys.Process, qmd.gpu.Gpu } fails { qmd.error.Error } {
     match p.embed {
         .Local => .Local(qmd.embed.load_default_gguf()?),
         .Remote => .Remote(remote_embed_driver(cfg)),
@@ -148,7 +148,7 @@ pub fn build_embed_source(
 pub fn build_generate_source(
     p: EnginePlan,
     cfg: qmd.config.LlmConfig,
-) -> GenerateSource needs { std.sys.Env, std.sys.Fs } fails { qmd.error.Error } {
+) -> GenerateSource needs { std.sys.Env, std.sys.Fs, qmd.gpu.Gpu } fails { qmd.error.Error } {
     match p.generate {
         .Local => .Local(qmd.generate.load_default_gguf()?),
         .Remote => .Remote(remote_driver_for(cfg)),
@@ -158,7 +158,7 @@ pub fn build_generate_source(
 
 pub fn build_rerank_source(
     p: EnginePlan,
-) -> RerankSource needs { std.sys.Env, std.sys.Fs } fails { qmd.error.Error } {
+) -> RerankSource needs { std.sys.Env, std.sys.Fs, qmd.gpu.Gpu } fails { qmd.error.Error } {
     match p.rerank {
         .Local => .Local(qmd.rerank.load_default_gguf()?),
         .None => .None,
@@ -174,7 +174,7 @@ pub layer NoopTransport: qmd.models.engine.Transport {
 }
 
 /// Embedding facade layer: local GGUF (row-parallel), remote HTTP, or no-op.
-pub layer FacadeEmbedding(source: EmbedSource): qmd.embed.EmbeddingEngine needs { qmd.models.engine.Transport, std.tasks.Tasks } {
+pub layer FacadeEmbedding(source: EmbedSource): qmd.embed.EmbeddingEngine needs { qmd.models.engine.Transport, std.tasks.Tasks, qmd.gpu.Gpu } {
     fn embed_document(text: str, title: Option<str>) -> Vec<f32> fails { qmd.error.Error } {
         match source {
             EmbedSource.Local(model) => qmd.embed_graph.embed_document_par(model, text, title)?,
@@ -199,7 +199,7 @@ pub layer FacadeEmbedding(source: EmbedSource): qmd.embed.EmbeddingEngine needs 
 }
 
 /// Rerank facade layer: local GGUF BERT (row-parallel) or no-op.
-pub layer FacadeRerank(source: RerankSource): qmd.rerank.RerankEngine needs { std.tasks.Tasks } {
+pub layer FacadeRerank(source: RerankSource): qmd.rerank.RerankEngine needs { std.tasks.Tasks, qmd.gpu.Gpu } {
     fn rerank(query: str, candidates: Vec<qmd.rerank.RerankCandidate>) -> Vec<qmd.rerank.Scored> fails { qmd.error.Error } {
         match source {
             RerankSource.Local(model) => qmd.rerank.rerank_with_model_par(model, query, candidates)?,
@@ -210,7 +210,7 @@ pub layer FacadeRerank(source: RerankSource): qmd.rerank.RerankEngine needs { st
 
 /// Generation facade layer: local GGUF Qwen3 (row-parallel), remote HTTP, or
 /// no-op (simple expansion, empty generation).
-pub layer FacadeGeneration(source: GenerateSource): qmd.generate.GenerationEngine needs { qmd.models.engine.Transport, std.tasks.Tasks } {
+pub layer FacadeGeneration(source: GenerateSource): qmd.generate.GenerationEngine needs { qmd.models.engine.Transport, std.tasks.Tasks, qmd.gpu.Gpu } {
     fn generate(prompt: str, max_tokens: u64) -> str fails { qmd.error.Error } {
         match source {
             GenerateSource.Local(model) => qmd.generate.generate_text_with_model_par(model, prompt, max_tokens)?,

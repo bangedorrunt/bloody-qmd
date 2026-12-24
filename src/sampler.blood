@@ -127,15 +127,64 @@ pub fn sample_token(logits: [f32], cfg: SamplerConfig, mut rng: Mt19937) -> u64 
     if cfg.greedy || cfg.temp <= 0.0f32 {
         return argmax_token(logits)
     }
-    let cands: Vec<Cand> = Vec.with_capacity(logits.len())
-    for i in 0..logits.len() {
-        cands.push(Cand { id: i, logit: logits[i] / cfg.temp })
+    let k_req: u64 = if cfg.top_k > 0u64 && cfg.top_k < logits.len() { cfg.top_k } else { logits.len() }
+    let cands: Vec<Cand> = Vec.with_capacity(k_req)
+    if k_req < logits.len() {
+        for i in 0..logits.len() {
+            let c: Cand = Cand { id: i, logit: logits[i] / cfg.temp }
+            let n: u64 = cands.len()
+            if n < k_req {
+                cands.push(c)
+                let j: u64 = n
+                while j > 0u64 {
+                    let p: u64 = (j - 1u64) / 2u64
+                    let pv: Cand = cands[p]
+                    if pv.logit > c.logit || (pv.logit == c.logit && pv.id < c.id) {
+                        cands[j] = pv
+                        cands[p] = c
+                        j = p
+                    } else {
+                        break
+                    }
+                }
+            } else {
+                let root: Cand = cands[0]
+                if c.logit > root.logit || (c.logit == root.logit && c.id < root.id) {
+                    cands[0] = c
+                    let j: u64 = 0u64
+                    while true {
+                        let l: u64 = j * 2u64 + 1u64
+                        if l >= k_req {
+                            break
+                        }
+                        let r: u64 = l + 1u64
+                        let lv: Cand = cands[l]
+                        let child: u64 = if r < k_req {
+                            let rv: Cand = cands[r]
+                            if lv.logit > rv.logit || (lv.logit == rv.logit && lv.id < rv.id) { r } else { l }
+                        } else {
+                            l
+                        }
+                        let cv: Cand = cands[child]
+                        if c.logit > cv.logit || (c.logit == cv.logit && c.id < cv.id) {
+                            cands[j] = cv
+                            cands[child] = c
+                            j = child
+                        } else {
+                            break
+                        }
+                    }
+                }
+            }
+        }
+    } else {
+        for i in 0..logits.len() {
+            cands.push(Cand { id: i, logit: logits[i] / cfg.temp })
+        }
     }
     cands.sort_by({ (a: Cand, b: Cand) -> Ordering => {
         if a.logit > b.logit { .Less } else if a.logit < b.logit { .Greater } else { a.id.cmp(b.id) }
     } })
-    let k: u64 = if cfg.top_k > 0u64 && cfg.top_k < cands.len() { cfg.top_k } else { cands.len() }
-    cands.truncate(k)
     let probs: Vec<f32> = qmd.embed_graph.zeros_f32(cands.len())
     if cfg.top_p < 1.0f32 && cfg.top_p > 0.0f32 {
         let sum: f32 = softmax_cands(cands, mut probs)
