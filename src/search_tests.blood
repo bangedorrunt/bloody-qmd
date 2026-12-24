@@ -148,6 +148,27 @@ test "search: sanitize_fts5_term keeps alnum and apostrophes" {
     assert qmd.search.sanitize_fts5_term("--") == ""
 }
 
+test "search: sanitize, from_llm_output and snippets use Unicode rules" {
+    assert qmd.search.sanitize_fts5_term("rust—ownership") == "rustownership"
+    assert qmd.search.sanitize_fts5_term("CAFÉ") == "café"
+    let qs = qmd.search.Query.from_llm_output("lex: CAFÉ\nvec: café\nhyde: x", "café")
+    assert qs.len() == 2u64
+    assert qs[0].text == "CAFÉ"
+    assert qs[1].text == "café"
+    let short = qmd.search.Query.from_llm_output("lex: ", "a")
+    assert short.len() == 3u64
+    assert short[0].text == "a"
+    let body: str = "prefix ${std.text.repeat("x", 200u64)} CAFÉ tail"
+    let s = qmd.search.extract_snippet(body, "café", 40u64, .None)
+    assert s.text.contains("CAFÉ")
+    assert qmd.search.validate_lex_query("a\u{a0}") == .Some("query too short (minimum 2 characters for ASCII queries)")
+    let parts = qmd.search.split_whitespace("a\u{2003}b")
+    assert parts.len() == 2u64
+    assert parts[0] == "a"
+    assert parts[1] == "b"
+    assert qmd.search.unicode_trim("\u{a0} hi \u{3000}") == "hi"
+}
+
 test "search property: build_fts5_query quotes plain terms" {
     verify.property(seed: 81, trials: 100) { mut t =>
         let n: u64 = t.uint_span(1u64, 10u64)

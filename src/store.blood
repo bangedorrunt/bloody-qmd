@@ -766,7 +766,9 @@ priv fn copy_rust_index_rows(mut old: bsqlite.Database, mut new: bsqlite.Databas
     exec_sql(mut new, "DROP TRIGGER IF EXISTS documents_ai")?
     exec_sql(mut new, "DROP TRIGGER IF EXISTS documents_ad")?
     exec_sql(mut new, "DROP TRIGGER IF EXISTS documents_au")?
-    exec_sql(mut new, "CREATE TABLE IF NOT EXISTS vectors_vec (hash_seq TEXT PRIMARY KEY, embedding BLOB NOT NULL)")?
+    if table_exists(mut old, "vectors_vec")? {
+        exec_sql(mut new, "CREATE TABLE IF NOT EXISTS vectors_vec (hash_seq TEXT PRIMARY KEY, embedding BLOB NOT NULL)")?
+    }
     try { copy_content_rows(mut old, mut new)? } catch { e => fail qmd.error.Error.Context("content: ${qmd.error.Error.message(e)}") }
     try { copy_document_rows(mut old, mut new)? } catch { e => fail qmd.error.Error.Context("documents: ${qmd.error.Error.message(e)}") }
     try { copy_content_vector_rows(mut old, mut new)? } catch { e => fail qmd.error.Error.Context("content_vectors: ${qmd.error.Error.message(e)}") }
@@ -1264,7 +1266,15 @@ pub fn Store.search_fts(
     limit: u64,
     collection: Option<str>,
 ) -> Vec<qmd.document.SearchResult> needs { std.sys.Fs } fails { qmd.error.Error } {
-    let fts_query: str = match qmd.search.build_fts5_query(query) {
+    let built: Option<str> = qmd.search.build_fts5_query(query)
+    if built is .None {
+        let _ = query_params(
+            mut store.db,
+            "SELECT rowid FROM documents_fts WHERE documents_fts MATCH ?1 LIMIT 1",
+            [text_param(query.clone())],
+        )?
+    }
+    let fts_query: str = match built {
         .Some(q) => q,
         .None => query.clone(),
     }
@@ -1395,7 +1405,7 @@ pub fn Store.search_fts(
             let modified_at: str = owned_text(cell_owned(rows, r, 5u64) ?? bsqlite.OwnedVal.Null) ?? ""
             let body_len: i64 = owned_i64(cell_owned(rows, r, 6u64) ?? bsqlite.OwnedVal.Null) ?? 0i64
             let gist: Option<str> = owned_text(cell_owned(rows, r, 7u64) ?? bsqlite.OwnedVal.Null)
-            let context: Option<str> = owned_text(cell_owned(rows, r, 8u64) ?? bsqlite.OwnedVal.Null)
+            let stored_context: Option<str> = owned_text(cell_owned(rows, r, 8u64) ?? bsqlite.OwnedVal.Null)
             let body_bytes: [u8] = []
             match rows.cell(r, 9u64) {
                 .Some(v) => match v {
@@ -1411,7 +1421,7 @@ pub fn Store.search_fts(
                 let (h0, t0, ok0) = qmd.store_fts.count_single_terms(filepath, single_terms.view_of(), single_prefixes.view_of())
                 let (h1, t1, ok1) = qmd.store_fts.count_single_terms(title, single_terms.view_of(), single_prefixes.view_of())
                 let (h2, t2, ok2) = qmd.store_fts.count_single_terms(body_bytes, single_terms.view_of(), single_prefixes.view_of())
-                let (h3, t3, ok3) = qmd.store_fts.count_single_terms(context ?? "", single_terms.view_of(), single_prefixes.view_of())
+                let (h3, t3, ok3) = qmd.store_fts.count_single_terms(stored_context ?? "", single_terms.view_of(), single_prefixes.view_of())
                 if ok0 && ok1 && ok2 && ok3 {
                     let col_hits: Vec<Vec<u64>> = [h0, h1, h2, h3]
                     let totals: Vec<u64> = [t0, t1, t2, t3]
@@ -1425,11 +1435,12 @@ pub fn Store.search_fts(
                     qmd.store_fts.tokenize(filepath),
                     qmd.store_fts.tokenize(title),
                     qmd.store_fts.tokenize(body_str),
-                    qmd.store_fts.tokenize(context ?? ""),
+                    qmd.store_fts.tokenize(stored_context ?? ""),
                 ]
                 mag = qmd.store_fts.bm25_magnitude(parsed.positive, columns, [10.0, 2.0, 1.0, 1.5], n_rows, avgdl, n_hits)
             }
             let score: f64 = qmd.search.normalize_bm25(mag)
+            let live_context: Option<str> = qmd.collections.resolve_context(store.cfg, coll.clone(), path.clone())
             let doc: qmd.document.Document = qmd.document.Document {
                 collection: coll,
                 path,
@@ -1439,7 +1450,7 @@ pub fn Store.search_fts(
                 body_len: if body_len < 0i64 { 0u64 } else { body_len.to_u64() },
                 body: .None,
                 gist,
-                context,
+                context: live_context,
             }
             candidates.push(FtsCandidate {
                 rowid,
@@ -1478,7 +1489,7 @@ pub fn Store.get_document(mut store: Store, collection: str, path: str) -> Optio
     let body: str = owned_text(cell_owned(rows, 0u64, 3u64) ?? bsqlite.OwnedVal.Null) ?? ""
     let body_len: i64 = owned_i64(cell_owned(rows, 0u64, 4u64) ?? bsqlite.OwnedVal.Null) ?? 0i64
     let gist: Option<str> = owned_text(cell_owned(rows, 0u64, 5u64) ?? bsqlite.OwnedVal.Null)
-    let context: Option<str> = owned_text(cell_owned(rows, 0u64, 6u64) ?? bsqlite.OwnedVal.Null)
+    let context: Option<str> = qmd.collections.resolve_context(store.cfg, collection.clone(), path.clone())
     .Some(qmd.document.Document {
         collection: collection.clone(),
         path: path.clone(),
@@ -1764,7 +1775,7 @@ pub fn Store.search_vec(
             let gist: Option<str> = owned_text(cell_owned(rows, r, 7u64) ?? bsqlite.OwnedVal.Null)
             let chunk_pos: i64 = owned_i64(cell_owned(rows, r, 8u64) ?? bsqlite.OwnedVal.Null) ?? 0i64
             let seq: i64 = owned_i64(cell_owned(rows, r, 9u64) ?? bsqlite.OwnedVal.Null) ?? 0i64
-            let context: Option<str> = owned_text(cell_owned(rows, r, 10u64) ?? bsqlite.OwnedVal.Null)
+            let context: Option<str> = qmd.collections.resolve_context(store.cfg, coll.clone(), path.clone())
             let hash_seq: str = "${hash}_${seq}"
             match scores.lookup(hash_seq) {
                 .Some(sim) => {
@@ -2115,6 +2126,7 @@ pub fn Store.match_files_by_glob(mut store: Store, pattern: str) -> Vec<qmd.docu
         let path: str = owned_text(cell_owned(rows, r, 1u64) ?? bsqlite.OwnedVal.Null) ?? ""
         if qmd.store_state.glob_match(pattern, path) {
             let body_len: i64 = owned_i64(cell_owned(rows, r, 5u64) ?? bsqlite.OwnedVal.Null) ?? 0i64
+            let context: Option<str> = qmd.collections.resolve_context(store.cfg, collection.clone(), path.clone())
             out.push(qmd.document.Document {
                 collection,
                 path,
@@ -2124,7 +2136,7 @@ pub fn Store.match_files_by_glob(mut store: Store, pattern: str) -> Vec<qmd.docu
                 body_len: if body_len < 0i64 { 0u64 } else { body_len.to_u64() },
                 body: .None,
                 gist: owned_text(cell_owned(rows, r, 6u64) ?? bsqlite.OwnedVal.Null),
-                context: owned_text(cell_owned(rows, r, 7u64) ?? bsqlite.OwnedVal.Null),
+                context,
             })
         }
         r += 1u64
@@ -2256,7 +2268,16 @@ pub fn Store.execute_sql_pretty(mut store: Store, sql: str) -> str needs { std.s
     }
     let order: Vec<u64> = []
     for i in 0..names.len() {
-        order.push(i)
+        let dup: bool = for j in i + 1u64..names.len() {
+            if names[j] == names[i] {
+                break true
+            }
+        } else {
+            false
+        }
+        if !dup {
+            order.push(i)
+        }
     }
     order.sort_by({ (a: u64, b: u64) -> Ordering => names[a].cmp(names[b]) })
     let out: str = "[\n"
@@ -2294,9 +2315,31 @@ pub fn Store.snapshot(mut store: Store, target_path: str) -> () needs { std.sys.
 }
 
 pub fn Store.verify_snapshot(path: str) -> str needs { std.sys.Fs } fails { qmd.error.Error } {
-    let db = try { bsqlite.Database.open(path)? } catch { e => fail db_err(e) }
+    let wal_path: str = "${path}-wal"
+    let shm_path: str = "${path}-shm"
+    let had_wal: bool = match try { Option.Some<std.sys.Stat>(std.sys.Fs.stat(wal_path.clone())?) } catch { std.sys.IoError { .. } => Option.None<std.sys.Stat> } {
+        .Some(_) => true,
+        .None => false,
+    }
+    let had_shm: bool = match try { Option.Some<std.sys.Stat>(std.sys.Fs.stat(shm_path.clone())?) } catch { std.sys.IoError { .. } => Option.None<std.sys.Stat> } {
+        .Some(_) => true,
+        .None => false,
+    }
+    let db = try { bsqlite.Database.open_rw(path)? } catch { e => fail db_err(e) }
     let res = try read_pragma_text(mut db, "PRAGMA integrity_check")
     bsqlite.Database.close(move db)
+    if !had_wal {
+        match try { std.sys.Fs.remove(wal_path)? } {
+            .Ok(_) => (),
+            .Err(_) => (),
+        }
+    }
+    if !had_shm {
+        match try { std.sys.Fs.remove(shm_path)? } {
+            .Ok(_) => (),
+            .Err(_) => (),
+        }
+    }
     match res {
         .Ok(s) => s,
         .Err(e) => fail e,
@@ -2458,7 +2501,7 @@ pub fn Store.scan_directory(root: str, glob_pattern: str) -> Vec<ScannedFile> ne
         st.kind is std.sys.FileKind.Dir
     } catch { std.sys.IoError { .. } => false }
     if !root_ok {
-        fail qmd.error.Error.Io("failed to scan ${root}")
+        return []
     }
     let opts: walk.Options = walk.Options.new([root.clone()])
     opts.hidden = true
@@ -2492,12 +2535,7 @@ pub fn Store.scan_directory(root: str, glob_pattern: str) -> Vec<ScannedFile> ne
         let mtime: f64 = timestamp_to_f64(st.modified)
         out.push(ScannedFile { abs_path: abs, rel_path: rel, mtime })
     }
-    let errs: [str] = walk.Walk.all_errors(w)
-    for e in errs {
-        if e == root {
-            fail qmd.error.Error.Io("failed to scan ${root}")
-        }
-    }
+    let _errs: [str] = walk.Walk.all_errors(w)
     out
 }
 

@@ -1,0 +1,997 @@
+namespace qmd.cli.mcp_compat
+
+// Rust qmd v1.3.0 MCP compatibility mode, selected with QMD_MCP_MODE=rust.
+// Mirrors the Rust server's minimal 2024-11-05 protocol: stateless JSON
+// responses, no Mcp-Session-Id, axum-style HTTP statuses and bodies, and
+// serde_json field ordering. The default mode remains blood-mcp's Streamable
+// HTTP / 2025-11-25 server in qmd.cli.mcp.
+
+pub const MODE_ENV: str = "QMD_MCP_MODE"
+pub const MODE_RUST: str = "rust"
+
+const STDIO_TOOLS_JSON: str = "[{\"description\":\"Search documents using hybrid search (BM25 + Vector)\",\"inputSchema\":{\"properties\":{\"collection\":{\"description\":\"Collection name to search in\",\"type\":\"string\"},\"limit\":{\"default\":10,\"description\":\"Maximum results to return\",\"type\":\"number\"},\"query\":{\"description\":\"Search query text\",\"type\":\"string\"}},\"required\":[\"query\"],\"type\":\"object\"},\"name\":\"qmd_search\"},{\"description\":\"Get full document content by document ID or path\",\"inputSchema\":{\"properties\":{\"docid\":{\"description\":\"Document ID or path to retrieve\",\"type\":\"string\"},\"full\":{\"default\":false,\"description\":\"Return full content or preview\",\"type\":\"boolean\"}},\"required\":[\"docid\"],\"type\":\"object\"},\"name\":\"qmd_get_file\"},{\"description\":\"List all indexed collections\",\"inputSchema\":{\"properties\":{},\"type\":\"object\"},\"name\":\"qmd_collections\"},{\"description\":\"Index health and statistics\",\"inputSchema\":{\"properties\":{},\"type\":\"object\"},\"name\":\"qmd_status\"}]"
+
+const HTTP_TOOLS_JSON: str = "[{\"description\":\"Full-text BM25 search\",\"inputSchema\":{\"properties\":{\"collection\":{\"type\":\"string\"},\"limit\":{\"type\":\"number\"},\"query\":{\"type\":\"string\"}},\"required\":[\"query\"],\"type\":\"object\"},\"name\":\"qmd_search\"},{\"description\":\"Semantic vector search\",\"inputSchema\":{\"properties\":{\"collection\":{\"type\":\"string\"},\"limit\":{\"type\":\"number\"},\"query\":{\"type\":\"string\"}},\"required\":[\"query\"],\"type\":\"object\"},\"name\":\"qmd_vsearch\"},{\"description\":\"Retrieve document content by path or docid\",\"inputSchema\":{\"properties\":{\"docid\":{\"type\":\"string\"},\"full\":{\"type\":\"boolean\"}},\"required\":[\"docid\"],\"type\":\"object\"},\"name\":\"qmd_get_file\"},{\"description\":\"List indexed collections\",\"inputSchema\":{\"properties\":{},\"type\":\"object\"},\"name\":\"qmd_collections\"},{\"description\":\"Retrieve multiple documents by glob or comma-separated list\",\"inputSchema\":{\"properties\":{\"max_bytes\":{\"type\":\"number\"},\"pattern\":{\"type\":\"string\"}},\"required\":[\"pattern\"],\"type\":\"object\"},\"name\":\"qmd_multi_get\"},{\"description\":\"Index health and statistics\",\"inputSchema\":{\"properties\":{},\"type\":\"object\"},\"name\":\"qmd_status\"},{\"description\":\"Hybrid search with LLM expansion\",\"inputSchema\":{\"properties\":{\"collection\":{\"type\":\"string\"},\"limit\":{\"type\":\"number\"},\"query\":{\"type\":\"string\"}},\"required\":[\"query\"],\"type\":\"object\"},\"name\":\"qmd_query\"}]"
+
+pub fn mode_is_rust() -> bool needs { std.sys.Env } {
+    match std.sys.Env.var(MODE_ENV) {
+        .Some(v) => v == MODE_RUST,
+        .None => false,
+    }
+}
+
+// ─── JSON encoding (serde_json Value semantics) ─────────────────────────────
+
+/// Encode a parsed JSON value the way serde_json does: object keys sorted,
+/// strings escaped with `json_escape`, numbers kept as written.
+priv fn encode_cursor(c: std.json.Cursor) -> str {
+    let kind: std.json.Kind = try { c.kind()? } catch {
+        std.json.Bad { .. } => return "null",
+    }
+    match kind {
+        .Null => "null",
+        .Bool => {
+            let b: bool = try { c.as_bool()? } catch { std.json.Bad { .. } => false }
+            if b { "true" } else { "false" }
+        },
+        .Number => {
+            let raw: [u8] = try { c.raw()? } catch { std.json.Bad { .. } => return "null" }
+            std.text.from_utf8_lossy(raw)
+        },
+        .Str => {
+            let s: str = try { c.as_str()? } catch { std.json.Bad { .. } => return "\"\"" }
+            qmd.cli.mcp.json_str(s)
+        },
+        .Array => {
+            let out: str = "["
+            let first: bool = true
+            let it: std.json.Cursor = c
+            loop {
+                let next: Option<std.json.Cursor> = try { it.next_elem()? } catch {
+                    std.json.Bad { .. } => .None,
+                }
+                match next {
+                    .Some(elem) => {
+                        if !first { out.push(",") }
+                        first = false
+                        out.push(encode_cursor(elem))
+                    },
+                    .None => break,
+                }
+            }
+            out.push("]")
+            out
+        },
+        .Object => {
+            let pairs: Vec<(str, str)> = []
+            let it: std.json.Cursor = c
+            loop {
+                let next: Option<std.json.Field> = try { it.next_field()? } catch {
+                    std.json.Bad { .. } => .None,
+                }
+                match next {
+                    .Some(f) => {
+                        let ok: bool = true
+                        let key: str = try { f.key_str()? } catch {
+                            std.json.Bad { .. } => {
+                                ok = false
+                                ""
+                            },
+                        }
+                        if ok {
+                            pairs.push((key, encode_cursor(f.value)))
+                        }
+                    },
+                    .None => break,
+                }
+            }
+            let i: u64 = 1u64
+            while i < pairs.len() {
+                let cur: (str, str) = pairs[i].clone()
+                let j: u64 = i
+                while j > 0u64 && std.text.cmp(pairs[j - 1u64].0, cur.0) is .Greater {
+                    pairs[j] = pairs[j - 1u64].clone()
+                    j = j - 1u64
+                }
+                pairs[j] = cur
+                i = i + 1u64
+            }
+            let out: str = "{"
+            for k in 0..pairs.len() {
+                if k > 0u64 { out.push(",") }
+                out.push("${qmd.cli.mcp.json_str(pairs[k].0.clone())}:${pairs[k].1.clone()}")
+            }
+            out.push("}")
+            out
+        },
+    }
+}
+
+priv fn id_json_from(raw: str) -> str {
+    let bytes: [u8] = raw
+    let root: std.json.Cursor = std.json.Cursor.new(bytes)
+    let found: Option<std.json.Cursor> = try { root.get_field("id")? } catch {
+        std.json.Bad { .. } => .None,
+    }
+    match found {
+        .Some(c) => encode_cursor(c),
+        .None => "null",
+    }
+}
+
+/// The first duplicate top-level key and the byte index of its closing quote
+/// (serde_json's column for `duplicate field`).
+priv fn top_level_duplicate(raw: str) -> Option<(str, u64)> {
+    let bytes: [u8] = raw
+    let n: u64 = bytes.len()
+    let i: u64 = 0u64
+    let depth: i64 = 0i64
+    let seen: Vec<str> = []
+    while i < n {
+        let b: u8 = bytes[i]
+        if b == 34u8 {
+            let start: u64 = i
+            i = i + 1u64
+            let closed: bool = false
+            while i < n {
+                let c: u8 = bytes[i]
+                if c == 92u8 {
+                    i = i + 2u64
+                    continue
+                }
+                if c == 34u8 {
+                    closed = true
+                    break
+                }
+                i = i + 1u64
+            }
+            if !closed { return .None }
+            let end: u64 = i
+            let j: u64 = end + 1u64
+            while j < n && (bytes[j] == 32u8 || bytes[j] == 9u8 || bytes[j] == 10u8 || bytes[j] == 13u8) {
+                j = j + 1u64
+            }
+            if depth == 1i64 && j < n && bytes[j] == 58u8 {
+                let key_raw: str = std.text.from_utf8_lossy(bytes[start..end + 1u64])
+                let key: str = match try { std.json.Value.parse(key_raw)? } {
+                    .Ok(v) => v.as_str() ?? "",
+                    .Err(_) => "",
+                }
+                for s in seen {
+                    if s == key {
+                        return .Some((key, end + 1u64))
+                    }
+                }
+                seen.push(key)
+            }
+            i = end + 1u64
+            continue
+        }
+        if b == 123u8 || b == 91u8 { depth = depth + 1i64 }
+        if b == 125u8 || b == 93u8 { depth = depth - 1i64 }
+        i = i + 1u64
+    }
+    .None
+}
+
+/// serde_json's column for an invalid-typed field value: the byte index just
+/// past a scalar token, or the token's start for a sequence or map.
+priv fn field_column(raw: str, key: str, v: std.json.Value) -> u64 {
+    let bytes: [u8] = raw
+    let root: std.json.Cursor = std.json.Cursor.new(bytes)
+    let found: Option<std.json.Cursor> = try { root.get_field(key)? } catch {
+        std.json.Bad { .. } => .None,
+    }
+    match found {
+        .Some(c) => {
+            let start: u64 = c.offset()
+            match v.kind() {
+                .Array | .Object => start,
+                _ => {
+                    let r: [u8] = try { c.raw()? } catch { std.json.Bad { .. } => [] }
+                    start + r.len()
+                },
+            }
+        },
+        .None => raw.trim_end().len(),
+    }
+}
+
+/// Map Blood's JSON parser detail onto serde_json's wording for the common
+/// malformed inputs; other details keep Blood's text.
+priv fn serde_parse_detail(body: str, e: std.json.Bad) -> str {
+    let detail: str = std.json.Bad.format(e)
+    if body.trim().is_empty() {
+        return "EOF while parsing a value at line 1 column ${body.len()}"
+    }
+    let eof_prefix: str = "expected a JSON value, found Token.End at byte "
+    if detail.starts_with(eof_prefix) {
+        let rest: str = detail[eof_prefix.len()..].clone()
+        return "EOF while parsing a value at line 1 column ${rest}"
+    }
+    let key_prefix: str = "expected str, found Token.Other at byte "
+    if detail.starts_with(key_prefix) {
+        let rest: str = detail[key_prefix.len()..].clone()
+        let at: u64 = std.num.parse_u64(rest) ?? 0u64
+        return "key must be a string at line 1 column ${at + 1u64}"
+    }
+    detail
+}
+
+priv fn at_owned(v: std.json.Value, i: u64) -> std.json.Value {
+    match v.at_view(i) {
+        .Some(x) => x.to_owned(),
+        .None => std.json.Value.Null,
+    }
+}
+
+priv fn serde_type(v: std.json.Value) -> str {
+    match v.kind() {
+        .Null => "null",
+        .Bool => if (v.as_bool() ?? false) { "boolean `true`" } else { "boolean `false`" },
+        .Number => match v.as_i64() {
+            .Some(n) => "integer `${n}`",
+            .None => match v.as_u64() {
+                .Some(n) => "integer `${n}`",
+                .None => "floating point `${v.as_f64() ?? 0.0}`",
+            },
+        },
+        .Str => "string \"${v.as_str() ?? ""}\"",
+        .Array => "sequence",
+        .Object => "map",
+    }
+}
+
+// ─── JSON-RPC envelopes ─────────────────────────────────────────────────────
+
+priv fn rpc_result(stdio: bool, id_json: str, result: str) -> str {
+    if stdio {
+        "{\"jsonrpc\":\"2.0\",\"id\":${id_json},\"result\":${result}}"
+    } else {
+        "{\"id\":${id_json},\"jsonrpc\":\"2.0\",\"result\":${result}}"
+    }
+}
+
+priv fn rpc_error(stdio: bool, id_json: str, code: i64, message: str) -> str {
+    let err: str = "{\"code\":${code},\"message\":${qmd.cli.mcp.json_str(message)}}"
+    if stdio {
+        "{\"jsonrpc\":\"2.0\",\"id\":${id_json},\"error\":${err}}"
+    } else {
+        "{\"error\":${err},\"id\":${id_json},\"jsonrpc\":\"2.0\"}"
+    }
+}
+
+priv fn content_result(text: str) -> str {
+    "{\"content\":[{\"text\":${qmd.cli.mcp.json_str(text)},\"type\":\"text\"}]}"
+}
+
+// ─── Request dispatch ───────────────────────────────────────────────────────
+
+pub fn handle_value(
+    stdio: bool,
+    db_path: str,
+    index: str,
+    cfg: qmd.collections.Config,
+    home: Option<str>,
+    busy_ms: u64,
+    embed_error: str,
+    raw: str,
+    v: std.json.Value,
+) -> str needs { std.sys.Fs, std.sys.Clock, qmd.cli.mcp.McpEmbed } {
+    let id_json: str = id_json_from(raw)
+    let method: str = match v.get_view("method") {
+        .Some(m) => m.as_str() ?? "",
+        .None => "",
+    }
+    if method == "initialize" {
+        let result: str = "{\"capabilities\":{\"tools\":{}},\"protocolVersion\":\"2024-11-05\",\"serverInfo\":{\"name\":\"qmd\",\"version\":\"${qmd.cli.mcp.VERSION}\"}}"
+        return rpc_result(stdio, id_json, result)
+    }
+    if method == "notifications/initialized" {
+        return rpc_result(stdio, id_json, "{}")
+    }
+    if method == "tools/list" {
+        let tools: str = if stdio { STDIO_TOOLS_JSON.clone() } else { HTTP_TOOLS_JSON.clone() }
+        return rpc_result(stdio, id_json, "{\"tools\":${tools}}")
+    }
+    if method == "tools/call" {
+        let params: Option<std.json.Value> = match v.get_view("params") {
+            .Some(p) => .Some(p.to_owned()),
+            .None => .None,
+        }
+        let p: std.json.Value = match params {
+            .Some(x) => x,
+            .None => return rpc_error(stdio, id_json, -32600i64, "Missing params"),
+        }
+        if stdio && p.kind() is .Null {
+            return rpc_error(stdio, id_json, -32600i64, "Missing params")
+        }
+        let tool_name: str = match p.get_view("name") {
+            .Some(n) => n.as_str() ?? "",
+            .None => "",
+        }
+        let args: std.json.Value = match p.get_view("arguments") {
+            .Some(a) => a.to_owned(),
+            .None => std.json.Value.Null,
+        }
+        return call_tool(stdio, db_path, index, cfg, home, busy_ms, embed_error, id_json, tool_name, args)
+    }
+    rpc_error(stdio, id_json, -32601i64, "Unknown method: ${method}")
+}
+
+priv fn call_tool(
+    stdio: bool,
+    db_path: str,
+    index: str,
+    cfg: qmd.collections.Config,
+    home: Option<str>,
+    busy_ms: u64,
+    embed_error: str,
+    id_json: str,
+    name: str,
+    args: std.json.Value,
+) -> str needs { std.sys.Fs, std.sys.Clock, qmd.cli.mcp.McpEmbed } {
+    let cls: u8 = qmd.cli.mcp.tool_class(stdio, name)
+    if cls == 8u8 {
+        return rpc_error(stdio, id_json, -32601i64, "Unknown tool: ${name}")
+    }
+    let store_res: Result<qmd.store.Store, qmd.error.Error> = try {
+        .Ok(qmd.store.Store.open_readonly(db_path, qmd.collections.ConfigManager.new(index), cfg, home, busy_ms)?)
+    } catch {
+        e => .Err(e),
+    }
+    let store: qmd.store.Store = match store_res {
+        .Ok(s) => s,
+        .Err(e) => return rpc_error(stdio, id_json, -32603i64, qmd.error.Error.message(e)),
+    }
+    defer qmd.store.Store.close(move store)
+    if cls == 1u8 {
+        let query: str = qmd.cli.mcp.arg_str(args, "query") ?? ""
+        let limit: u64 = qmd.cli.mcp.arg_u64(args, "limit") ?? 10u64
+        let collection: Option<str> = qmd.cli.mcp.arg_str(args, "collection")
+        match qmd.cli.mcp.fts_query_error(query) {
+            .Some(msg) => return rpc_error(stdio, id_json, -32603i64, msg),
+            .None => (),
+        }
+        let results: Vec<qmd.document.SearchResult> = match try { qmd.store.Store.search_fts(mut store, query, limit, collection)? } {
+            .Ok(v) => v,
+            .Err(e) => return rpc_error(stdio, id_json, -32603i64, qmd.error.Error.message(e)),
+        }
+        return rpc_result(stdio, id_json, content_result(qmd.cli.mcp.pretty_search_items(results, stdio)))
+    }
+    if cls == 2u8 {
+        let docid: str = qmd.cli.mcp.arg_str(args, "docid") ?? ""
+        let located: Option<(str, str)> = match try { qmd.store.Store.find_document_by_docid(mut store, docid.clone())? } {
+            .Ok(v) => v,
+            .Err(_) => .None,
+        }
+        let doc_opt: Option<qmd.document.Document> = match located {
+            .Some((coll, path)) => match try { qmd.store.Store.get_document(mut store, coll, path)? } {
+                .Ok(v) => v,
+                .Err(_) => .None,
+            },
+            .None => .None,
+        }
+        match doc_opt {
+            .Some(doc) => {
+                let body: str = match doc.body {
+                    .Some(b) => b.clone(),
+                    .None => "",
+                }
+                let result: str = "{\"content\":[{\"text\":${qmd.cli.mcp.json_str(body)},\"type\":\"text\"}],\"file\":${qmd.cli.mcp.json_str(doc.display_path())},\"title\":${qmd.cli.mcp.json_str(doc.title)}}"
+                return rpc_result(stdio, id_json, result)
+            },
+            .None => return rpc_error(stdio, id_json, -32602i64, "Document not found: ${docid}"),
+        }
+    }
+    if cls == 3u8 {
+        let cols: Vec<qmd.store.CollectionInfo> = match try { qmd.store.Store.list_collections(mut store)? } {
+            .Ok(v) => v,
+            .Err(e) => return rpc_error(stdio, id_json, -32603i64, qmd.error.Error.message(e)),
+        }
+        if stdio {
+            return rpc_result(stdio, id_json, content_result(qmd.cli.mcp.pretty_collections(cols, true)))
+        }
+        return rpc_result(stdio, id_json, qmd.cli.mcp.compact_collections(cols))
+    }
+    if cls == 4u8 {
+        let stats: qmd.store.IndexStats = match try { qmd.store.Store.stats(mut store)? } {
+            .Ok(v) => v,
+            .Err(e) => return rpc_error(stdio, id_json, -32603i64, qmd.error.Error.message(e)),
+        }
+        if stdio {
+            return rpc_result(stdio, id_json, content_result(qmd.cli.mcp.pretty_status(stats)))
+        }
+        return rpc_result(stdio, id_json, qmd.cli.mcp.compact_status(stats))
+    }
+    if cls == 5u8 {
+        if !embed_error.is_empty() {
+            return rpc_error(stdio, id_json, -32603i64, embed_error)
+        }
+        let query: str = qmd.cli.mcp.arg_str(args, "query") ?? ""
+        let limit: u64 = qmd.cli.mcp.arg_u64(args, "limit") ?? 10u64
+        let collection: Option<str> = qmd.cli.mcp.arg_str(args, "collection")
+        let emb: Vec<f32> = match try { qmd.cli.mcp.McpEmbed.embed_query(query)? } {
+            .Ok(v) => v,
+            .Err(e) => return rpc_error(stdio, id_json, -32603i64, qmd.error.Error.message(e)),
+        }
+        let results: Vec<qmd.document.SearchResult> = match try { qmd.store.Store.search_vec(mut store, emb, limit, collection)? } {
+            .Ok(v) => v,
+            .Err(e) => return rpc_error(stdio, id_json, -32603i64, qmd.error.Error.message(e)),
+        }
+        return rpc_result(stdio, id_json, content_result(qmd.cli.mcp.pretty_search_items(results, false)))
+    }
+    if cls == 6u8 {
+        let pattern: str = qmd.cli.mcp.arg_str(args, "pattern") ?? ""
+        let max_bytes: u64 = qmd.cli.mcp.arg_u64(args, "max_bytes") ?? 10240u64
+        let matched: Vec<qmd.document.Document> = match try { qmd.store.Store.match_files_by_glob(mut store, pattern)? } {
+            .Ok(v) => v,
+            .Err(_) => [],
+        }
+        let docs: Vec<qmd.document.Document> = []
+        for d in matched {
+            match try { qmd.store.Store.get_document(mut store, d.collection, d.path)? } {
+                .Ok(.Some(full_doc)) => {
+                    let body_len: u64 = match full_doc.body {
+                        .Some(b) => b.len(),
+                        .None => 0u64,
+                    }
+                    if body_len <= max_bytes {
+                        docs.push(full_doc)
+                    }
+                },
+                .Ok(.None) => (),
+                .Err(_) => (),
+            }
+        }
+        return rpc_result(stdio, id_json, content_result(qmd.cli.mcp.pretty_multi_get(docs)))
+    }
+    if cls == 7u8 {
+        if !embed_error.is_empty() {
+            return rpc_error(stdio, id_json, -32603i64, embed_error)
+        }
+        let query: str = qmd.cli.mcp.arg_str(args, "query") ?? ""
+        let limit: u64 = qmd.cli.mcp.arg_u64(args, "limit") ?? 10u64
+        let collection: Option<str> = qmd.cli.mcp.arg_str(args, "collection")
+        let queries: Vec<qmd.search.Query> = qmd.search.Query.expand_simple(query)
+        let embeddings: Vec<Vec<f32>> = []
+        for q in queries {
+            match q.kind {
+                .Lex => embeddings.push([]),
+                .Vec | .Hyde => {
+                    let emb: Vec<f32> = match try { qmd.cli.mcp.McpEmbed.embed_query(q.text)? } {
+                        .Ok(v) => v,
+                        .Err(e) => return rpc_error(stdio, id_json, -32603i64, qmd.error.Error.message(e)),
+                    }
+                    embeddings.push(emb)
+                },
+            }
+        }
+        let results: Vec<qmd.document.SearchResult> = qmd.store.Store.search_with_embeddings(
+            mut store,
+            query,
+            queries,
+            embeddings,
+            limit,
+            collection,
+        )
+        return rpc_result(stdio, id_json, content_result(qmd.cli.mcp.pretty_search_items(results, false)))
+    }
+    rpc_error(stdio, id_json, -32601i64, "Unknown tool: ${name}")
+}
+
+// ─── stdio transport ────────────────────────────────────────────────────────
+
+pub fn serve_stdio(
+    db_path: str,
+    index: str,
+    cfg: qmd.collections.Config,
+    home: Option<str>,
+    busy_ms: u64,
+) -> () needs { std.sys.Stdio, std.sys.Fs, std.sys.Clock, qmd.cli.mcp.McpEmbed } fails { qmd.error.Error } {
+    let reader = std.io.StdinLineReader.new(std.io.Options.default())
+    loop {
+        let next: Option<str> = try { reader.next_line()? } catch {
+            std.sys.IoError { .. } => .None,
+            std.io.TooLong { .. } => .None,
+            std.Malformed { .. } => .None,
+        }
+        let line: str = match next {
+            .Some(l) => l,
+            .None => break,
+        }
+        if line.trim().is_empty() {
+            continue
+        }
+        let resp: str = handle_stdio_line(db_path, index, cfg, home, busy_ms, line)
+        let out: str = "${resp}\n"
+        try { std.sys.Stdio.write_out(std.bytes.of_str(out).view_of())? } catch {
+            std.sys.IoError { .. } => fail qmd.error.Error.Io("failed to write stdout"),
+        }
+    }
+}
+
+pub fn handle_stdio_line(
+    db_path: str,
+    index: str,
+    cfg: qmd.collections.Config,
+    home: Option<str>,
+    busy_ms: u64,
+    line: str,
+) -> str needs { std.sys.Fs, std.sys.Clock, qmd.cli.mcp.McpEmbed } {
+    let bytes: [u8] = line
+    let at: u64 = 0u64
+    let first: Result<str, std.json.Bad> = try {
+        .Ok(std.json.raw_value_at(bytes, mut at, 0u64)?)
+    } catch {
+        e => .Err(e),
+    }
+    let raw: str = match first {
+        .Ok(r) => {
+            let n: u64 = line.len()
+            let j: u64 = at
+            while j < n && (bytes[j] == 32u8 || bytes[j] == 9u8 || bytes[j] == 10u8 || bytes[j] == 13u8) {
+                j = j + 1u64
+            }
+            if j < n {
+                return rpc_error(true, "null", -32700i64, "Parse error: trailing characters at line 1 column ${j + 1u64}")
+            }
+            r
+        },
+        .Err(e) => {
+            let detail: str = serde_parse_detail(line, e)
+            return rpc_error(true, "null", -32700i64, "Parse error: ${detail}")
+        },
+    }
+    let parsed: Result<std.json.Value, std.json.Bad> = try {
+        .Ok(std.json.Value.parse(raw)?)
+    } catch {
+        e => .Err(e),
+    }
+    let v: std.json.Value = match parsed {
+        .Ok(x) => x,
+        .Err(e) => {
+            let detail: str = serde_parse_detail(line, e)
+            return rpc_error(true, "null", -32700i64, "Parse error: ${detail}")
+        },
+    }
+    let kind: std.json.Kind = v.kind()
+    if kind is .Object {
+        match top_level_duplicate(line) {
+            .Some((k, col)) => return rpc_error(true, "null", -32700i64, "Parse error: duplicate field `${k}` at line 1 column ${col}"),
+            .None => (),
+        }
+        let jr: Option<std.json.Value> = match v.get_view("jsonrpc") {
+            .Some(x) => .Some(x.to_owned()),
+            .None => .None,
+        }
+        match jr {
+            .None => return rpc_error(true, "null", -32700i64, "Parse error: missing field `jsonrpc` at line 1 column ${line.trim_end().len()}"),
+            .Some(x) => match x.kind() {
+                .Str => (),
+                _ => {
+                    let col: u64 = field_column(line, "jsonrpc", x)
+                    return rpc_error(true, "null", -32700i64, "Parse error: invalid type: ${serde_type(x)}, expected a string at line 1 column ${col}")
+                },
+            },
+        }
+        let m: Option<std.json.Value> = match v.get_view("method") {
+            .Some(x) => .Some(x.to_owned()),
+            .None => .None,
+        }
+        match m {
+            .None => return rpc_error(true, "null", -32700i64, "Parse error: missing field `method` at line 1 column ${line.trim_end().len()}"),
+            .Some(x) => match x.kind() {
+                .Str => (),
+                _ => {
+                    let col: u64 = field_column(line, "method", x)
+                    return rpc_error(true, "null", -32700i64, "Parse error: invalid type: ${serde_type(x)}, expected a string at line 1 column ${col}")
+                },
+            },
+        }
+        return handle_value(true, db_path, index, cfg, home, busy_ms, "", line, v)
+    }
+    if kind is .Array {
+        let n: u64 = v.len()
+        if n < 3u64 || n > 4u64 {
+            return rpc_error(true, "null", -32700i64, "Parse error: invalid length ${n}, expected struct McpRequest with 4 elements at line 1 column ${line.trim_end().len()}")
+        }
+        let jr: std.json.Value = at_owned(v.clone(), 0u64)
+        match jr.kind() {
+            .Str => (),
+            _ => return rpc_error(true, "null", -32700i64, "Parse error: invalid type: ${serde_type(jr)}, expected a string at line 1 column ${line.trim_end().len()}"),
+        }
+        let idv: std.json.Value = at_owned(v.clone(), 1u64)
+        let mv: std.json.Value = at_owned(v.clone(), 2u64)
+        match mv.kind() {
+            .Str => (),
+            _ => return rpc_error(true, "null", -32700i64, "Parse error: invalid type: ${serde_type(mv)}, expected a string at line 1 column ${line.trim_end().len()}"),
+        }
+        let norm: str = "{\"jsonrpc\":${std.json.Value.encode(jr)},\"id\":${std.json.Value.encode(idv)},\"method\":${std.json.Value.encode(mv)}"
+        if n == 4u64 {
+            let pv: std.json.Value = at_owned(v, 3u64)
+            norm.push(",\"params\":${std.json.Value.encode(pv)}")
+        }
+        norm.push("}")
+        let v2: Result<std.json.Value, std.json.Bad> = try {
+            .Ok(std.json.Value.parse(norm)?)
+        } catch {
+            e => .Err(e),
+        }
+        match v2 {
+            .Ok(x) => return handle_value(true, db_path, index, cfg, home, busy_ms, "", norm, x),
+            .Err(_) => return rpc_error(true, "null", -32700i64, "Parse error: invalid request"),
+        }
+    }
+    rpc_error(true, "null", -32700i64, "Parse error: invalid type: ${serde_type(v)}, expected struct McpRequest at line 1 column ${line.trim_end().len()}")
+}
+
+// ─── HTTP transport ─────────────────────────────────────────────────────────
+
+priv struct CompatReq {
+    method: http.Method
+    path: str
+    content_type: str
+    keep_alive: bool
+    body: str
+}
+
+const MAX_BODY: u64 = 2u64 * 1024u64 * 1024u64
+
+pub fn serve_http(
+    listener: std.os.Fd,
+    db_path: str,
+    index: str,
+    cfg: qmd.collections.Config,
+    home: Option<str>,
+    busy_ms: u64,
+    embed_error: str,
+) -> () needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Fs, qmd.cli.mcp.McpEmbed } {
+    std.sys.Net.set_nonblocking(listener, true) ?? ()
+    let raw: i32 = listener.borrow().raw_fd()
+    loop {
+        if std.tasks.scope_cancelled() { return }
+        let lfd = std.os.from_raw(raw)
+        let r = try std.sys.Net.accept_nonblocking(lfd)
+        let _ = std.os.into_raw(move lfd)
+        match move r {
+            .Ok(conn) => {
+                std.sys.Net.set_nonblocking(conn, true) ?? ()
+                serve_conn(conn.borrow().raw_fd(), db_path, index, cfg, home, busy_ms, embed_error)
+                std.sys.Net.close_quiet(move conn)
+            },
+            .Err(_) => {
+                let _ = wait_readable(raw, 200)
+            },
+        }
+    }
+}
+
+priv fn wait_readable(fd: i32, timeout_ms: u64) -> bool needs { std.sys.Poll } {
+    try {
+        let p = std.sys.Poll.open()?
+        defer { std.sys.Poll.close(mut p) ?? () }
+        std.sys.Poll.register(mut p, fd, std.sys.Token { raw: 1 }, std.sys.Interest.of(.Readable))?
+        let out: Vec<std.sys.PollEvent> = []
+        std.sys.Poll.wait(mut p, mut out, .Some(timeout_ms * 1_000_000))? > 0
+    } catch {
+        std.sys.IoError { .. } => true,
+    }
+}
+
+priv fn serve_conn(
+    fd: i32,
+    db_path: str,
+    index: str,
+    cfg: qmd.collections.Config,
+    home: Option<str>,
+    busy_ms: u64,
+    embed_error: str,
+) -> () needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Fs, qmd.cli.mcp.McpEmbed } {
+    let buf = std.bytes.Bytes.new()
+    loop {
+        let req_opt: Option<CompatReq> = read_request(fd, mut buf)
+        let req: CompatReq = match req_opt {
+            .Some(r) => r,
+            .None => return,
+        }
+        let keep: bool = respond(fd, req, db_path, index, cfg, home, busy_ms, embed_error)
+        if !keep { return }
+    }
+}
+
+priv fn read_request(fd: i32, mut buf: std.bytes.Bytes) -> Option<CompatReq> needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let deadline = std.sys.Clock.now() + 30_000u64 * 1_000_000u64
+    let scan: u64 = 0
+    let end = loop {
+        if (try http.scan_head(buf.view_of(), mut scan)) is .Ok(e) { break e }
+        if buf.len() > 16u64 * 1024u64 {
+            write_response(fd, 431u16, "", "", "", false, false)
+            return .None
+        }
+        if !read_more(fd, mut buf, deadline) { return .None }
+    }
+    let head = http.parse_head(buf.view_of(), end) catch {
+        http.Rejected { status, .. } => {
+            write_response(fd, status, "", "", "", false, false)
+            return .None
+        },
+    }
+    let body_str: str = ""
+    let consumed: u64 = 0u64
+    if head.chunked {
+        let decoded: Option<(str, u64)> = loop {
+            match decode_chunked(buf.view_of(), end) {
+                .Some(x) => break .Some(x),
+                .None => {
+                    if buf.len() > MAX_BODY + 65536u64 {
+                        write_response(fd, 413u16, "text/plain; charset=utf-8", "Failed to buffer the request body: length limit exceeded", "", false, false)
+                        return .None
+                    }
+                    if !read_more(fd, mut buf, deadline) { return .None }
+                },
+            }
+        }
+        match decoded {
+            .Some((text, used)) => {
+                if text.len() > MAX_BODY {
+                    write_response(fd, 413u16, "text/plain; charset=utf-8", "Failed to buffer the request body: length limit exceeded", "", false, false)
+                    return .None
+                }
+                body_str = text
+                consumed = used
+            },
+            .None => {
+                write_response(fd, 400u16, "", "", "", false, false)
+                return .None
+            },
+        }
+    } else {
+        if head.content_length > MAX_BODY {
+            write_response(fd, 413u16, "text/plain; charset=utf-8", "Failed to buffer the request body: length limit exceeded", "", false, false)
+            return .None
+        }
+        let total: u64 = end + head.content_length
+        while buf.len() < total {
+            if !read_more(fd, mut buf, deadline) { return .None }
+        }
+        let rx = buf.view_of()
+        body_str = std.text.from_utf8_lossy(rx[end..total])
+        consumed = total
+    }
+    let rx = buf.view_of()
+    let target: str = span_text(rx, head.target)
+    let q: u64 = (try target.find("?")).ok() ?? target.len()
+    let req = CompatReq {
+        method: head.method,
+        path: target[0..q].clone(),
+        content_type: header_text(rx, head, "content-type"),
+        keep_alive: head.keep_alive,
+        body: body_str,
+    }
+    let rest: Vec<u8> = rx[consumed..rx.len()].to_vec()
+    buf.clear()
+    buf.push_bytes(rest.view_of())
+    .Some(req)
+}
+
+priv fn read_more(fd: i32, mut buf: std.bytes.Bytes, deadline: u64) -> bool needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    loop {
+        if std.tasks.scope_cancelled() { return false }
+        let f = std.os.from_raw(fd)
+        let r = try std.sys.Net.recv_upto(f, mut buf, 64u64 * 1024u64)
+        let _ = std.os.into_raw(move f)
+        match r {
+            .Ok(n) => return n > 0u64,
+            .Err(e) => {
+                if !(e.kind is std.sys.IoKind.WouldBlock) { return false }
+            },
+        }
+        let now = std.sys.Clock.now()
+        if now >= deadline { return false }
+        let left_ms = (deadline - now) / 1_000_000u64
+        let _ = wait_readable(fd, std.num.min(left_ms + 1u64, 1000u64))
+    }
+}
+
+priv fn find_crlf(rx: [u8], from: u64) -> Option<u64> {
+    let i: u64 = from
+    while i + 1u64 < rx.len() {
+        if rx[i] == 13u8 && rx[i + 1u64] == 10u8 {
+            return .Some(i)
+        }
+        i = i + 1u64
+    }
+    .None
+}
+
+priv fn decode_chunked(rx: [u8], start: u64) -> Option<(str, u64)> {
+    let out: str = ""
+    let at: u64 = start
+    loop {
+        let le: u64 = match find_crlf(rx, at) {
+            .Some(x) => x,
+            .None => return .None,
+        }
+        let line: str = std.text.from_utf8_lossy(rx[at..le])
+        let semi: u64 = (try line.find(";")).ok() ?? line.len()
+        let hex: str = line[0..semi].trim().clone()
+        let size: u64 = try { std.num.parse_u64_radix(hex, 16u8)? } catch {
+            std.Malformed { .. } => return .None,
+            std.Overflow { .. } => return .None,
+        }
+        if size == 0u64 {
+            let t: u64 = le + 2u64
+            loop {
+                let tl: u64 = match find_crlf(rx, t) {
+                    .Some(x) => x,
+                    .None => return .None,
+                }
+                if tl == t {
+                    return .Some((out, tl + 2u64))
+                }
+                t = tl + 2u64
+            }
+        }
+        let data_start: u64 = le + 2u64
+        let data_end: u64 = data_start + size
+        if data_end + 2u64 > rx.len() {
+            return .None
+        }
+        out.push(std.text.from_utf8_lossy(rx[data_start..data_end]))
+        at = data_end + 2u64
+    }
+}
+
+priv fn span_text(rx: [u8], s: std.bytes.Span) -> str {
+    let off = s.off.to_u64()
+    std.text.from_utf8_lossy(rx[off..off + s.len.to_u64()])
+}
+
+priv fn header_text(rx: [u8], head: http.RequestHead, name: str) -> str {
+    let found = try http.header(rx, head, name)
+    match found {
+        .Ok(span) => span_text(rx, span),
+        .Err(_) => "",
+    }
+}
+
+priv fn method_name(m: http.Method) -> str {
+    match m {
+        .Get => "GET",
+        .Post => "POST",
+        .Put => "PUT",
+        .Delete => "DELETE",
+        .Head => "HEAD",
+        .Options => "OPTIONS",
+        .Patch => "PATCH",
+        .Trace => "TRACE",
+        .Connect => "CONNECT",
+        .Query => "QUERY",
+    }
+}
+
+priv fn reason(status: u16) -> str {
+    match status {
+        200 => "OK",
+        400 => "Bad Request",
+        404 => "Not Found",
+        405 => "Method Not Allowed",
+        411 => "Length Required",
+        413 => "Payload Too Large",
+        415 => "Unsupported Media Type",
+        431 => "Request Header Fields Too Large",
+        _ => "Error",
+    }
+}
+
+priv fn write_raw(fd: i32, text: str) -> bool needs { std.sys.Net } {
+    let f = std.os.from_raw(fd)
+    let ok = (try std.sys.Net.send(f, std.bytes.of_str(text).view_of())).is_ok()
+    let _ = std.os.into_raw(move f)
+    ok
+}
+
+priv fn write_response(
+    fd: i32,
+    status: u16,
+    content_type: str,
+    body: str,
+    extra_headers: str,
+    keep_alive: bool,
+    head_only: bool,
+) needs { std.sys.Net } {
+    let head: str = "HTTP/1.1 ${status} ${reason(status)}\r\n"
+    if !content_type.is_empty() {
+        head.push("content-type: ${content_type}\r\n")
+    }
+    head.push("content-length: ${body.len()}\r\n")
+    if !extra_headers.is_empty() {
+        head.push(extra_headers)
+    }
+    if !keep_alive {
+        head.push("connection: close\r\n")
+    }
+    head.push("\r\n")
+    if !head_only {
+        head.push(body)
+    }
+    let _ = write_raw(fd, head)
+}
+
+priv fn is_json_content_type(ct: str) -> bool {
+    let semi: u64 = (try ct.find(";")).ok() ?? ct.len()
+    let mime: str = std.text.ascii_lower_str(ct[0..semi].trim().clone())
+    if mime == "application/json" { return true }
+    if mime.starts_with("application/") && mime.ends_with("+json") { return true }
+    false
+}
+
+priv fn respond(
+    fd: i32,
+    req: CompatReq,
+    db_path: str,
+    index: str,
+    cfg: qmd.collections.Config,
+    home: Option<str>,
+    busy_ms: u64,
+    embed_error: str,
+) -> bool needs { std.sys.Net, std.sys.Fs, std.sys.Clock, qmd.cli.mcp.McpEmbed } {
+    let method: str = method_name(req.method)
+    let path: str = req.path.clone()
+    if path == "/health" {
+        if method == "GET" {
+            write_response(fd, 200u16, "application/json", qmd.cli.mcp.HEALTH_JSON.clone(), "", req.keep_alive, false)
+            return req.keep_alive
+        }
+        if method == "HEAD" {
+            write_response(fd, 200u16, "application/json", qmd.cli.mcp.HEALTH_JSON.clone(), "", req.keep_alive, true)
+            return req.keep_alive
+        }
+        write_response(fd, 405u16, "", "", "allow: GET,HEAD\r\n", req.keep_alive, false)
+        return req.keep_alive
+    }
+    if path == "/" {
+        if method != "POST" {
+            write_response(fd, 405u16, "", "", "allow: POST\r\n", req.keep_alive, false)
+            return req.keep_alive
+        }
+        if !is_json_content_type(req.content_type) {
+            write_response(fd, 415u16, "text/plain; charset=utf-8", "Expected request with `Content-Type: application/json`", "", req.keep_alive, false)
+            return req.keep_alive
+        }
+        let bytes: [u8] = req.body
+        let at: u64 = 0u64
+        let raw_first: Result<str, std.json.Bad> = try {
+            .Ok(std.json.raw_value_at(bytes, mut at, 0u64)?)
+        } catch {
+            e => .Err(e),
+        }
+        let raw: str = match raw_first {
+            .Ok(r) => r,
+            .Err(e) => {
+                let detail: str = serde_parse_detail(req.body, e)
+                write_response(fd, 400u16, "text/plain; charset=utf-8", "Failed to parse the request body as JSON: ${detail}", "", req.keep_alive, false)
+                return req.keep_alive
+            },
+        }
+        let parsed: Result<std.json.Value, std.json.Bad> = try {
+            .Ok(std.json.Value.parse(raw)?)
+        } catch {
+            e => .Err(e),
+        }
+        match parsed {
+            .Err(e) => {
+                let detail: str = serde_parse_detail(req.body, e)
+                write_response(fd, 400u16, "text/plain; charset=utf-8", "Failed to parse the request body as JSON: ${detail}", "", req.keep_alive, false)
+            },
+            .Ok(v) => {
+                let resp: str = handle_value(false, db_path, index, cfg, home, busy_ms, embed_error, raw, v)
+                write_response(fd, 200u16, "application/json", resp, "", req.keep_alive, false)
+            },
+        }
+        return req.keep_alive
+    }
+    write_response(fd, 404u16, "", "", "", req.keep_alive, false)
+    req.keep_alive
+}

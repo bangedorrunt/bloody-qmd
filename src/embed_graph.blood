@@ -432,17 +432,17 @@ pub fn default_max_tokens(model_limit: u64, hardware_limit: u64) -> u64 {
 }
 
 /// Resolve the token limit from `QMD_MAX_TOKENS` (if parseable) or defaults.
+/// A parseable `0` is kept (Rust truncates to zero tokens and fails decode).
 pub fn resolve_max_tokens(model_limit: u64, hardware_limit: u64, override: Option<str>) -> u64 {
     match override {
         .Some(s) => {
-            let parsed: u64 = try { std.text.parse_u64(s.trim())? } catch {
-                std.Overflow { .. } => 0u64
-                std.Malformed { .. } => 0u64
+            let parsed: Option<u64> = try { .Some(std.text.parse_u64(s)?) } catch {
+                std.Overflow { .. } => .None,
+                std.Malformed { .. } => .None,
             }
-            if parsed > 0u64 {
-                parsed
-            } else {
-                default_max_tokens(model_limit, hardware_limit)
+            match parsed {
+                .Some(v) => v,
+                .None => default_max_tokens(model_limit, hardware_limit),
             }
         },
         .None => default_max_tokens(model_limit, hardware_limit),
@@ -677,17 +677,17 @@ pub fn load_gemma_with(path: str) -> GemmaModel needs { std.sys.Fs, qmd.gpu.Gpu 
 }
 
 /// Tokenize text for embedding with `add_special=true, parse_special=true`,
-/// truncating to `max_tokens` (0 means no truncation).
+/// truncating to `max_tokens` (a zero limit truncates everything, matching Rust).
 pub fn tokenize_for_embed(model: GemmaModel, text: str, max_tokens: u64) -> Vec<u64> fails { qmd.error.Error } {
     let tokens: Vec<u64> = qmd.tokenizer.tokenize(model.vocab, text, qmd.tokenizer.TokenizeOptions.default())
     if tokens.len() == 0u64 {
         fail qmd.error.Error.Model("empty token sequence")
     }
-    if max_tokens > 0u64 && tokens.len() > max_tokens {
+    if tokens.len() > max_tokens {
         tokens.truncate(max_tokens)
     }
     if tokens.len() == 0u64 {
-        fail qmd.error.Error.Model("empty token sequence")
+        fail qmd.error.Error.Model("decode: Decode Error -1: n_tokens == 0")
     }
     tokens
 }

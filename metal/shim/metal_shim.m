@@ -1082,6 +1082,70 @@ int32_t bm_encoder_dispatch(
     return BM_OK;
 }
 
+int32_t bm_encoder_dispatch_bound(
+    uint64_t encoder,
+    uint64_t pipeline,
+    const uint64_t *triples,
+    size_t triples_len,
+    uint64_t u32_index,
+    const uint32_t *u32s,
+    size_t u32s_len,
+    uint64_t gx, uint64_t gy, uint64_t gz,
+    uint64_t tx, uint64_t ty, uint64_t tz) {
+    size_t nbind = triples_len / 3;
+    size_t nu32 = u32s_len;
+    if (!encoder || !pipeline) {
+        bm_set_error("invalid encoder or pipeline handle");
+        return BM_ERR_INVALID;
+    }
+    if (nbind > 31 || (nbind && !triples)) {
+        bm_set_error("expected at most 31 buffer bindings");
+        return BM_ERR_RANGE;
+    }
+    if (nu32 > 1024 || (nu32 && !u32s)) {
+        bm_set_error("set_u32s requires 1..1024 elements");
+        return BM_ERR_RANGE;
+    }
+    if (u32_index >= 31) {
+        bm_set_error("buffer index must be < 31");
+        return BM_ERR_RANGE;
+    }
+    if (gx == 0 || gy == 0 || gz == 0 || tx == 0 || ty == 0 || tz == 0) {
+        bm_set_error("threadgroup and grid dimensions must be nonzero");
+        return BM_ERR_RANGE;
+    }
+    @autoreleasepool {
+        id<MTLComputeCommandEncoder> enc = (__bridge id<MTLComputeCommandEncoder>)(void *)(uintptr_t)encoder;
+        id<MTLComputePipelineState> pipe = (__bridge id<MTLComputePipelineState>)(void *)(uintptr_t)pipeline;
+        [enc setComputePipelineState:pipe];
+        for (size_t i = 0; i < nbind; ++i) {
+            uint64_t index = triples[3 * i];
+            id<MTLBuffer> buf = (__bridge id<MTLBuffer>)(void *)(uintptr_t)triples[3 * i + 1];
+            uint64_t offset = triples[3 * i + 2];
+            if (!buf) {
+                bm_set_error("invalid buffer handle");
+                return BM_ERR_INVALID;
+            }
+            if (index >= 31) {
+                bm_set_error("buffer index must be < 31");
+                return BM_ERR_RANGE;
+            }
+            if (offset > (uint64_t)[buf length]) {
+                bm_set_error("buffer offset out of range");
+                return BM_ERR_RANGE;
+            }
+            [enc setBuffer:buf offset:(NSUInteger)offset atIndex:(NSUInteger)index];
+        }
+        if (nu32 > 0) {
+            [enc setBytes:u32s length:nu32 * sizeof(uint32_t) atIndex:(NSUInteger)u32_index];
+        }
+        MTLSize groups = { (NSUInteger)gx, (NSUInteger)gy, (NSUInteger)gz };
+        MTLSize threads = { (NSUInteger)tx, (NSUInteger)ty, (NSUInteger)tz };
+        [enc dispatchThreadgroups:groups threadsPerThreadgroup:threads];
+    }
+    return BM_OK;
+}
+
 int32_t bm_encoder_end(uint64_t encoder) {
     @autoreleasepool {
         id<MTLComputeCommandEncoder> enc = (__bridge id<MTLComputeCommandEncoder>)(void *)(uintptr_t)encoder;

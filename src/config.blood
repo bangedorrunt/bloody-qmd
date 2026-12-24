@@ -161,67 +161,87 @@ pub struct LlmConfig {
     pub embed_model: Option<str> = .None
 }
 
-/// Parse a simple TOML key/value document (the subset `llm.toml` uses).
+/// Parse `llm.toml` with the TOML parser and the same field rules as Rust's
+/// serde/toml deserialization: any syntax or type error falls back to defaults.
 pub fn parse_llm_toml(text: str) -> LlmConfig {
     let cfg = LlmConfig {}
-    for raw_line in text.lines() {
-        let line: str = strip_toml_comment(raw_line).trim()
-        if line.is_empty() {
-            continue
-        }
-        if !line.contains("=") { continue }
-        let eq: u64 = line.find("=") ?? 0
-        let key: str = line[0..eq].trim()
-        let raw_val: str = line[eq + 1u64..].trim()
-        let val: str = unquote_toml(raw_val)
-        if key == "mode" {
-            cfg.mode = parse_llm_mode(val)
-        } else if key == "base_url" {
-            cfg.base_url = .Some(val)
-        } else if key == "api_key" {
-            cfg.api_key = .Some(val)
-        } else if key == "model" {
-            cfg.model = val
-        } else if key == "embed_mode" {
-            cfg.embed_mode = .Some(parse_llm_mode(val))
-        } else if key == "embed_url" {
-            cfg.embed_url = .Some(val)
-        } else if key == "embed_model" {
-            cfg.embed_model = .Some(val)
-        }
+    let parsed: Option<toml.Value> = try { .Some(toml.parse(text)?) } catch { toml.Error { .. } => .None }
+    let doc: toml.Value = match parsed {
+        .Some(v) => v,
+        .None => return cfg,
+    }
+    match toml.Value.get(doc.clone(), "mode") {
+        .Some(v) => match toml_llm_mode(v) {
+            .Some(m) => cfg.mode = m,
+            .None => return LlmConfig {},
+        },
+        .None => (),
+    }
+    match toml.Value.get(doc.clone(), "base_url") {
+        .Some(v) => match toml_llm_string(v) {
+            .Some(s) => cfg.base_url = .Some(s),
+            .None => return LlmConfig {},
+        },
+        .None => (),
+    }
+    match toml.Value.get(doc.clone(), "api_key") {
+        .Some(v) => match toml_llm_string(v) {
+            .Some(s) => cfg.api_key = .Some(s),
+            .None => return LlmConfig {},
+        },
+        .None => (),
+    }
+    match toml.Value.get(doc.clone(), "model") {
+        .Some(v) => match toml_llm_string(v) {
+            .Some(s) => cfg.model = s,
+            .None => return LlmConfig {},
+        },
+        .None => (),
+    }
+    match toml.Value.get(doc.clone(), "embed_mode") {
+        .Some(v) => match toml_llm_mode(v) {
+            .Some(m) => cfg.embed_mode = .Some(m),
+            .None => return LlmConfig {},
+        },
+        .None => (),
+    }
+    match toml.Value.get(doc.clone(), "embed_url") {
+        .Some(v) => match toml_llm_string(v) {
+            .Some(s) => cfg.embed_url = .Some(s),
+            .None => return LlmConfig {},
+        },
+        .None => (),
+    }
+    match toml.Value.get(doc, "embed_model") {
+        .Some(v) => match toml_llm_string(v) {
+            .Some(s) => cfg.embed_model = .Some(s),
+            .None => return LlmConfig {},
+        },
+        .None => (),
     }
     cfg
 }
 
-priv fn strip_toml_comment(line: str) -> str {
-    let in_double: bool = false
-    let in_single: bool = false
-    let i: u64 = 0
-    while i < line.len() {
-        let b: u8 = line.byte(i)
-        if b == 0x22u8 && !in_single {
-            in_double = !in_double
-        } else if b == 0x27u8 && !in_double {
-            in_single = !in_single
-        } else if b == 0x23u8 && !in_double && !in_single {
-            return line[0..i]
-        }
-        i += 1
+priv fn toml_llm_mode(v: toml.Value) -> Option<LlmMode> {
+    match v {
+        .Str { v: s } => {
+            if s == "local" {
+                .Some(.Local)
+            } else if s == "remote" {
+                .Some(.Remote)
+            } else {
+                .None
+            }
+        },
+        _ => .None,
     }
-    line.clone()
 }
 
-priv fn unquote_toml(raw: str) -> str {
-    let t: str = raw.trim()
-    if t.len() >= 2u64 && t.starts_with("\"") && t.ends_with("\"") {
-        let inner: view str = t[1u64..t.len() - 1u64]
-        return inner.to_owned().replace("\\\"", "\"").replace("\\\\", "\\")
+priv fn toml_llm_string(v: toml.Value) -> Option<str> {
+    match v {
+        .Str { v: s } => .Some(s.clone()),
+        _ => .None,
     }
-    if t.len() >= 2u64 && t.starts_with("'") && t.ends_with("'") {
-        let inner: view str = t[1u64..t.len() - 1u64]
-        return inner.to_owned()
-    }
-    t.clone()
 }
 
 /// Parse an `LlmMode` from text (case-insensitive; anything but `remote` is `local`).

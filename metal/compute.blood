@@ -58,6 +58,57 @@ pub fn Encoder.set_buffers(enc: Encoder, first: u64, bindings: [BufferBinding]) 
     }
 }
 
+/// A borrowed buffer bound at an explicit slot for Encoder.dispatch_bound.
+pub struct BufferSlot {
+    index: u64,
+    buffer: view Buffer,
+    offset: u64,
+}
+
+pub fn Buffer.slot(b: Buffer, index: u64, offset: u64) -> BufferSlot {
+    BufferSlot { index, buffer: b, offset }
+}
+
+/// Bind the pipeline, buffers, and u32 constants and dispatch in one Metal call.
+pub fn Encoder.dispatch_bound(
+    enc: Encoder,
+    p: Pipeline,
+    bindings: [BufferSlot],
+    u32_index: u64,
+    u32s: [u32],
+    gx: u64,
+    gy: u64,
+    gz: u64,
+    tx: u64,
+    ty: u64,
+    tz: u64,
+) needs { MetalSys } fails { Error } {
+    if bindings.len() > 31 {
+        fail Error { message: "expected at most 31 buffer bindings" }
+    }
+    let triples: [u64; 93] = [0; 93]
+    for i in 0..bindings.len() {
+        triples[3 * i] = bindings[i].index
+        triples[3 * i + 1] = bindings[i].buffer.handle
+        triples[3 * i + 2] = bindings[i].offset
+    }
+    if MetalSys.bm_encoder_dispatch_bound(
+        enc.handle,
+        p.handle,
+        triples[0..(3 * bindings.len())],
+        u32_index,
+        u32s,
+        gx,
+        gy,
+        gz,
+        tx,
+        ty,
+        tz,
+    ) != 0 {
+        fail take_error()
+    }
+}
+
 /// Bind the pipeline and launch exactly `count` independent threads.
 pub fn Encoder.dispatch_1d(enc: Encoder, p: Pipeline, count: u64) needs { MetalSys } fails { Error } {
     enc.dispatch_2d(p, count, 1)?

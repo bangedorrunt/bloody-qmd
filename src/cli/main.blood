@@ -32,6 +32,7 @@ pub enum EngineWork {
     Embed {
         index: str
         timeout: u64
+        deadline: Option<u64>
     }
     McpHttp {
         port: u16
@@ -221,6 +222,39 @@ pub fn build_mcp_http() -> EngineBuild needs { std.sys.Env, std.sys.Fs, std.sys.
     }
 }
 
+pub fn run_mcp_http_compat(
+    port: u16,
+    daemon: bool,
+    db_path: str,
+    index: str,
+    cfg: qmd.collections.Config,
+    home: Option<str>,
+    busy_ms: u64,
+) -> () needs { std.sys.Env, std.sys.Fs, std.sys.Process, qmd.gpu.Gpu, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Stdio, http.Client } fails { qmd.error.Error } {
+    let build: EngineBuild = build_mcp_http()?
+    let embed_error: str = build.embed_error.clone()
+    qmd.cli.mcp.print_http_startup(port, daemon)?
+    let listener: std.os.Fd = qmd.cli.mcp.bind_local(port)?
+    defer std.sys.Net.close_quiet(move listener)
+    match build.embed {
+        .Local(model) => {
+            provide { qmd.cli.mcp.LocalMcpEmbed(model) } {
+                qmd.cli.mcp_compat.serve_http(listener, db_path, index, cfg, home, busy_ms, embed_error)
+            }
+        },
+        .Remote(driver) => {
+            provide { qmd.cli.mcp.RemoteMcpEmbed(driver), qmd.models.engine.HttpTransport } {
+                qmd.cli.mcp_compat.serve_http(listener, db_path, index, cfg, home, busy_ms, embed_error)
+            }
+        },
+        .None => {
+            provide { qmd.cli.mcp.NoopMcpEmbed } {
+                qmd.cli.mcp_compat.serve_http(listener, db_path, index, cfg, home, busy_ms, embed_error)
+            }
+        },
+    }
+}
+
 pub fn run_search_semantic(
     mut store: qmd.store.Store,
     req: qmd.search_flows.SearchRequest,
@@ -254,8 +288,9 @@ pub fn run_query(
 pub fn run_embed(
     mut store: qmd.store.Store,
     timeout: u64,
+    deadline: Option<u64>,
 ) -> () needs { std.sys.Fs, std.sys.Clock, std.sys.Env, std.sys.Stdio, qmd.embed.EmbeddingEngine } fails { qmd.error.Error } {
-    qmd.cli.search_cmds.embed_run(mut store, timeout)?
+    qmd.cli.search_cmds.embed_run(mut store, timeout, deadline)?
 }
 
 pub fn run_phase1(
@@ -470,7 +505,8 @@ pub fn run_phase1(
         let force: bool = qmd.cli.args.has(p, "force")
         let timeout: u64 = parse_u64_opt(qmd.cli.args.value(p, "timeout")) ?? 30u64
         if qmd.cli.search_cmds.embed_precheck(mut store, force)? {
-            return .Embed { index: index.clone(), timeout }
+            let deadline: Option<u64> = qmd.search_flows.embed_deadline(timeout)
+            return .Embed { index: index.clone(), timeout, deadline }
         }
         return .None
     }

@@ -263,10 +263,11 @@ pub fn embed_precheck(
 pub fn embed_run(
     mut store: qmd.store.Store,
     timeout_minutes: u64,
+    deadline: Option<u64>,
 ) -> () needs { std.sys.Fs, std.sys.Clock, std.sys.Env, std.sys.Stdio, qmd.embed.EmbeddingEngine } fails { qmd.error.Error } {
     let report: qmd.search_flows.EmbedReport = qmd.search_flows.embed_flow(
         mut store,
-        qmd.search_flows.EmbedOptions { force: false, timeout_minutes },
+        qmd.search_flows.EmbedOptions { force: false, timeout_minutes, deadline },
     )?
     for m in report.messages {
         if m == "Loading embedding model…" {

@@ -62,6 +62,19 @@ pub shareable extern service MetalSys {
     priv fn bm_encoder_memory_barrier(encoder: u64, scope: u32) -> i32 = "bm_encoder_memory_barrier";
     priv fn bm_encoder_set_buffer(encoder: u64, index: u64, buffer: u64, offset: u64) -> i32 = "bm_encoder_set_buffer";
     priv fn bm_encoder_set_buffers(encoder: u64, first: u64, pairs: [u64]) -> i32 = "bm_encoder_set_buffers";
+    priv fn bm_encoder_dispatch_bound(
+        encoder: u64,
+        pipeline: u64,
+        triples: [u64],
+        u32_index: u64,
+        u32s: [u32],
+        gx: u64,
+        gy: u64,
+        gz: u64,
+        tx: u64,
+        ty: u64,
+        tz: u64,
+    ) -> i32 = "bm_encoder_dispatch_bound";
     priv fn bm_encoder_set_bytes(encoder: u64, index: u64, src: [u8]) -> i32 = "bm_encoder_set_bytes";
     priv fn bm_encoder_set_u32s(encoder: u64, index: u64, src: [u32]) -> i32 = "bm_encoder_set_u32s";
     priv fn bm_encoder_set_u64s(encoder: u64, index: u64, src: [u64]) -> i32 = "bm_encoder_set_u64s";

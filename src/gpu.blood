@@ -276,7 +276,7 @@ priv fn ensure_ready(mut st: GpuState) -> bool needs { metal.MetalSys } {
         let dev = metal.Device.system_default()?
         let queue = dev.new_queue()?
         let lib = dev.new_library("${qmd.gpu_msl.SOURCE}${qmd.gpu_model_msl.SOURCE}")?
-        let names: [str; 63] = [
+        let names: [str; 73] = [
             "unpack_q8_0",
             "xsum_kernel",
             "gemv_i8",
@@ -340,9 +340,19 @@ priv fn ensure_ready(mut st: GpuState) -> bool needs { metal.MetalSys } {
             "gemv_q4k_pair_norm8",
             "gemv_q4k8",
             "gemv_q4k_pair_norm16",
+            "gemm_q4k_n64",
+            "gemm_q6k_n64",
+            "gemm_q4k_m32n64",
+            "gemm_q6k_m32n64",
+            "gemm_q4k_m32n64_db",
+            "gemm_q6k_m32n64_db",
+            "gemv_q6k8",
+            "gemv_q6k16",
+            "gemm_q4k_m32n64_k64",
+            "gemv_q4k_pair_norm16_swiglu",
         ]
-        let pipes: Vec<metal.Pipeline> = Vec.with_capacity(63u64)
-        for i in 0..63u64 {
+        let pipes: Vec<metal.Pipeline> = Vec.with_capacity(73u64)
+        for i in 0..73u64 {
             let f = lib.new_function(names[i])?
             let p = dev.new_pipeline(f)?
             f.close()
@@ -534,16 +544,60 @@ priv fn enc_gemv(
     let hr: u32 = if has_residual { 1u32 } else { 0u32 }
     let pi: u64 = if w.kind == 12u32 { 10u64 } else if w.kind == 14u32 { 11u64 } else { 2u64 }
     let res: bool = try {
-        enc.set_pipeline(pipes[pi])?
-        enc.set_buffer(0, w.q, 0u64)?
-        enc.set_buffer(1, w.scales, 0u64)?
-        enc.set_buffer(2, w.mins, 0u64)?
-        enc.set_buffer(3, x, 0u64)?
-        enc.set_buffer(4, xsum, 0u64)?
-        enc.set_buffer(5, y, 0u64)?
-        enc.set_buffer(6, w.q, 0u64)?
-        enc.set_u32s(7, [w.in_dim.to_u32(), w.out_dim.to_u32(), gs.to_u32(), has_min, hr, 0u32, 0u32, 1u32, 0u32])?
-        enc.dispatch((w.out_dim + 15u64) / 16u64, 1u64, 1u64, threads, 1u64, 1u64)?
+        enc.dispatch_bound(
+            pipes[pi],
+            [
+                w.q.slot(0u64, 0u64),
+                w.scales.slot(1u64, 0u64),
+                w.mins.slot(2u64, 0u64),
+                x.slot(3u64, 0u64),
+                xsum.slot(4u64, 0u64),
+                y.slot(5u64, 0u64),
+                w.q.slot(6u64, 0u64),
+            ],
+            7u64,
+            [w.in_dim.to_u32(), w.out_dim.to_u32(), gs.to_u32(), has_min, hr, 0u32, 0u32, 1u32, 0u32],
+            (w.out_dim + 15u64) / 16u64, 1u64, 1u64,
+            threads, 1u64, 1u64,
+        )?
+        true
+    } catch {
+        metal.Error { .. } => false
+    }
+    res
+}
+
+priv fn enc_gemv_pipe(
+    enc: metal.Encoder,
+    pipe: metal.Pipeline,
+    w: WeightBuf,
+    x: metal.Buffer,
+    xsum: metal.Buffer,
+    y: metal.Buffer,
+    has_residual: bool,
+    threads: u64,
+    rows_per_tg: u64,
+) -> bool needs { metal.MetalSys } {
+    let gs: u64 = if w.kind == 14u32 { 16u64 } else { 32u64 }
+    let has_min: u32 = if w.has_mins { 1u32 } else { 0u32 }
+    let hr: u32 = if has_residual { 1u32 } else { 0u32 }
+    let res: bool = try {
+        enc.dispatch_bound(
+            pipe,
+            [
+                w.q.slot(0u64, 0u64),
+                w.scales.slot(1u64, 0u64),
+                w.mins.slot(2u64, 0u64),
+                x.slot(3u64, 0u64),
+                xsum.slot(4u64, 0u64),
+                y.slot(5u64, 0u64),
+                w.q.slot(6u64, 0u64),
+            ],
+            7u64,
+            [w.in_dim.to_u32(), w.out_dim.to_u32(), gs.to_u32(), has_min, hr, 0u32, 0u32, 1u32, 0u32],
+            (w.out_dim + rows_per_tg - 1u64) / rows_per_tg, 1u64, 1u64,
+            threads, 1u64, 1u64,
+        )?
         true
     } catch {
         metal.Error { .. } => false
@@ -567,16 +621,22 @@ priv fn enc_gemv_norm(
     let hr: u32 = if has_residual { 1u32 } else { 0u32 }
     let pi: u64 = if w.kind == 12u32 { 10u64 } else if w.kind == 14u32 { 11u64 } else { 2u64 }
     let res: bool = try {
-        enc.set_pipeline(pipes[pi])?
-        enc.set_buffer(0, w.q, 0u64)?
-        enc.set_buffer(1, w.scales, 0u64)?
-        enc.set_buffer(2, w.mins, 0u64)?
-        enc.set_buffer(3, x, 0u64)?
-        enc.set_buffer(4, w.mins, 0u64)?
-        enc.set_buffer(5, y, 0u64)?
-        enc.set_buffer(6, nw, 0u64)?
-        enc.set_u32s(7, [w.in_dim.to_u32(), w.out_dim.to_u32(), gs.to_u32(), has_min, hr, 1u32, eps.to_bits(), 1u32, 0u32])?
-        enc.dispatch((w.out_dim + 15u64) / 16u64, 1u64, 1u64, threads, 1u64, 1u64)?
+        enc.dispatch_bound(
+            pipes[pi],
+            [
+                w.q.slot(0u64, 0u64),
+                w.scales.slot(1u64, 0u64),
+                w.mins.slot(2u64, 0u64),
+                x.slot(3u64, 0u64),
+                w.mins.slot(4u64, 0u64),
+                y.slot(5u64, 0u64),
+                nw.slot(6u64, 0u64),
+            ],
+            7u64,
+            [w.in_dim.to_u32(), w.out_dim.to_u32(), gs.to_u32(), has_min, hr, 1u32, eps.to_bits(), 1u32, 0u32],
+            (w.out_dim + 15u64) / 16u64, 1u64, 1u64,
+            threads, 1u64, 1u64,
+        )?
         true
     } catch {
         metal.Error { .. } => false
@@ -586,12 +646,18 @@ priv fn enc_gemv_norm(
 
 priv fn enc_swiglu_xsum(enc: metal.Encoder, pipe: metal.Pipeline, gate: metal.Buffer, up: metal.Buffer, xsum: metal.Buffer, ng: u64) -> bool needs { metal.MetalSys } {
     let res: bool = try {
-        enc.set_pipeline(pipe)?
-        enc.set_buffer(0, gate, 0u64)?
-        enc.set_buffer(1, up, 0u64)?
-        enc.set_buffer(3, xsum, 0u64)?
-        enc.set_u32s(2, [ng.to_u32()])?
-        enc.dispatch((ng + 255u64) / 256u64, 1u64, 1u64, 256u64, 1u64, 1u64)?
+        enc.dispatch_bound(
+            pipe,
+            [
+                gate.slot(0u64, 0u64),
+                up.slot(1u64, 0u64),
+                xsum.slot(3u64, 0u64),
+            ],
+            2u64,
+            [ng.to_u32()],
+            (ng + 255u64) / 256u64, 1u64, 1u64,
+            256u64, 1u64, 1u64,
+        )?
         true
     } catch {
         metal.Error { .. } => false
@@ -602,13 +668,19 @@ priv fn enc_swiglu_xsum(enc: metal.Encoder, pipe: metal.Pipeline, gate: metal.Bu
 priv fn enc_rmsnorm(enc: metal.Encoder, pipe: metal.Pipeline, x: metal.Buffer, w: metal.Buffer, out: metal.Buffer, xsum: metal.Buffer, n: u64, eps: f32, want_xsum: bool) -> bool needs { metal.MetalSys } {
     let wx: u32 = if want_xsum { 1u32 } else { 0u32 }
     let res: bool = try {
-        enc.set_pipeline(pipe)?
-        enc.set_buffer(0, x, 0u64)?
-        enc.set_buffer(1, w, 0u64)?
-        enc.set_buffer(2, out, 0u64)?
-        enc.set_buffer(4, xsum, 0u64)?
-        enc.set_u32s(3, [n.to_u32(), eps.to_bits(), wx])?
-        enc.dispatch(1u64, 1u64, 1u64, 256u64, 1u64, 1u64)?
+        enc.dispatch_bound(
+            pipe,
+            [
+                x.slot(0u64, 0u64),
+                w.slot(1u64, 0u64),
+                out.slot(2u64, 0u64),
+                xsum.slot(4u64, 0u64),
+            ],
+            3u64,
+            [n.to_u32(), eps.to_bits(), wx],
+            1u64, 1u64, 1u64,
+            256u64, 1u64, 1u64,
+        )?
         true
     } catch {
         metal.Error { .. } => false
@@ -706,20 +778,32 @@ priv fn enc_gemv_q4k8(
 ) -> bool needs { metal.MetalSys } {
     let hr: u32 = if has_residual { 1u32 } else { 0u32 }
     let res: bool = try {
-        enc.set_pipeline(pipes[61])?
-        enc.set_buffer(0, w.q, 0u64)?
-        enc.set_buffer(1, part, 0u64)?
-        enc.set_buffer(3, x, 0u64)?
-        enc.set_buffer(4, xsum, 0u64)?
-        enc.set_buffer(5, y, 0u64)?
-        enc.set_u32s(7, [w.in_dim.to_u32(), w.out_dim.to_u32(), 32u32, 0u32, hr, 0u32, 0u32, n_splits.to_u32(), 0u32])?
-        enc.dispatch((w.out_dim + 31u64) / 32u64, n_splits, 1u64, 128u64, 1u64, 1u64)?
+        enc.dispatch_bound(
+            pipes[61],
+            [
+                w.q.slot(0u64, 0u64),
+                part.slot(1u64, 0u64),
+                x.slot(3u64, 0u64),
+                xsum.slot(4u64, 0u64),
+                y.slot(5u64, 0u64),
+            ],
+            7u64,
+            [w.in_dim.to_u32(), w.out_dim.to_u32(), 32u32, 0u32, hr, 0u32, 0u32, n_splits.to_u32(), 0u32],
+            (w.out_dim + 31u64) / 32u64, n_splits, 1u64,
+            128u64, 1u64, 1u64,
+        )?
         if n_splits > 1u64 {
-            enc.set_pipeline(pipes[59])?
-            enc.set_buffer(0, part, 0u64)?
-            enc.set_buffer(1, y, 0u64)?
-            enc.set_u32s(2, [w.out_dim.to_u32(), n_splits.to_u32(), hr])?
-            enc.dispatch((w.out_dim + 255u64) / 256u64, 1u64, 1u64, 256u64, 1u64, 1u64)?
+            enc.dispatch_bound(
+                pipes[59],
+                [
+                    part.slot(0u64, 0u64),
+                    y.slot(1u64, 0u64),
+                ],
+                2u64,
+                [w.out_dim.to_u32(), n_splits.to_u32(), hr],
+                (w.out_dim + 255u64) / 256u64, 1u64, 1u64,
+                256u64, 1u64, 1u64,
+            )?
         }
         true
     } catch {
@@ -743,15 +827,57 @@ priv fn enc_gemv_q4k_pair_norm16(
     eps: f32,
 ) -> bool needs { metal.MetalSys } {
     let res: bool = try {
-        enc.set_pipeline(pipe)?
-        enc.set_buffer(0, w0, 0u64)?
-        enc.set_buffer(1, w1, 0u64)?
-        enc.set_buffer(3, x, 0u64)?
-        enc.set_buffer(4, nw, 0u64)?
-        enc.set_buffer(5, y0, 0u64)?
-        enc.set_buffer(6, y1, 0u64)?
-        enc.set_u32s(7, [in_dim.to_u32(), n0.to_u32(), n1.to_u32(), eps.to_bits()])?
-        enc.dispatch((n0 + n1 + 63u64) / 64u64, 1u64, 1u64, 128u64, 1u64, 1u64)?
+        enc.dispatch_bound(
+            pipe,
+            [
+                w0.slot(0u64, 0u64),
+                w1.slot(1u64, 0u64),
+                x.slot(3u64, 0u64),
+                nw.slot(4u64, 0u64),
+                y0.slot(5u64, 0u64),
+                y1.slot(6u64, 0u64),
+            ],
+            7u64,
+            [in_dim.to_u32(), n0.to_u32(), n1.to_u32(), eps.to_bits()],
+            (n0 + n1 + 63u64) / 64u64, 1u64, 1u64,
+            128u64, 1u64, 1u64,
+        )?
+        true
+    } catch {
+        metal.Error { .. } => false
+    }
+    res
+}
+
+priv fn enc_gemv_q4k_pair_norm16_swiglu(
+    enc: metal.Encoder,
+    pipe: metal.Pipeline,
+    w0: metal.Buffer,
+    w1: metal.Buffer,
+    x: metal.Buffer,
+    nw: metal.Buffer,
+    y0: metal.Buffer,
+    xsum: metal.Buffer,
+    in_dim: u64,
+    n0: u64,
+    eps: f32,
+) -> bool needs { metal.MetalSys } {
+    let res: bool = try {
+        enc.dispatch_bound(
+            pipe,
+            [
+                w0.slot(0u64, 0u64),
+                w1.slot(1u64, 0u64),
+                x.slot(3u64, 0u64),
+                nw.slot(4u64, 0u64),
+                y0.slot(5u64, 0u64),
+                xsum.slot(6u64, 0u64),
+            ],
+            7u64,
+            [in_dim.to_u32(), n0.to_u32(), n0.to_u32(), eps.to_bits(), 0u32, 0u32, 0u32, 0u32, 0u32],
+            (n0 + 31u64) / 32u64, 1u64, 1u64,
+            128u64, 1u64, 1u64,
+        )?
         true
     } catch {
         metal.Error { .. } => false
@@ -804,15 +930,21 @@ priv fn enc_gemv_q4k_pair_norm(
     eps: f32,
 ) -> bool needs { metal.MetalSys } {
     let res: bool = try {
-        enc.set_pipeline(pipe)?
-        enc.set_buffer(0, w0, 0u64)?
-        enc.set_buffer(1, w1, 0u64)?
-        enc.set_buffer(3, x, 0u64)?
-        enc.set_buffer(4, nw, 0u64)?
-        enc.set_buffer(5, y0, 0u64)?
-        enc.set_buffer(6, y1, 0u64)?
-        enc.set_u32s(7, [in_dim.to_u32(), n0.to_u32(), n1.to_u32(), eps.to_bits()])?
-        enc.dispatch((n0 + n1 + 15u64) / 16u64, 1u64, 1u64, 128u64, 1u64, 1u64)?
+        enc.dispatch_bound(
+            pipe,
+            [
+                w0.slot(0u64, 0u64),
+                w1.slot(1u64, 0u64),
+                x.slot(3u64, 0u64),
+                nw.slot(4u64, 0u64),
+                y0.slot(5u64, 0u64),
+                y1.slot(6u64, 0u64),
+            ],
+            7u64,
+            [in_dim.to_u32(), n0.to_u32(), n1.to_u32(), eps.to_bits()],
+            (n0 + n1 + 15u64) / 16u64, 1u64, 1u64,
+            128u64, 1u64, 1u64,
+        )?
         true
     } catch {
         metal.Error { .. } => false
@@ -865,13 +997,19 @@ priv fn enc_gemv_q6k_norm(
 ) -> bool needs { metal.MetalSys } {
     let hr: u32 = if has_residual { 1u32 } else { 0u32 }
     let res: bool = try {
-        enc.set_pipeline(pipe)?
-        enc.set_buffer(0, w, 0u64)?
-        enc.set_buffer(3, x, 0u64)?
-        enc.set_buffer(4, nw, 0u64)?
-        enc.set_buffer(5, y, 0u64)?
-        enc.set_u32s(7, [in_dim.to_u32(), out_dim.to_u32(), 0u32, 0u32, hr, eps.to_bits()])?
-        enc.dispatch((out_dim + 15u64) / 16u64, 1u64, 1u64, 128u64, 1u64, 1u64)?
+        enc.dispatch_bound(
+            pipe,
+            [
+                w.slot(0u64, 0u64),
+                x.slot(3u64, 0u64),
+                nw.slot(4u64, 0u64),
+                y.slot(5u64, 0u64),
+            ],
+            7u64,
+            [in_dim.to_u32(), out_dim.to_u32(), 0u32, 0u32, hr, eps.to_bits()],
+            (out_dim + 15u64) / 16u64, 1u64, 1u64,
+            128u64, 1u64, 1u64,
+        )?
         true
     } catch {
         metal.Error { .. } => false
@@ -901,19 +1039,25 @@ priv fn enc_qk_norm_rope_kv(
     capacity: u64,
 ) -> bool needs { metal.MetalSys } {
     let res: bool = try {
-        enc.set_pipeline(pipe)?
-        enc.set_buffer(0, q, 0u64)?
-        enc.set_buffer(1, k, 0u64)?
-        enc.set_buffer(2, qw, 0u64)?
-        enc.set_buffer(3, kw, 0u64)?
-        enc.set_buffer(4, cos_t, 0u64)?
-        enc.set_buffer(5, sin_t, 0u64)?
-        enc.set_buffer(6, q_out, 0u64)?
-        enc.set_buffer(7, v, 0u64)?
-        enc.set_buffer(8, k_cache, 0u64)?
-        enc.set_buffer(9, v_cache, 0u64)?
-        enc.set_u32s(10, [n_heads.to_u32(), n_kv_heads.to_u32(), head_dim.to_u32(), pos.to_u32(), eps.to_bits(), layer_off.to_u32(), capacity.to_u32()])?
-        enc.dispatch(n_heads + n_kv_heads, 1u64, 1u64, 128u64, 1u64, 1u64)?
+        enc.dispatch_bound(
+            pipe,
+            [
+                q.slot(0u64, 0u64),
+                k.slot(1u64, 0u64),
+                qw.slot(2u64, 0u64),
+                kw.slot(3u64, 0u64),
+                cos_t.slot(4u64, 0u64),
+                sin_t.slot(5u64, 0u64),
+                q_out.slot(6u64, 0u64),
+                v.slot(7u64, 0u64),
+                k_cache.slot(8u64, 0u64),
+                v_cache.slot(9u64, 0u64),
+            ],
+            10u64,
+            [n_heads.to_u32(), n_kv_heads.to_u32(), head_dim.to_u32(), pos.to_u32(), eps.to_bits(), layer_off.to_u32(), capacity.to_u32()],
+            n_heads + n_kv_heads, 1u64, 1u64,
+            128u64, 1u64, 1u64,
+        )?
         true
     } catch {
         metal.Error { .. } => false
@@ -940,14 +1084,20 @@ priv fn enc_copy_kv(enc: metal.Encoder, pipe: metal.Pipeline, k: metal.Buffer, v
 priv fn enc_attention(enc: metal.Encoder, pipe: metal.Pipeline, q: metal.Buffer, k_cache: metal.Buffer, v_cache: metal.Buffer, out: metal.Buffer, xsum: metal.Buffer, n_heads: u64, n_kv_heads: u64, head_dim: u64, pos: u64, layer_off: u64, capacity: u64, want_xsum: bool) -> bool needs { metal.MetalSys } {
     let wx: u32 = if want_xsum { 1u32 } else { 0u32 }
     let res: bool = try {
-        enc.set_pipeline(pipe)?
-        enc.set_buffer(0, q, 0u64)?
-        enc.set_buffer(1, k_cache, 0u64)?
-        enc.set_buffer(2, v_cache, 0u64)?
-        enc.set_buffer(3, out, 0u64)?
-        enc.set_buffer(5, xsum, 0u64)?
-        enc.set_u32s(4, [n_heads.to_u32(), n_kv_heads.to_u32(), head_dim.to_u32(), pos.to_u32(), layer_off.to_u32(), capacity.to_u32(), wx])?
-        enc.dispatch(n_heads, 1u64, 1u64, 256u64, 1u64, 1u64)?
+        enc.dispatch_bound(
+            pipe,
+            [
+                q.slot(0u64, 0u64),
+                k_cache.slot(1u64, 0u64),
+                v_cache.slot(2u64, 0u64),
+                out.slot(3u64, 0u64),
+                xsum.slot(5u64, 0u64),
+            ],
+            4u64,
+            [n_heads.to_u32(), n_kv_heads.to_u32(), head_dim.to_u32(), pos.to_u32(), layer_off.to_u32(), capacity.to_u32(), wx],
+            n_heads, 1u64, 1u64,
+            256u64, 1u64, 1u64,
+        )?
         true
     } catch {
         metal.Error { .. } => false
@@ -958,13 +1108,19 @@ priv fn enc_attention(enc: metal.Encoder, pipe: metal.Pipeline, q: metal.Buffer,
 priv fn enc_attention_split(enc: metal.Encoder, pipe: metal.Pipeline, q: metal.Buffer, k_cache: metal.Buffer, v_cache: metal.Buffer, part: metal.Buffer, n_heads: u64, n_kv_heads: u64, head_dim: u64, pos: u64, layer_off: u64, capacity: u64) -> bool needs { metal.MetalSys } {
     let group: u64 = n_heads / n_kv_heads
     let res: bool = try {
-        enc.set_pipeline(pipe)?
-        enc.set_buffer(0, q, 0u64)?
-        enc.set_buffer(1, k_cache, 0u64)?
-        enc.set_buffer(2, v_cache, 0u64)?
-        enc.set_buffer(3, part, 0u64)?
-        enc.set_u32s(4, [n_heads.to_u32(), n_kv_heads.to_u32(), head_dim.to_u32(), pos.to_u32(), layer_off.to_u32(), capacity.to_u32(), group.to_u32()])?
-        enc.dispatch(n_kv_heads * 4u64, 1u64, 1u64, 256u64, 1u64, 1u64)?
+        enc.dispatch_bound(
+            pipe,
+            [
+                q.slot(0u64, 0u64),
+                k_cache.slot(1u64, 0u64),
+                v_cache.slot(2u64, 0u64),
+                part.slot(3u64, 0u64),
+            ],
+            4u64,
+            [n_heads.to_u32(), n_kv_heads.to_u32(), head_dim.to_u32(), pos.to_u32(), layer_off.to_u32(), capacity.to_u32(), group.to_u32()],
+            n_kv_heads * 4u64, 1u64, 1u64,
+            256u64, 1u64, 1u64,
+        )?
         true
     } catch {
         metal.Error { .. } => false
@@ -975,12 +1131,18 @@ priv fn enc_attention_split(enc: metal.Encoder, pipe: metal.Pipeline, q: metal.B
 priv fn enc_attention_combine(enc: metal.Encoder, pipe: metal.Pipeline, part: metal.Buffer, out: metal.Buffer, xsum: metal.Buffer, n_heads: u64, head_dim: u64, want_xsum: bool) -> bool needs { metal.MetalSys } {
     let wx: u32 = if want_xsum { 1u32 } else { 0u32 }
     let res: bool = try {
-        enc.set_pipeline(pipe)?
-        enc.set_buffer(0, part, 0u64)?
-        enc.set_buffer(1, out, 0u64)?
-        enc.set_buffer(2, xsum, 0u64)?
-        enc.set_u32s(3, [head_dim.to_u32(), wx])?
-        enc.dispatch(n_heads, 1u64, 1u64, 128u64, 1u64, 1u64)?
+        enc.dispatch_bound(
+            pipe,
+            [
+                part.slot(0u64, 0u64),
+                out.slot(1u64, 0u64),
+                xsum.slot(2u64, 0u64),
+            ],
+            3u64,
+            [head_dim.to_u32(), wx],
+            n_heads, 1u64, 1u64,
+            128u64, 1u64, 1u64,
+        )?
         true
     } catch {
         metal.Error { .. } => false
@@ -1301,7 +1463,7 @@ priv fn qwen3_decode_run(mut st: GpuState, model: u64, hidden_in: [f32], pos: u6
                 return DecodeBuf { handle: 0u64, n: 0u64 }
             }
             if st.weights[hv - 1u64].kind == 14u32 {
-                if !enc_gemv_q4k_pair_norm(enc, st.pipelines[57], st.weights[hq - 1u64].q, st.weights[hk - 1u64].q, st.models[mi].hidden, st.weights[h_an - 1u64].q, st.models[mi].q, st.models[mi].k, cfg.embd, q_dim, kv_dim, cfg.rms_eps) {
+                if !enc_gemv_q4k_pair_norm8(enc, st.pipelines[60], st.weights[hq - 1u64].q, st.weights[hk - 1u64].q, st.models[mi].hidden, st.weights[h_an - 1u64].q, st.models[mi].q, st.models[mi].k, cfg.embd, q_dim, kv_dim, cfg.rms_eps) {
                     return DecodeBuf { handle: 0u64, n: 0u64 }
                 }
                 if !enc_gemv_q6k_norm(enc, st.pipelines[58], st.weights[hv - 1u64].q, st.models[mi].hidden, st.weights[h_an - 1u64].q, st.models[mi].v, cfg.embd, kv_dim, false, cfg.rms_eps) {
@@ -1336,17 +1498,14 @@ priv fn qwen3_decode_run(mut st: GpuState, model: u64, hidden_in: [f32], pos: u6
             if !enc_gemv(enc, st.pipelines, st.weights[ho - 1u64], st.models[mi].attn_out, st.models[mi].xsum, st.models[mi].hidden, true, 128u64) {
                 return DecodeBuf { handle: 0u64, n: 0u64 }
             }
-            if !enc_gemv_q4k_pair_norm16(enc, st.pipelines[62], st.weights[hg - 1u64].q, st.weights[hu - 1u64].q, st.models[mi].hidden, st.weights[h_fn - 1u64].q, st.models[mi].gate, st.models[mi].up, cfg.embd, cfg.ffn, cfg.ffn, cfg.rms_eps) {
-                return DecodeBuf { handle: 0u64, n: 0u64 }
-            }
-            if !enc_swiglu_xsum(enc, st.pipelines[40], st.models[mi].gate, st.models[mi].up, st.models[mi].xsum, cfg.ffn / 32u64) {
+            if !enc_gemv_q4k_pair_norm16_swiglu(enc, st.pipelines[72], st.weights[hg - 1u64].q, st.weights[hu - 1u64].q, st.models[mi].hidden, st.weights[h_fn - 1u64].q, st.models[mi].gate, st.models[mi].xsum, cfg.embd, cfg.ffn, cfg.rms_eps) {
                 return DecodeBuf { handle: 0u64, n: 0u64 }
             }
             if st.weights[hd - 1u64].kind == 12u32 {
                 if !enc_gemv_q4k8(enc, st.pipelines, st.weights[hd - 1u64], st.models[mi].gate, st.models[mi].xsum, st.models[mi].hidden, st.models[mi].part, true, gemv8_splits(cfg.ffn)) {
                     return DecodeBuf { handle: 0u64, n: 0u64 }
                 }
-            } else if !enc_gemv_split(enc, st.pipelines, st.weights[hd - 1u64], st.models[mi].gate, st.models[mi].xsum, st.models[mi].hidden, st.models[mi].part, true, gemv_splits(cfg.ffn, 32u64), 128u64) {
+            } else if !enc_gemv_split(enc, st.pipelines, st.weights[hd - 1u64], st.models[mi].gate, st.models[mi].xsum, st.models[mi].hidden, st.models[mi].part, true, 1u64, 128u64) {
                 return DecodeBuf { handle: 0u64, n: 0u64 }
             }
         }
@@ -1569,6 +1728,111 @@ priv fn enc_gemm_q6k(enc: metal.Encoder, pipe: metal.Pipeline, a: metal.Buffer, 
     res
 }
 
+priv fn enc_gemm_q4k_m32n64_k64(enc: metal.Encoder, pipe: metal.Pipeline, a: metal.Buffer, w: metal.Buffer, c: metal.Buffer, m: u64, n: u64, k: u64) -> bool needs { metal.MetalSys } {
+    let res: bool = try {
+        enc.set_pipeline(pipe)?
+        enc.set_buffer(0, a, 0u64)?
+        enc.set_buffer(1, w, 0u64)?
+        enc.set_buffer(2, c, 0u64)?
+        enc.set_u32s(3, [m.to_u32(), n.to_u32(), k.to_u32()])?
+        enc.dispatch((n + 63u64) / 64u64, (m + 31u64) / 32u64, 1u64, 256u64, 1u64, 1u64)?
+        true
+    } catch {
+        metal.Error { .. } => false
+    }
+    res
+}
+
+priv fn enc_gemm_q4k_m32n64_db(enc: metal.Encoder, pipe: metal.Pipeline, a: metal.Buffer, w: metal.Buffer, c: metal.Buffer, m: u64, n: u64, k: u64) -> bool needs { metal.MetalSys } {
+    let res: bool = try {
+        enc.set_pipeline(pipe)?
+        enc.set_buffer(0, a, 0u64)?
+        enc.set_buffer(1, w, 0u64)?
+        enc.set_buffer(2, c, 0u64)?
+        enc.set_u32s(3, [m.to_u32(), n.to_u32(), k.to_u32()])?
+        enc.dispatch((n + 63u64) / 64u64, (m + 31u64) / 32u64, 1u64, 256u64, 1u64, 1u64)?
+        true
+    } catch {
+        metal.Error { .. } => false
+    }
+    res
+}
+
+priv fn enc_gemm_q6k_m32n64_db(enc: metal.Encoder, pipe: metal.Pipeline, a: metal.Buffer, w: metal.Buffer, c: metal.Buffer, m: u64, n: u64, k: u64) -> bool needs { metal.MetalSys } {
+    let res: bool = try {
+        enc.set_pipeline(pipe)?
+        enc.set_buffer(0, a, 0u64)?
+        enc.set_buffer(1, w, 0u64)?
+        enc.set_buffer(2, c, 0u64)?
+        enc.set_u32s(3, [m.to_u32(), n.to_u32(), k.to_u32()])?
+        enc.dispatch((n + 63u64) / 64u64, (m + 31u64) / 32u64, 1u64, 256u64, 1u64, 1u64)?
+        true
+    } catch {
+        metal.Error { .. } => false
+    }
+    res
+}
+
+priv fn enc_gemm_q4k_m32n64(enc: metal.Encoder, pipe: metal.Pipeline, a: metal.Buffer, w: metal.Buffer, c: metal.Buffer, m: u64, n: u64, k: u64) -> bool needs { metal.MetalSys } {
+    let res: bool = try {
+        enc.set_pipeline(pipe)?
+        enc.set_buffer(0, a, 0u64)?
+        enc.set_buffer(1, w, 0u64)?
+        enc.set_buffer(2, c, 0u64)?
+        enc.set_u32s(3, [m.to_u32(), n.to_u32(), k.to_u32()])?
+        enc.dispatch((n + 63u64) / 64u64, (m + 31u64) / 32u64, 1u64, 256u64, 1u64, 1u64)?
+        true
+    } catch {
+        metal.Error { .. } => false
+    }
+    res
+}
+
+priv fn enc_gemm_q6k_m32n64(enc: metal.Encoder, pipe: metal.Pipeline, a: metal.Buffer, w: metal.Buffer, c: metal.Buffer, m: u64, n: u64, k: u64) -> bool needs { metal.MetalSys } {
+    let res: bool = try {
+        enc.set_pipeline(pipe)?
+        enc.set_buffer(0, a, 0u64)?
+        enc.set_buffer(1, w, 0u64)?
+        enc.set_buffer(2, c, 0u64)?
+        enc.set_u32s(3, [m.to_u32(), n.to_u32(), k.to_u32()])?
+        enc.dispatch((n + 63u64) / 64u64, (m + 31u64) / 32u64, 1u64, 256u64, 1u64, 1u64)?
+        true
+    } catch {
+        metal.Error { .. } => false
+    }
+    res
+}
+
+priv fn enc_gemm_q4k_n64(enc: metal.Encoder, pipe: metal.Pipeline, a: metal.Buffer, w: metal.Buffer, c: metal.Buffer, m: u64, n: u64, k: u64) -> bool needs { metal.MetalSys } {
+    let res: bool = try {
+        enc.set_pipeline(pipe)?
+        enc.set_buffer(0, a, 0u64)?
+        enc.set_buffer(1, w, 0u64)?
+        enc.set_buffer(2, c, 0u64)?
+        enc.set_u32s(3, [m.to_u32(), n.to_u32(), k.to_u32()])?
+        enc.dispatch((n + 63u64) / 64u64, (m + 63u64) / 64u64, 1u64, 256u64, 1u64, 1u64)?
+        true
+    } catch {
+        metal.Error { .. } => false
+    }
+    res
+}
+
+priv fn enc_gemm_q6k_n64(enc: metal.Encoder, pipe: metal.Pipeline, a: metal.Buffer, w: metal.Buffer, c: metal.Buffer, m: u64, n: u64, k: u64) -> bool needs { metal.MetalSys } {
+    let res: bool = try {
+        enc.set_pipeline(pipe)?
+        enc.set_buffer(0, a, 0u64)?
+        enc.set_buffer(1, w, 0u64)?
+        enc.set_buffer(2, c, 0u64)?
+        enc.set_u32s(3, [m.to_u32(), n.to_u32(), k.to_u32()])?
+        enc.dispatch((n + 63u64) / 64u64, (m + 63u64) / 64u64, 1u64, 256u64, 1u64, 1u64)?
+        true
+    } catch {
+        metal.Error { .. } => false
+    }
+    res
+}
+
 priv fn enc_gemm_q4k_n32(enc: metal.Encoder, pipe: metal.Pipeline, a: metal.Buffer, w: metal.Buffer, c: metal.Buffer, m: u64, n: u64, k: u64) -> bool needs { metal.MetalSys } {
     let res: bool = try {
         enc.set_pipeline(pipe)?
@@ -1601,14 +1865,16 @@ priv fn enc_gemm_q6k_n32(enc: metal.Encoder, pipe: metal.Pipeline, a: metal.Buff
 
 priv fn enc_matmul_quant(enc: metal.Encoder, pipes: Vec<metal.Pipeline>, w: WeightBuf, a: metal.Buffer, c: metal.Buffer, m: u64, n: u64, k: u64) -> bool needs { metal.MetalSys } {
     if w.kind == 12u32 {
-        if n <= 6144u64 {
-            enc_gemm_q4k_n32(enc, pipes[55], a, w.q, c, m, n, k)
+        if n >= 4096u64 && n <= 6144u64 {
+            enc_gemm_q4k_n64(enc, pipes[63], a, w.q, c, m, n, k)
+        } else if n < 4096u64 {
+            enc_gemm_q4k_m32n64_k64(enc, pipes[71], a, w.q, c, m, n, k)
         } else {
             enc_gemm_q4k(enc, pipes[42], a, w.q, c, m, n, k)
         }
     } else if w.kind == 14u32 {
         if n <= 6144u64 {
-            enc_gemm_q6k_n32(enc, pipes[56], a, w.q, c, m, n, k)
+            enc_gemm_q6k_m32n64_db(enc, pipes[68], a, w.q, c, m, n, k)
         } else {
             enc_gemm_q6k(enc, pipes[43], a, w.q, c, m, n, k)
         }
@@ -3128,10 +3394,11 @@ priv fn bench_mma_locked(mut st: GpuState, groups: u64, iters: u64, mode: u32) -
         enc.set_pipeline(st.pipelines[pi])?
         enc.set_buffer(0, ob, 0u64)?
         enc.set_u32s(1, [iters.to_u32(), mode])?
+        let gx: u64 = if groups > 16u64 { groups / 4u64 } else { 4u64 }
         if mode == 2u32 {
-            enc.dispatch(4u64, 4u64, 1u64, 128u64, 1u64, 1u64)?
+            enc.dispatch(gx, 4u64, 1u64, 128u64, 1u64, 1u64)?
         } else {
-            enc.dispatch(4u64, 4u64, 1u64, 256u64, 1u64, 1u64)?
+            enc.dispatch(gx, 4u64, 1u64, 256u64, 1u64, 1u64)?
         }
         enc.end()?
         cb.commit()?
@@ -3314,6 +3581,42 @@ pub layer Gpu.Metal: Gpu needs { metal.MetalSys } {
                         let _ = enc_swiglu_xsum(enc, st.pipelines[40], st.models[0u64].gate, st.models[0u64].up, st.models[0u64].xsum, cfg.ffn / 32u64)
                     } else if kind == 38u32 {
                         let _ = enc_gemv_q4k_pair_norm16(enc, st.pipelines[62], st.weights[st.models[0u64].handles[4u64] - 1u64].q, st.weights[st.models[0u64].handles[5u64] - 1u64].q, st.models[0u64].hidden, st.weights[st.models[0u64].handles[cfg.block_count * 7u64 + 3u64] - 1u64].q, st.models[0u64].gate, st.models[0u64].up, cfg.embd, cfg.ffn, cfg.ffn, cfg.rms_eps)
+                    } else if kind == 39u32 {
+                        let _ = enc_matmul_quant(enc, st.pipelines, st.weights[st.models[0u64].handles[0u64] - 1u64], st.models[0u64].pf_normed, st.models[0u64].pf_q, 55u64, cfg.n_heads * cfg.head_dim, cfg.embd)
+                    } else if kind == 40u32 {
+                        let _ = enc_matmul_quant(enc, st.pipelines, st.weights[st.models[0u64].handles[1u64] - 1u64], st.models[0u64].pf_normed, st.models[0u64].pf_k, 55u64, cfg.n_kv_heads * cfg.head_dim, cfg.embd)
+                    } else if kind == 41u32 {
+                        let _ = enc_matmul_quant(enc, st.pipelines, st.weights[st.models[0u64].handles[2u64] - 1u64], st.models[0u64].pf_normed, st.models[0u64].pf_v, 55u64, cfg.n_kv_heads * cfg.head_dim, cfg.embd)
+                    } else if kind == 42u32 {
+                        let _ = enc_matmul_quant(enc, st.pipelines, st.weights[st.models[0u64].handles[3u64] - 1u64], st.models[0u64].pf_attn, st.models[0u64].pf_proj, 55u64, cfg.embd, cfg.n_heads * cfg.head_dim)
+                    } else if kind == 43u32 {
+                        let _ = enc_matmul_quant(enc, st.pipelines, st.weights[st.models[0u64].handles[4u64] - 1u64], st.models[0u64].pf_normed, st.models[0u64].pf_gate, 55u64, cfg.ffn, cfg.embd)
+                    } else if kind == 44u32 {
+                        let _ = enc_matmul_quant(enc, st.pipelines, st.weights[st.models[0u64].handles[5u64] - 1u64], st.models[0u64].pf_normed, st.models[0u64].pf_up, 55u64, cfg.ffn, cfg.embd)
+                    } else if kind == 45u32 {
+                        let _ = enc_matmul_quant(enc, st.pipelines, st.weights[st.models[0u64].handles[6u64] - 1u64], st.models[0u64].pf_gate, st.models[0u64].pf_proj, 55u64, cfg.embd, cfg.ffn)
+                    } else if kind == 46u32 {
+                        let _ = enc_attention_prefill(enc, st.pipelines[46], st.models[0u64].pf_q, st.models[0u64].kv_k, st.models[0u64].kv_v, st.models[0u64].pf_attn, 55u64, cfg.n_heads, cfg.n_kv_heads, cfg.head_dim, 0u64, 0u64, cfg.capacity)
+                    } else if kind == 47u32 {
+                        let _ = enc_norm(enc, st.pipelines[18], st.models[0u64].pf_hidden, st.weights[st.models[0u64].handles[cfg.block_count * 7u64] - 1u64].q, st.models[0u64].eps_b, st.models[0u64].pf_normed, st.models[0u64].eps_b, 55u64, cfg.embd, false)
+                    } else if kind == 48u32 {
+                        let _ = enc_rope_pos(enc, st.pipelines[44], st.models[0u64].pf_q, st.models[0u64].cos, st.models[0u64].sin, 55u64, cfg.n_heads, cfg.head_dim, 0u64)
+                    } else if kind == 49u32 {
+                        let _ = enc_copy_kv_batch(enc, st.pipelines[45], st.models[0u64].pf_k, st.models[0u64].pf_v, st.models[0u64].kv_k, st.models[0u64].kv_v, cfg.n_kv_heads * cfg.head_dim, 0u64, 0u64, 55u64, cfg.capacity, cfg.head_dim)
+                    } else if kind == 50u32 {
+                        let _ = enc_swiglu(enc, st.pipelines[8], st.models[0u64].pf_gate, st.models[0u64].pf_up, 55u64 * cfg.ffn)
+                    } else if kind == 51u32 {
+                        let _ = enc_add_residual(enc, st.pipelines[24], st.models[0u64].pf_hidden, st.models[0u64].pf_proj, 55u64 * cfg.embd)
+                    } else if kind == 52u32 {
+                        let _ = enc_gemv_q4k_pair_norm8(enc, st.pipelines[60], st.weights[st.models[0u64].handles[0u64] - 1u64].q, st.weights[st.models[0u64].handles[1u64] - 1u64].q, st.models[0u64].hidden, st.weights[st.models[0u64].handles[cfg.block_count * 7u64] - 1u64].q, st.models[0u64].q, st.models[0u64].k, cfg.embd, cfg.n_heads * cfg.head_dim, cfg.n_kv_heads * cfg.head_dim, cfg.rms_eps)
+                    } else if kind == 53u32 {
+                        let _ = enc_gemv_q4k_pair_norm16(enc, st.pipelines[62], st.weights[st.models[0u64].handles[0u64] - 1u64].q, st.weights[st.models[0u64].handles[1u64] - 1u64].q, st.models[0u64].hidden, st.weights[st.models[0u64].handles[cfg.block_count * 7u64] - 1u64].q, st.models[0u64].q, st.models[0u64].k, cfg.embd, cfg.n_heads * cfg.head_dim, cfg.n_kv_heads * cfg.head_dim, cfg.rms_eps)
+                    } else if kind == 54u32 {
+                        let _ = enc_gemv_pipe(enc, st.pipelines[69], st.weights[st.models[0u64].handles[cfg.block_count * 11u64 + 1u64] - 1u64], st.models[0u64].normed, st.models[0u64].xsum, st.models[0u64].logits, false, 128u64, 32u64)
+                    } else if kind == 55u32 {
+                        let _ = enc_gemv_pipe(enc, st.pipelines[70], st.weights[st.models[0u64].handles[cfg.block_count * 11u64 + 1u64] - 1u64], st.models[0u64].normed, st.models[0u64].xsum, st.models[0u64].logits, false, 128u64, 64u64)
+                    } else if kind == 58u32 {
+                        let _ = enc_gemv_q4k_pair_norm16_swiglu(enc, st.pipelines[72], st.weights[st.models[0u64].handles[4u64] - 1u64].q, st.weights[st.models[0u64].handles[5u64] - 1u64].q, st.models[0u64].hidden, st.weights[st.models[0u64].handles[cfg.block_count * 7u64 + 3u64] - 1u64].q, st.models[0u64].gate, st.models[0u64].xsum, cfg.embd, cfg.ffn, cfg.rms_eps)
                     }
                 }
                 enc.end()?

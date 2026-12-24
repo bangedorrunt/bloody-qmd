@@ -35,7 +35,7 @@ pub fn classify_path(stored: str, resolved: str, home: Option<str>) -> PathForm 
     }
     match home {
         .Some(h) => {
-            if resolved.starts_with(h) {
+            if path_has_prefix(resolved, h) {
                 .AbsoluteInHome
             } else {
                 .AbsoluteOutsideHome
@@ -43,6 +43,21 @@ pub fn classify_path(stored: str, resolved: str, home: Option<str>) -> PathForm 
         },
         .None => .AbsoluteInHome,
     }
+}
+
+priv fn path_has_prefix(path: str, prefix: str) -> bool {
+    let end: u64 = prefix.len()
+    while end > 1u64 && prefix.byte(end - 1u64) == 0x2fu8 {
+        end -= 1u64
+    }
+    let p: str = prefix[0..end].clone()
+    if path == p {
+        return true
+    }
+    if p == "/" {
+        return path.starts_with("/")
+    }
+    path.starts_with(p) && path.len() > p.len() && path.byte(p.len()) == 0x2fu8
 }
 
 /// Build the diagnostic checks for a single collection.

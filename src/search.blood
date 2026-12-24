@@ -46,14 +46,11 @@ pub fn Query.expand_simple(query: str) -> Vec<Query> {
 /// Expected format (one per line): `lex:`, `vec:`, `hyde:`.
 /// Falls back to `expand_simple` if no valid lines found.
 pub fn Query.from_llm_output(output: str, original_query: str) -> Vec<Query> {
-    let query_lower: str = std.text.ascii_lower_str(original_query)
+    let query_lower: str = std.text.lower(original_query)
     let queries: Vec<Query> = []
     for raw in output.lines() {
-        let line: str = raw.trim()
+        let line: str = unicode_trim(raw)
         if line.is_empty() {
-            continue
-        }
-        if !line.contains(":") {
             continue
         }
         let colon: u64 = line.find(":") ?? 0u64
@@ -67,12 +64,12 @@ pub fn Query.from_llm_output(output: str, original_query: str) -> Vec<Query> {
         } else {
             continue
         }
-        let rest: view str = line[colon + 1u64..]
-        let text: str = rest.trim().clone()
-        if text.is_empty() {
+        if line.len() <= colon + 1u64 {
             continue
         }
-        let text_lower: str = std.text.ascii_lower_str(text)
+        let rest: view str = line[colon + 1u64..]
+        let text: str = unicode_trim(rest)
+        let text_lower: str = std.text.lower(text)
         let tokens: Vec<str> = split_whitespace(query_lower)
         let has_overlap: bool = for tok in tokens {
             if tok.len() >= 3u64 && text_lower.contains(tok) {
@@ -109,24 +106,18 @@ pub fn serialize_queries(queries: Vec<Query>) -> str {
 pub fn sanitize_fts5_term(term: str) -> str {
     let out: str = ""
     for c in term.chars() {
-        let keep: bool = (c >= 0x30u32 && c <= 0x39u32)
-            || (c >= 0x41u32 && c <= 0x5au32)
-            || (c >= 0x61u32 && c <= 0x7au32)
-            || c >= 0x80u32
-            || c == 0x27u32
-        if keep {
-            let lower: u32 = if c >= 0x41u32 && c <= 0x5au32 { c + 32u32 } else { c }
-            out.push(std.text.from_scalar(lower))
+        if std.text.is_alphanumeric(c) || c == 0x27u32 {
+            out.push(std.text.from_scalar(c))
         }
     }
-    out
+    std.text.lower(out)
 }
 
 /// Build an FTS5 query from user-facing search syntax.
 pub fn build_fts5_query(query: str) -> Option<str> {
     let positive: Vec<str> = []
     let negative: Vec<str> = []
-    let s: str = query.trim()
+    let s: str = unicode_trim(query)
     let i: u64 = 0
     while i < s.len() {
         while i < s.len() && is_ascii_ws(s.byte(i)) {
@@ -357,7 +348,7 @@ pub fn extract_snippet(body: str, query: str, max_chars: u64, chunk_pos: Option<
     if body.len() <= max_chars {
         return Snippet { text: body.clone(), line: 1u64 }
     }
-    let body_lower: str = std.text.ascii_lower_str(body)
+    let body_lower: str = std.text.lower(body)
     let start_pos: u64 = match chunk_pos {
         .Some(char_pos) => {
             let byte_pos: u64 = byte_offset_of_char(body, char_pos)
@@ -369,7 +360,7 @@ pub fn extract_snippet(body: str, query: str, max_chars: u64, chunk_pos: Option<
             let found: Option<u64> = .None
             for tok in split_whitespace(query) {
                 if tok.len() >= 3u64 {
-                    let lower: str = std.text.ascii_lower_str(tok)
+                    let lower: str = std.text.lower(tok)
                     if body_lower.contains(lower) {
                         let p: u64 = body_lower.find(lower) ?? 0u64
                         found = .Some(p)
@@ -403,18 +394,18 @@ pub fn extract_snippet(body: str, query: str, max_chars: u64, chunk_pos: Option<
 
 /// Validate a lexical (BM25) query string.
 pub fn validate_lex_query(query: str) -> Option<str> {
-    let trimmed: str = query.trim()
+    let trimmed: str = unicode_trim(query)
     if trimmed.is_empty() {
         return .Some("query is empty")
     }
     let meaningful: u64 = 0
     let has_non_ascii: bool = false
     for c in trimmed.chars() {
-        if c >= 0x80u32 {
-            has_non_ascii = true
-        }
         if !is_ascii_punct(c) && !is_unicode_ws(c) {
             meaningful += 1u64
+            if c >= 0x80u32 {
+                has_non_ascii = true
+            }
         }
     }
     if meaningful == 0u64 {
@@ -428,18 +419,18 @@ pub fn validate_lex_query(query: str) -> Option<str> {
 
 /// Validate a semantic (vector) query string.
 pub fn validate_vec_query(query: str) -> Option<str> {
-    let trimmed: str = query.trim()
+    let trimmed: str = unicode_trim(query)
     if trimmed.is_empty() {
         return .Some("query is empty")
     }
     let meaningful: u64 = 0
     let has_non_ascii: bool = false
     for c in trimmed.chars() {
-        if c >= 0x80u32 {
-            has_non_ascii = true
-        }
         if !is_ascii_punct(c) && !is_unicode_ws(c) {
             meaningful += 1u64
+            if c >= 0x80u32 {
+                has_non_ascii = true
+            }
         }
     }
     if !has_non_ascii && meaningful < 2u64 {
@@ -466,20 +457,41 @@ pub fn add_line_numbers(text: str, start_line: u64) -> str {
 pub fn split_whitespace(s: str) -> Vec<str> {
     let out: Vec<str> = []
     let start: u64 = 0
-    let i: u64 = 0
-    while i <= s.len() {
-        let at_end: bool = i == s.len()
-        let ws: bool = !at_end && is_ascii_ws(s.byte(i))
-        if at_end || ws {
-            if i > start {
-                let part: view str = s[start..i]
-                out.push(part.to_owned())
+    let in_tok: bool = false
+    for (off, c) in s.char_indices() {
+        if is_unicode_ws(c) {
+            if in_tok {
+                out.push(s[start..off].clone())
+                in_tok = false
             }
-            start = i + 1u64
+        } else if !in_tok {
+            start = off
+            in_tok = true
         }
-        i += 1u64
+    }
+    if in_tok {
+        out.push(s[start..s.len()].clone())
     }
     out
+}
+
+pub fn unicode_trim(s: str) -> str {
+    let start: u64 = 0
+    let end: u64 = 0
+    let seen: bool = false
+    for (off, c) in s.char_indices() {
+        if !is_unicode_ws(c) {
+            if !seen {
+                start = off
+                seen = true
+            }
+            end = off + std.text.from_scalar(c).len()
+        }
+    }
+    if !seen {
+        return ""
+    }
+    s[start..end].clone()
 }
 
 pub fn split_char(s: str, sep: u8) -> Vec<str> {

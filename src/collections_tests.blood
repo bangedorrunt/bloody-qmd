@@ -106,6 +106,119 @@ test "collections: YAML round-trip preserves config" {
     assert cctx.lookup("/docs/api") == .Some("API docs")
 }
 
+test "collections: YAML emitter escapes newlines, CR and control chars" {
+    let samples: Vec<str> = [
+        "line one\nline two",
+        "line one\nline two\n",
+        "line one\n\nline two",
+        "\n",
+        "\n\n",
+        "\na",
+        "a\n",
+        "a\n\n",
+        "a \nb",
+        "a\n b",
+        " leading\nnext",
+        "tab\there",
+        "ctrl\u{1}char",
+        "del\u{7f}char",
+        "bell\u{7}char",
+        "esc\u{1b}char",
+        "cr\rhere",
+        "crlf\r\nhere",
+        "newline+quotes\n\"q\" 's'",
+        "back\\slash",
+        "quote\"and'single",
+        "unicode café 🚀",
+        "nbsp\u{a0}here",
+        "nel\u{85}here",
+        "ls\u{2028}here",
+        "ps\u{2029}here",
+        "bom\u{feff}here",
+        "true",
+        "false",
+        "null",
+        "~",
+        "123",
+        "-0.5",
+        "0x1f",
+        "007",
+        "1e5",
+        ".inf",
+        ".nan",
+        "yes",
+        "on",
+        "---",
+        "...",
+        "- dash",
+        "#hash",
+        "a: b",
+        "a #b",
+        "",
+        "plain text",
+    ]
+    for sample in samples {
+        let ctx: Map<str, str> = Map.new<str, str>()
+        ctx.insert("/docs", sample.clone())
+        let colls: Map<str, qmd.collections.Collection> = Map.new<str, qmd.collections.Collection>()
+        colls.insert("notes", qmd.collections.Collection {
+            path: "~/notes",
+            pattern: "**/*.md",
+            context: .Some(ctx),
+        })
+        let cfg = qmd.collections.Config {
+            global_context: .Some(sample.clone()),
+            collections: colls,
+        }
+        let text = qmd.collections.config_to_yaml(cfg)
+        let parsed = qmd.collections.parse_config_yaml(text)?
+        assert parsed.global_context == .Some(sample.clone())
+        let coll = parsed.collections.lookup("notes") ?? qmd.collections.Collection { path: "", pattern: "" }
+        let cctx = coll.context ?? Map.new<str, str>()
+        assert cctx.lookup("/docs") == .Some(sample.clone())
+    }
+    let ctx: Map<str, str> = Map.new<str, str>()
+    ctx.insert("/docs", "line one\nline two")
+    let colls: Map<str, qmd.collections.Collection> = Map.new<str, qmd.collections.Collection>()
+    colls.insert("notes", qmd.collections.Collection {
+        path: "~/notes",
+        pattern: "**/*.md",
+        context: .Some(ctx),
+    })
+    let text = qmd.collections.config_to_yaml(qmd.collections.Config { collections: colls })
+    assert text.contains("      /docs: |-\n        line one\n        line two\n")
+    assert qmd.collections.yaml_scalar("tab\there", 0u64, false) == "\"tab\\there\""
+    assert qmd.collections.yaml_scalar("ctrl\u{1}char", 0u64, false) == "\"ctrl\\x01char\""
+    assert qmd.collections.yaml_scalar("del\u{7f}char", 0u64, false) == "\"del\\x7Fchar\""
+    assert qmd.collections.yaml_scalar("bell\u{7}char", 0u64, false) == "\"bell\\achar\""
+    assert qmd.collections.yaml_scalar("esc\u{1b}char", 0u64, false) == "\"esc\\echar\""
+    assert qmd.collections.yaml_scalar("nel\u{85}here", 0u64, false) == "\"nel\\Nhere\""
+    assert qmd.collections.yaml_scalar("bom\u{feff}here", 0u64, false) == "\"bom\\uFEFFhere\""
+    assert qmd.collections.yaml_scalar("line one\nline two\n", 0u64, false) == "|\n  line one\n  line two"
+    assert qmd.collections.yaml_scalar("a\n\nb", 0u64, false) == "|-\n  a\n\n  b"
+    assert qmd.collections.yaml_scalar("\n", 0u64, false) == "|2+\n"
+    assert qmd.collections.yaml_scalar("\na", 0u64, false) == "|2-\n\n  a"
+    assert qmd.collections.yaml_scalar(" leading\nnext", 0u64, false) == "|2-\n   leading\n  next"
+    assert qmd.collections.yaml_scalar("a \nb", 0u64, false) == "\"a \\nb\""
+    assert qmd.collections.yaml_scalar("0x1f", 0u64, false) == "'0x1f'"
+    assert qmd.collections.yaml_scalar("007", 0u64, false) == "'007'"
+    assert qmd.collections.yaml_scalar("1e5", 0u64, false) == "'1e5'"
+    assert qmd.collections.yaml_scalar(".inf", 0u64, false) == "'.inf'"
+    assert qmd.collections.yaml_scalar(".nan", 0u64, false) == "'.nan'"
+    assert qmd.collections.yaml_scalar("---", 0u64, false) == "'---'"
+    assert qmd.collections.yaml_scalar("- dash", 0u64, false) == "'- dash'"
+    assert qmd.collections.yaml_scalar("#hash", 0u64, false) == "'#hash'"
+    assert qmd.collections.yaml_scalar("a: b", 0u64, false) == "'a: b'"
+    assert qmd.collections.yaml_scalar("a #b", 0u64, false) == "'a #b'"
+    assert qmd.collections.yaml_scalar("quote\"and'single", 0u64, false) == "quote\"and'single"
+    assert qmd.collections.yaml_scalar("back\\slash", 0u64, false) == "back\\slash"
+    assert qmd.collections.yaml_scalar("", 0u64, false) == "''"
+    assert qmd.collections.yaml_scalar("cr\rhere", 0u64, false) == "\"cr\\rhere\""
+    assert qmd.collections.yaml_scalar("true", 0u64, false) == "'true'"
+    assert qmd.collections.yaml_scalar("yes", 0u64, false) == "yes"
+    assert qmd.collections.yaml_scalar("a\nb", 0u64, true) == "\"a\\nb\""
+}
+
 test "collections: parse_config_yaml reads a hand-written config" {
     let text = "global_context: \"Shared notes\"\ncollections:\n  notes:\n    path: ~/notes\n    pattern: '**/*.md'\n    context:\n      /docs: Docs root\n    update: git pull\n"
     let cfg = qmd.collections.parse_config_yaml(text)?

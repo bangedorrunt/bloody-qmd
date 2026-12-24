@@ -100,3 +100,50 @@ test "sampler: empty logits return 0" {
     let rng: qmd.sampler.Mt19937 = qmd.sampler.mt19937_new(1u32)
     assert qmd.sampler.sample_token(empty, qmd.sampler.SamplerConfig.default(), mut rng) == 0u64
 }
+
+test "sampler: parallel top-k matches sequential on random and tied logits" {
+    provide { std.tasks.Tasks.Deterministic } {
+        let logits: Vec<f32> = []
+        for i in 0..4096u64 {
+            let h: u64 = (i * 2654435761u64 + 12345u64) % 65536u64
+            let u: f32 = h.to_f32() / 65536.0f32
+            logits.push(u * 8.0f32 - 4.0f32)
+        }
+        let tied: Vec<f32> = []
+        for i in 0..1000u64 {
+            tied.push((i % 7u64).to_f32() * 0.5f32)
+        }
+        let small: Vec<f32> = [0.2f32, 0.9f32, 0.9f32, 0.1f32, 0.4f32]
+        let cfgs: [qmd.sampler.SamplerConfig; 5] = [
+            qmd.sampler.SamplerConfig.default(),
+            qmd.sampler.SamplerConfig { temp: 0.7f32, top_k: 1u64, top_p: 0.9f32, seed: 42u64, greedy: false },
+            qmd.sampler.SamplerConfig { temp: 1.3f32, top_k: 100u64, top_p: 0.95f32, seed: 7u64, greedy: false },
+            qmd.sampler.SamplerConfig { temp: 0.5f32, top_k: 40u64, top_p: 1.0f32, seed: 99u64, greedy: false },
+            qmd.sampler.SamplerConfig.greedy(),
+        ]
+        for ci in 0..5u64 {
+            let cfg: qmd.sampler.SamplerConfig = cfgs[ci]
+            let r1: qmd.sampler.Mt19937 = qmd.sampler.mt19937_new(42u32)
+            let r2: qmd.sampler.Mt19937 = qmd.sampler.mt19937_new(42u32)
+            for _ in 0..16u64 {
+                let a: u64 = qmd.sampler.sample_token(logits, cfg, mut r1)
+                let b: u64 = qmd.sampler.sample_token_par(logits, cfg, mut r2)
+                assert a == b
+            }
+            let r3: qmd.sampler.Mt19937 = qmd.sampler.mt19937_new(42u32)
+            let r4: qmd.sampler.Mt19937 = qmd.sampler.mt19937_new(42u32)
+            for _ in 0..16u64 {
+                let a: u64 = qmd.sampler.sample_token(tied, cfg, mut r3)
+                let b: u64 = qmd.sampler.sample_token_par(tied, cfg, mut r4)
+                assert a == b
+            }
+            let r5: qmd.sampler.Mt19937 = qmd.sampler.mt19937_new(42u32)
+            let r6: qmd.sampler.Mt19937 = qmd.sampler.mt19937_new(42u32)
+            for _ in 0..16u64 {
+                let a: u64 = qmd.sampler.sample_token(small, cfg, mut r5)
+                let b: u64 = qmd.sampler.sample_token_par(small, cfg, mut r6)
+                assert a == b
+            }
+        }
+    }
+}

@@ -173,6 +173,16 @@ int32_t bm_encoder_memory_barrier(uint64_t encoder, uint32_t scope);
 int32_t bm_encoder_set_buffer(uint64_t encoder, uint64_t index, uint64_t buffer, uint64_t offset);
 // Consecutive slots; pairs is [buffer0, byte_offset0, ...], count in uint64_t words.
 int32_t bm_encoder_set_buffers(uint64_t encoder, uint64_t first, const uint64_t *pairs, size_t count);
+int32_t bm_encoder_dispatch_bound(
+    uint64_t encoder,
+    uint64_t pipeline,
+    const uint64_t *triples,
+    size_t triples_len,
+    uint64_t u32_index,
+    const uint32_t *u32s,
+    size_t u32s_len,
+    uint64_t gx, uint64_t gy, uint64_t gz,
+    uint64_t tx, uint64_t ty, uint64_t tz);
 int32_t bm_encoder_set_bytes(uint64_t encoder, uint64_t index, const uint8_t *src, size_t len);
 int32_t bm_encoder_set_u32s(uint64_t encoder, uint64_t index, const uint32_t *src, size_t count);
 int32_t bm_encoder_set_u64s(uint64_t encoder, uint64_t index, const uint64_t *src, size_t count);

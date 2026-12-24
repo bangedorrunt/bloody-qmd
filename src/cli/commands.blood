@@ -217,7 +217,14 @@ pub fn cmd_add(
     if !qmd.collections.is_valid_name(collection) {
         fail qmd.error.Error.Context("invalid collection name '${collection}' (use letters, digits, - or _)")
     }
-    let stored_path: str = qmd.collections.tilde_path(abs, qmd.config.home_dir())
+    let home_canon: Option<str> = match qmd.config.home_dir() {
+        .Some(h) => match try { std.sys.Fs.resolve(h.clone())? } {
+            .Ok(r) => .Some(r),
+            .Err(_) => .Some(h),
+        },
+        .None => .None,
+    }
+    let stored_path: str = qmd.collections.tilde_path(abs, home_canon)
     let cfg: qmd.collections.ConfigManager = qmd.store.Store.config(store)
     cfg.add(collection, stored_path, mask)?
     qmd.store.Store.reload_config(mut store)?
