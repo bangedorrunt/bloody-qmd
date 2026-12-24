@@ -221,6 +221,28 @@ pub fn matmul_quant_rows(
     if w_bytes.len() < out_dim * row_bytes {
         return false
     }
+    if ggml_type == qmd.dequant.GGML_TYPE_Q8_0 {
+        let n_blocks: u64 = in_dim / 32u64
+        let xq_quants: Vec<i8> = Vec.with_capacity(batch * in_dim)
+        let xq_scales: Vec<f32> = Vec.with_capacity(batch * n_blocks)
+        for t in 0..batch {
+            let xb: [f32] = x[t * in_dim..t * in_dim + in_dim]
+            let q: qmd.dequant.Q8Vec = qmd.dequant.quantize_q8_0(xb, in_dim)
+            for i in 0..q.quants.len() { xq_quants.push(q.quants[i]) }
+            for i in 0..q.scales.len() { xq_scales.push(q.scales[i]) }
+        }
+        let qslice: [i8] = xq_quants.view_of()
+        let sslice: [f32] = xq_scales.view_of()
+        for r in 0..out_dim {
+            let row: [u8] = w_bytes[r * row_bytes..r * row_bytes + row_bytes]
+            for t in 0..batch {
+                let qb: [i8] = qslice[t * in_dim..t * in_dim + in_dim]
+                let sb: [f32] = sslice[t * n_blocks..t * n_blocks + n_blocks]
+                out[t * out_dim + r] = qmd.dequant.dot_q8_0_q8_0(row, qb, sb, in_dim)
+            }
+        }
+        return true
+    }
     let scratch: Vec<f32> = zeros_f32(in_dim)
     let ss: [f32] = scratch.slice_mut(0u64, in_dim)
     for r in 0..out_dim {
@@ -265,26 +287,53 @@ pub fn matmul_quant_rows_par(
     }
     let tmp: Vec<f32> = zeros_f32(out_dim * batch)
     let chunk_rows: u64 = 16u64
-    std.tasks.par_for_chunks_mut(mut tmp[0..out_dim * batch], chunk_rows * batch, |chunk_idx, mut rows| {
-        let r0: u64 = chunk_idx * chunk_rows
-        let nr: u64 = rows.len() / batch
-        let scratch: Vec<f32> = zeros_f32(in_dim)
-        let ss: [f32] = scratch.slice_mut(0u64, in_dim)
-        for i in 0..nr {
-            let r: u64 = r0 + i
-            let row: [u8] = w_bytes[r * row_bytes..r * row_bytes + row_bytes]
-            if qmd.dequant.dequant_row(ggml_type, row, in_dim, mut ss) {
+    if ggml_type == qmd.dequant.GGML_TYPE_Q8_0 {
+        let n_blocks: u64 = in_dim / 32u64
+        let xq_quants: Vec<i8> = Vec.with_capacity(batch * in_dim)
+        let xq_scales: Vec<f32> = Vec.with_capacity(batch * n_blocks)
+        for t in 0..batch {
+            let xb: [f32] = x[t * in_dim..t * in_dim + in_dim]
+            let q: qmd.dequant.Q8Vec = qmd.dequant.quantize_q8_0(xb, in_dim)
+            for i in 0..q.quants.len() { xq_quants.push(q.quants[i]) }
+            for i in 0..q.scales.len() { xq_scales.push(q.scales[i]) }
+        }
+        let qslice: [i8] = xq_quants.view_of()
+        let sslice: [f32] = xq_scales.view_of()
+        std.tasks.par_for_chunks_mut(mut tmp[0..out_dim * batch], chunk_rows * batch, |chunk_idx, mut rows| {
+            let r0: u64 = chunk_idx * chunk_rows
+            let nr: u64 = rows.len() / batch
+            for i in 0..nr {
+                let r: u64 = r0 + i
+                let row: [u8] = w_bytes[r * row_bytes..r * row_bytes + row_bytes]
                 for t in 0..batch {
-                    let xb: [f32] = x[t * in_dim..t * in_dim + in_dim]
-                    rows[i * batch + t] = qmd.compute.dot_f32(ss, xb)
-                }
-            } else {
-                for t in 0..batch {
-                    rows[i * batch + t] = 0.0f32
+                    let qb: [i8] = qslice[t * in_dim..t * in_dim + in_dim]
+                    let sb: [f32] = sslice[t * n_blocks..t * n_blocks + n_blocks]
+                    rows[i * batch + t] = qmd.dequant.dot_q8_0_q8_0(row, qb, sb, in_dim)
                 }
             }
-        }
-    })
+        })
+    } else {
+        std.tasks.par_for_chunks_mut(mut tmp[0..out_dim * batch], chunk_rows * batch, |chunk_idx, mut rows| {
+            let r0: u64 = chunk_idx * chunk_rows
+            let nr: u64 = rows.len() / batch
+            let scratch: Vec<f32> = zeros_f32(in_dim)
+            let ss: [f32] = scratch.slice_mut(0u64, in_dim)
+            for i in 0..nr {
+                let r: u64 = r0 + i
+                let row: [u8] = w_bytes[r * row_bytes..r * row_bytes + row_bytes]
+                if qmd.dequant.dequant_row(ggml_type, row, in_dim, mut ss) {
+                    for t in 0..batch {
+                        let xb: [f32] = x[t * in_dim..t * in_dim + in_dim]
+                        rows[i * batch + t] = qmd.compute.dot_f32(ss, xb)
+                    }
+                } else {
+                    for t in 0..batch {
+                        rows[i * batch + t] = 0.0f32
+                    }
+                }
+            }
+        })
+    }
     for r in 0..out_dim {
         for t in 0..batch {
             out[t * out_dim + r] = tmp[r * batch + t]

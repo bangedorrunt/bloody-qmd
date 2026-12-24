@@ -465,3 +465,65 @@ pub fn dequant_row(ggml_type: u32, bytes: [u8], n_elems: u64, mut out: [f32]) ->
         },
     }
 }
+
+/// Quantized activation vector in Q8_0 layout: 32 `i8` quants per block plus
+/// one f32 scale per block. Quantize once, then dot against every weight row.
+pub struct Q8Vec {
+    pub quants: Vec<i8>
+    pub scales: Vec<f32>
+}
+
+/// Quantize `x` to Q8_0 blocks (symmetric, max-abs scale).
+pub fn quantize_q8_0(x: [f32], n_elems: u64) -> Q8Vec {
+    let n_blocks: u64 = n_elems / 32u64
+    let quants: Vec<i8> = Vec.with_capacity(n_elems)
+    let scales: Vec<f32> = Vec.with_capacity(n_blocks)
+    if n_elems % 32u64 != 0u64 || x.len() < n_elems {
+        return Q8Vec { quants, scales }
+    }
+    for b in 0..n_blocks {
+        let base: u64 = b * 32u64
+        let max_abs: f32 = 0.0f32
+        for j in 0..32u64 {
+            let v: f32 = std.f32.abs(x[base + j])
+            if v > max_abs { max_abs = v }
+        }
+        let scale_raw: f32 = if max_abs == 0.0f32 { 0.0f32 } else { max_abs / 127.0f32 }
+        let scale: f32 = std.f32.to_f16(scale_raw).to_f32()
+        let inv: f32 = if scale_raw == 0.0f32 { 0.0f32 } else { 1.0f32 / scale_raw }
+        scales.push(scale)
+        for j in 0..32u64 {
+            let q: f32 = std.f32.round_ties_even(x[base + j] * inv)
+            let qi: i32 = if q > 127.0f32 { 127i32 } else if q < -127.0f32 { -127i32 } else { q.to_i32() }
+            quants.push(qi.to_i8())
+        }
+    }
+    Q8Vec { quants, scales }
+}
+
+/// Dot product of a Q8_0 weight row with a pre-quantized Q8_0 activation.
+pub fn dot_q8_0_q8_0(w_bytes: [u8], quants: [i8], scales: [f32], n_elems: u64) -> f32 {
+    if n_elems % 32u64 != 0u64 {
+        return 0.0f32
+    }
+    let n_blocks: u64 = n_elems / 32u64
+    if w_bytes.len() < n_blocks * 34u64 || quants.len() < n_elems || scales.len() < n_blocks {
+        return 0.0f32
+    }
+    let total: f32 = 0.0f32
+    for b in 0..n_blocks {
+        let at: u64 = b * 34u64
+        let d_w: f32 = f16_to_f32(read_u16_le(w_bytes, at))
+        let base: u64 = b * 32u64
+        let w0: simd<i8, 16> = std.simd.i8x16.load(w_bytes, at + 2u64)
+        let w1: simd<i8, 16> = std.simd.i8x16.load(w_bytes, at + 18u64)
+        let x0: simd<i8, 16> = std.simd.i8x16.load_slice(quants, base)
+        let x1: simd<i8, 16> = std.simd.i8x16.load_slice(quants, base + 16u64)
+        let acc: simd<i32, 4> = std.simd.i32x4.splat(0)
+        let acc1: simd<i32, 4> = std.simd.i8x16.sdot(acc, w0, x0)
+        let acc2: simd<i32, 4> = std.simd.i8x16.sdot(acc1, w1, x1)
+        let sum: i32 = std.simd.i32x4.reduce_add(acc2)
+        total += d_w * scales[b] * sum.to_f32()
+    }
+    total
+}
