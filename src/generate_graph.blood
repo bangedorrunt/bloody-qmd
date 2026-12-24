@@ -52,6 +52,13 @@ pub struct Qwen3LayerSpans {
     pub ffn_gate: qmd.embed_graph.TensorSpan
     pub ffn_up: qmd.embed_graph.TensorSpan
     pub ffn_down: qmd.embed_graph.TensorSpan
+    pub attn_q_fast: qmd.quant.FastWeight
+    pub attn_k_fast: qmd.quant.FastWeight
+    pub attn_v_fast: qmd.quant.FastWeight
+    pub attn_output_fast: qmd.quant.FastWeight
+    pub ffn_gate_fast: qmd.quant.FastWeight
+    pub ffn_up_fast: qmd.quant.FastWeight
+    pub ffn_down_fast: qmd.quant.FastWeight
 }
 
 /// Loaded Qwen3 model: GGUF file, tokenizer, config, and tensor spans.
@@ -64,6 +71,7 @@ pub struct Qwen3Model {
     pub token_embd: qmd.embed_graph.TensorSpan
     pub output_norm: Vec<f32>
     pub output: Option<qmd.embed_graph.TensorSpan>
+    pub output_fast: Option<qmd.quant.FastWeight>
     pub layers: Vec<Qwen3LayerSpans>
 }
 
@@ -151,6 +159,11 @@ pub fn resolve_n_ctx(context_length: u64, override: Option<str>) -> u64 {
     }
 }
 
+priv fn prepare_span(all: [u8], span: qmd.embed_graph.TensorSpan, in_dim: u64, out_dim: u64) -> qmd.quant.FastWeight {
+    let bytes: [u8] = all[span.offset..span.offset + span.len]
+    qmd.quant.prepare_weight(span.ggml_type, bytes, in_dim, out_dim)
+}
+
 /// Load a Qwen3 GGUF model from `path`.
 pub fn load_qwen3_with(path: str) -> Qwen3Model needs { std.sys.Fs } fails { qmd.error.Error } {
     let file: qmd.gguf_loader.ModelFile = qmd.gguf_loader.load_with(path)?
@@ -198,18 +211,32 @@ pub fn load_qwen3_with(path: str) -> Qwen3Model needs { std.sys.Fs } fails { qmd
         let attn_q_norm_span: qmd.embed_graph.TensorSpan = require_span(file.header, "${p}attn_q_norm.weight")?
         let attn_k_norm_span: qmd.embed_graph.TensorSpan = require_span(file.header, "${p}attn_k_norm.weight")?
         let ffn_norm_span: qmd.embed_graph.TensorSpan = require_span(file.header, "${p}ffn_norm.weight")?
+        let aq_span: qmd.embed_graph.TensorSpan = require_span(file.header, "${p}attn_q.weight")?
+        let ak_span: qmd.embed_graph.TensorSpan = require_span(file.header, "${p}attn_k.weight")?
+        let av_span: qmd.embed_graph.TensorSpan = require_span(file.header, "${p}attn_v.weight")?
+        let ao_span: qmd.embed_graph.TensorSpan = require_span(file.header, "${p}attn_output.weight")?
+        let fg_span: qmd.embed_graph.TensorSpan = require_span(file.header, "${p}ffn_gate.weight")?
+        let fu_span: qmd.embed_graph.TensorSpan = require_span(file.header, "${p}ffn_up.weight")?
+        let fd_span: qmd.embed_graph.TensorSpan = require_span(file.header, "${p}ffn_down.weight")?
         layers.push(Qwen3LayerSpans {
             attn_norm: load_f32_tensor(all, attn_norm_span, "${p}attn_norm.weight")?,
-            attn_q: require_span(file.header, "${p}attn_q.weight")?,
-            attn_k: require_span(file.header, "${p}attn_k.weight")?,
-            attn_v: require_span(file.header, "${p}attn_v.weight")?,
-            attn_output: require_span(file.header, "${p}attn_output.weight")?,
+            attn_q: aq_span,
+            attn_k: ak_span,
+            attn_v: av_span,
+            attn_output: ao_span,
             attn_q_norm: load_f32_tensor(all, attn_q_norm_span, "${p}attn_q_norm.weight")?,
             attn_k_norm: load_f32_tensor(all, attn_k_norm_span, "${p}attn_k_norm.weight")?,
             ffn_norm: load_f32_tensor(all, ffn_norm_span, "${p}ffn_norm.weight")?,
-            ffn_gate: require_span(file.header, "${p}ffn_gate.weight")?,
-            ffn_up: require_span(file.header, "${p}ffn_up.weight")?,
-            ffn_down: require_span(file.header, "${p}ffn_down.weight")?,
+            ffn_gate: fg_span,
+            ffn_up: fu_span,
+            ffn_down: fd_span,
+            attn_q_fast: prepare_span(all, aq_span, embd, cfg.n_heads * cfg.head_dim),
+            attn_k_fast: prepare_span(all, ak_span, embd, cfg.n_kv_heads * cfg.head_dim),
+            attn_v_fast: prepare_span(all, av_span, embd, cfg.n_kv_heads * cfg.head_dim),
+            attn_output_fast: prepare_span(all, ao_span, cfg.n_heads * cfg.head_dim, embd),
+            ffn_gate_fast: prepare_span(all, fg_span, embd, cfg.ffn),
+            ffn_up_fast: prepare_span(all, fu_span, embd, cfg.ffn),
+            ffn_down_fast: prepare_span(all, fd_span, cfg.ffn, embd),
         })
     }
     let max_tokens: u64 = default_n_ctx(cfg.context_length)
@@ -222,6 +249,10 @@ pub fn load_qwen3_with(path: str) -> Qwen3Model needs { std.sys.Fs } fails { qmd
         token_embd,
         output_norm: load_f32_tensor(all, output_norm_span, "output_norm.weight")?,
         output,
+        output_fast: match output {
+            .Some(os) => .Some(prepare_span(all, os, embd, vocab_size)),
+            .None => .None,
+        },
         layers,
     }
 }
@@ -415,6 +446,25 @@ priv fn matvec_impl(
     }
 }
 
+priv fn matvec_fast(
+    fast: qmd.quant.FastWeight,
+    ggml_type: u32,
+    w_bytes: [u8],
+    in_dim: u64,
+    out_dim: u64,
+    x: [f32],
+    mut out: [f32],
+    par: bool,
+) -> bool needs { std.tasks.Tasks } {
+    if fast.kind != 0u32 {
+        if par {
+            return qmd.quant.matmul_fast_par(fast, w_bytes, in_dim, out_dim, x, mut out, 1u64, true)
+        }
+        return qmd.quant.matmul_fast_seq(fast, w_bytes, in_dim, out_dim, x, mut out, 1u64, true)
+    }
+    matvec_impl(ggml_type, w_bytes, in_dim, out_dim, x, mut out, par)
+}
+
 /// Compute logits from the final hidden state: `output_norm` RMSNorm then
 /// `output.weight` (or `token_embd.weight` when absent).
 pub fn compute_logits_impl(
@@ -441,7 +491,10 @@ pub fn compute_logits_impl(
     }
     let all: [u8] = model.file.data.view_of()
     let w: [u8] = all[span.offset..span.offset + span.len]
-    matvec_impl(span.ggml_type, w, embd, vocab, normed, mut logits, par)
+    match model.output_fast {
+        .Some(of) => matvec_fast(of, span.ggml_type, w, embd, vocab, normed, mut logits, par),
+        .None => matvec_impl(span.ggml_type, w, embd, vocab, normed, mut logits, par),
+    }
 }
 
 /// Run one token at position `pos` through the graph, appending its K/V to
@@ -496,21 +549,21 @@ pub fn forward_token_hidden_impl(
         {
             let qd: [f32] = q.slice_mut(0u64, q_dim)
             let w: [u8] = all[layer.attn_q.offset..layer.attn_q.offset + layer.attn_q.len]
-            if !matvec_impl(layer.attn_q.ggml_type, w, embd, q_dim, normed, mut qd, par) {
+            if !matvec_fast(layer.attn_q_fast, layer.attn_q.ggml_type, w, embd, q_dim, normed, mut qd, par) {
                 return false
             }
         }
         {
             let kd: [f32] = k.slice_mut(0u64, kv_dim)
             let w: [u8] = all[layer.attn_k.offset..layer.attn_k.offset + layer.attn_k.len]
-            if !matvec_impl(layer.attn_k.ggml_type, w, embd, kv_dim, normed, mut kd, par) {
+            if !matvec_fast(layer.attn_k_fast, layer.attn_k.ggml_type, w, embd, kv_dim, normed, mut kd, par) {
                 return false
             }
         }
         {
             let vd: [f32] = v.slice_mut(0u64, kv_dim)
             let w: [u8] = all[layer.attn_v.offset..layer.attn_v.offset + layer.attn_v.len]
-            if !matvec_impl(layer.attn_v.ggml_type, w, embd, kv_dim, normed, mut vd, par) {
+            if !matvec_fast(layer.attn_v_fast, layer.attn_v.ggml_type, w, embd, kv_dim, normed, mut vd, par) {
                 return false
             }
         }
@@ -550,7 +603,7 @@ pub fn forward_token_hidden_impl(
         {
             let pd: [f32] = proj.slice_mut(0u64, embd)
             let w: [u8] = all[layer.attn_output.offset..layer.attn_output.offset + layer.attn_output.len]
-            if !matvec_impl(layer.attn_output.ggml_type, w, q_dim, embd, attn_out, mut pd, par) {
+            if !matvec_fast(layer.attn_output_fast, layer.attn_output.ggml_type, w, q_dim, embd, attn_out, mut pd, par) {
                 return false
             }
         }
@@ -566,14 +619,14 @@ pub fn forward_token_hidden_impl(
         {
             let gd: [f32] = gate.slice_mut(0u64, ffn)
             let w: [u8] = all[layer.ffn_gate.offset..layer.ffn_gate.offset + layer.ffn_gate.len]
-            if !matvec_impl(layer.ffn_gate.ggml_type, w, embd, ffn, normed, mut gd, par) {
+            if !matvec_fast(layer.ffn_gate_fast, layer.ffn_gate.ggml_type, w, embd, ffn, normed, mut gd, par) {
                 return false
             }
         }
         {
             let ud: [f32] = up.slice_mut(0u64, ffn)
             let w: [u8] = all[layer.ffn_up.offset..layer.ffn_up.offset + layer.ffn_up.len]
-            if !matvec_impl(layer.ffn_up.ggml_type, w, embd, ffn, normed, mut ud, par) {
+            if !matvec_fast(layer.ffn_up_fast, layer.ffn_up.ggml_type, w, embd, ffn, normed, mut ud, par) {
                 return false
             }
         }
@@ -583,7 +636,7 @@ pub fn forward_token_hidden_impl(
         {
             let fd: [f32] = ffn_out.slice_mut(0u64, embd)
             let w: [u8] = all[layer.ffn_down.offset..layer.ffn_down.offset + layer.ffn_down.len]
-            if !matvec_impl(layer.ffn_down.ggml_type, w, ffn, embd, gate, mut fd, par) {
+            if !matvec_fast(layer.ffn_down_fast, layer.ffn_down.ggml_type, w, ffn, embd, gate, mut fd, par) {
                 return false
             }
         }

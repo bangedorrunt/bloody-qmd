@@ -1,0 +1,1639 @@
+namespace qmd.quant
+
+// Fused quantized kernels for the GGUF inference graphs.
+//
+// Activations are quantized to Q8_0 (one f32 scale per 32-element block,
+// int8 values) and dotted against weights with NEON `sdot` (i8x16.sdot).
+// Q8_0 weight scales are pre-converted from f16 to f32 at model load.
+// Q4_K and Q6_K weights are unpacked once at model load into int8 values
+// plus per-group f32 scales (and mins for Q4_K), so the hot loop is a
+// straight sdot without per-block bit twiddling.
+
+/// Quantize one f32 vector to Q8_0 blocks. `qs` receives `n` int8 values,
+/// `ds` receives `n/32` scales, and `sums` receives the int32 sum of each
+/// block's int8 values (used by the Q4_K min term). Returns false when the
+/// length is not a multiple of 32 or the outputs are too short.
+pub fn quantize_q8_0(x: [f32], mut qs: [i8], mut ds: [f32], mut sums: [i32]) -> bool {
+    let n: u64 = x.len()
+    if n == 0u64 || n % 32u64 != 0u64 {
+        return false
+    }
+    let n_blocks: u64 = n / 32u64
+    if qs.len() < n || ds.len() < n_blocks || sums.len() < n_blocks {
+        return false
+    }
+    for b in 0..n_blocks {
+        let base: u64 = b * 32u64
+        let amax: f32 = block_amax(x, base)
+        let d: f32 = amax / 127.0f32
+        ds[b] = d
+        if d == 0.0f32 {
+            for j in 0..32u64 {
+                qs[base + j] = 0i8
+            }
+            sums[b] = 0i32
+            continue
+        }
+        let inv: f32 = 1.0f32 / d
+        let sum: i32 = 0i32
+        for j in 0..32u64 {
+            let v: f32 = std.f32.round(x[base + j] * inv)
+            let q: i32 = clamp_i32(v.to_i32(), -127i32, 127i32)
+            qs[base + j] = q.to_i8()
+            sum += q
+        }
+        sums[b] = sum
+    }
+    true
+}
+
+priv fn block_amax(x: [f32], base: u64) -> f32 {
+    let m0: simd<f32, 8> = std.simd.f32x8.splat(0.0f32)
+    let m1: simd<f32, 8> = std.simd.f32x8.splat(0.0f32)
+    let v0: simd<f32, 8> = std.simd.f32x8.load_slice(x, base)
+    let v1: simd<f32, 8> = std.simd.f32x8.load_slice(x, base + 8u64)
+    let v2: simd<f32, 8> = std.simd.f32x8.load_slice(x, base + 16u64)
+    let v3: simd<f32, 8> = std.simd.f32x8.load_slice(x, base + 24u64)
+    m0 = std.simd.f32x8.max(m0, std.simd.f32x8.abs(v0))
+    m1 = std.simd.f32x8.max(m1, std.simd.f32x8.abs(v1))
+    m0 = std.simd.f32x8.max(m0, std.simd.f32x8.abs(v2))
+    m1 = std.simd.f32x8.max(m1, std.simd.f32x8.abs(v3))
+    std.simd.f32x8.reduce_max(std.simd.f32x8.max(m0, m1))
+}
+
+priv fn clamp_i32(v: i32, lo: i32, hi: i32) -> i32 {
+    if v < lo { lo } else if v > hi { hi } else { v }
+}
+
+/// Pre-convert the f16 block scales of a packed Q8_0 matrix to f32.
+/// `out` receives `out_dim * n_blocks` scales in row-major order.
+pub fn unpack_q8_scales(w_bytes: [u8], out_dim: u64, n_blocks: u64, mut out: [f32]) -> bool {
+    let row_bytes: u64 = n_blocks * 34u64
+    if w_bytes.len() < out_dim * row_bytes || out.len() < out_dim * n_blocks {
+        return false
+    }
+    for r in 0..out_dim {
+        let row_at: u64 = r * row_bytes
+        let out_at: u64 = r * n_blocks
+        for b in 0..n_blocks {
+            out[out_at + b] = qmd.dequant.f16_to_f32(qmd.dequant.read_u16_le(w_bytes, row_at + b * 34u64))
+        }
+    }
+    true
+}
+
+/// Fused Q8_0 x Q8_0 dot: `w_row` is `n_blocks` packed 34-byte Q8_0 blocks,
+/// `scales` are the row's pre-converted f32 block scales, `xq`/`xd` are the
+/// quantized activation and its per-block scales.
+@inline(always)
+pub fn dot_q8_0_q8_0(w_row: [u8], scales: [f32], xq: [i8], xd: [f32], n_blocks: u64) -> f32 {
+    let zero: simd<i32, 4> = std.simd.i32x4.splat(0)
+    let a0: simd<f32, 4> = std.simd.f32x4.splat(0.0f32)
+    let a1: simd<f32, 4> = std.simd.f32x4.splat(0.0f32)
+    let a2: simd<f32, 4> = std.simd.f32x4.splat(0.0f32)
+    let a3: simd<f32, 4> = std.simd.f32x4.splat(0.0f32)
+    let b: u64 = 0u64
+    while b + 4u64 <= n_blocks {
+        let b0: u64 = b + 0u64
+        let wa0: simd<i8, 16> = std.simd.i8x16.load(w_row, b0 * 34u64 + 2u64)
+        let wb0: simd<i8, 16> = std.simd.i8x16.load(w_row, b0 * 34u64 + 18u64)
+        let xa0: simd<i8, 16> = std.simd.i8x16.load_slice(xq, b0 * 32u64)
+        let xb0: simd<i8, 16> = std.simd.i8x16.load_slice(xq, b0 * 32u64 + 16u64)
+        let s0: simd<i32, 4> = std.simd.i8x16.sdot(std.simd.i8x16.sdot(zero, wa0, xa0), wb0, xb0)
+        a0 = std.simd.f32x4.fma(std.simd.i32x4.to_f32(s0), std.simd.f32x4.splat(scales[b0] * xd[b0]), a0)
+        let b1: u64 = b + 1u64
+        let wa1: simd<i8, 16> = std.simd.i8x16.load(w_row, b1 * 34u64 + 2u64)
+        let wb1: simd<i8, 16> = std.simd.i8x16.load(w_row, b1 * 34u64 + 18u64)
+        let xa1: simd<i8, 16> = std.simd.i8x16.load_slice(xq, b1 * 32u64)
+        let xb1: simd<i8, 16> = std.simd.i8x16.load_slice(xq, b1 * 32u64 + 16u64)
+        let s1: simd<i32, 4> = std.simd.i8x16.sdot(std.simd.i8x16.sdot(zero, wa1, xa1), wb1, xb1)
+        a1 = std.simd.f32x4.fma(std.simd.i32x4.to_f32(s1), std.simd.f32x4.splat(scales[b1] * xd[b1]), a1)
+        let b2: u64 = b + 2u64
+        let wa2: simd<i8, 16> = std.simd.i8x16.load(w_row, b2 * 34u64 + 2u64)
+        let wb2: simd<i8, 16> = std.simd.i8x16.load(w_row, b2 * 34u64 + 18u64)
+        let xa2: simd<i8, 16> = std.simd.i8x16.load_slice(xq, b2 * 32u64)
+        let xb2: simd<i8, 16> = std.simd.i8x16.load_slice(xq, b2 * 32u64 + 16u64)
+        let s2: simd<i32, 4> = std.simd.i8x16.sdot(std.simd.i8x16.sdot(zero, wa2, xa2), wb2, xb2)
+        a2 = std.simd.f32x4.fma(std.simd.i32x4.to_f32(s2), std.simd.f32x4.splat(scales[b2] * xd[b2]), a2)
+        let b3: u64 = b + 3u64
+        let wa3: simd<i8, 16> = std.simd.i8x16.load(w_row, b3 * 34u64 + 2u64)
+        let wb3: simd<i8, 16> = std.simd.i8x16.load(w_row, b3 * 34u64 + 18u64)
+        let xa3: simd<i8, 16> = std.simd.i8x16.load_slice(xq, b3 * 32u64)
+        let xb3: simd<i8, 16> = std.simd.i8x16.load_slice(xq, b3 * 32u64 + 16u64)
+        let s3: simd<i32, 4> = std.simd.i8x16.sdot(std.simd.i8x16.sdot(zero, wa3, xa3), wb3, xb3)
+        a3 = std.simd.f32x4.fma(std.simd.i32x4.to_f32(s3), std.simd.f32x4.splat(scales[b3] * xd[b3]), a3)
+        b += 4u64
+    }
+    let total: f32 = std.simd.f32x4.reduce_add(std.simd.f32x4.add(std.simd.f32x4.add(a0, a1), std.simd.f32x4.add(a2, a3)))
+    while b < n_blocks {
+        let wa: simd<i8, 16> = std.simd.i8x16.load(w_row, b * 34u64 + 2u64)
+        let wb: simd<i8, 16> = std.simd.i8x16.load(w_row, b * 34u64 + 18u64)
+        let xa: simd<i8, 16> = std.simd.i8x16.load_slice(xq, b * 32u64)
+        let xb: simd<i8, 16> = std.simd.i8x16.load_slice(xq, b * 32u64 + 16u64)
+        let s: simd<i32, 4> = std.simd.i8x16.sdot(std.simd.i8x16.sdot(zero, wa, xa), wb, xb)
+        total += std.simd.f32x4.reduce_add(std.simd.f32x4.fma(std.simd.i32x4.to_f32(s), std.simd.f32x4.splat(scales[b] * xd[b]), std.simd.f32x4.splat(0.0f32)))
+        b += 1u64
+    }
+    total
+}
+
+/// Quantize `batch` rows of `x` and run `out = x * W^T` for packed Q8_0
+/// weights, splitting output rows across the task pool. Each weight row is
+/// read once per token tile of 4.
+pub fn matmul_q8_0_q8_0_par(
+    w_bytes: [u8],
+    scales: [f32],
+    in_dim: u64,
+    out_dim: u64,
+    x: [f32],
+    mut out: [f32],
+    batch: u64,
+) -> bool needs { std.tasks.Tasks } {
+    if in_dim == 0u64 || out_dim == 0u64 || batch == 0u64 || in_dim % 32u64 != 0u64 {
+        return false
+    }
+    if x.len() < batch * in_dim || out.len() < batch * out_dim {
+        return false
+    }
+    let n_blocks: u64 = in_dim / 32u64
+    let row_bytes: u64 = n_blocks * 34u64
+    if w_bytes.len() < out_dim * row_bytes || scales.len() < out_dim * n_blocks {
+        return false
+    }
+    let qx: Vec<i8> = Vec.with_capacity(batch * in_dim)
+    for _ in 0..batch * in_dim {
+        qx.push(0i8)
+    }
+    let dx: Vec<f32> = qmd.embed_graph.zeros_f32(batch * n_blocks)
+    let sums: Vec<i32> = Vec.with_capacity(batch * n_blocks)
+    for _ in 0..batch * n_blocks {
+        sums.push(0i32)
+    }
+    for t in 0..batch {
+        let qd: [i8] = qx.slice_mut(t * in_dim, t * in_dim + in_dim)
+        let dd: [f32] = dx.slice_mut(t * n_blocks, t * n_blocks + n_blocks)
+        let sd: [i32] = sums.slice_mut(t * n_blocks, t * n_blocks + n_blocks)
+        if !quantize_q8_0(x[t * in_dim..t * in_dim + in_dim], mut qd, mut dd, mut sd) {
+            return false
+        }
+    }
+    let width: u64 = std.tasks.Tasks.width()
+    let rows_per_chunk: u64 = if out_dim >= width * 4u64 { out_dim / (width * 4u64) } else { 1u64 }
+    let tmp: Vec<f32> = qmd.embed_graph.zeros_f32(out_dim * batch)
+    let chunk_elems: u64 = rows_per_chunk * batch
+    std.tasks.par_for_chunks_mut(mut tmp[0..out_dim * batch], chunk_elems, |chunk_idx, mut rows| {
+        let r0: u64 = chunk_idx * rows_per_chunk
+        let nr: u64 = rows.len() / batch
+        for rr in 0..nr {
+            let r: u64 = r0 + rr
+            let w_row: [u8] = w_bytes[r * row_bytes..r * row_bytes + row_bytes]
+            let sc: [f32] = scales[r * n_blocks..r * n_blocks + n_blocks]
+            let t: u64 = 0u64
+            while t + 4u64 <= batch {
+                dot4_q8_0_row_tile(w_row, sc, qx, dx, in_dim, n_blocks, t, mut rows, rr, batch)
+                t += 4u64
+            }
+            while t < batch {
+                let xq: [i8] = qx[t * in_dim..t * in_dim + in_dim]
+                let xd: [f32] = dx[t * n_blocks..t * n_blocks + n_blocks]
+                rows[rr * batch + t] = dot_q8_0_q8_0(w_row, sc, xq, xd, n_blocks)
+                t += 1u64
+            }
+        }
+    })
+    if batch == 1u64 {
+        for r in 0..out_dim {
+            out[r] = tmp[r]
+        }
+    } else {
+        for r in 0..out_dim {
+            for t in 0..batch {
+                out[t * out_dim + r] = tmp[r * batch + t]
+            }
+        }
+    }
+    true
+}
+
+@inline(always)
+priv fn dot4_q8_0_row_tile(
+    w_row: [u8],
+    sc: [f32],
+    qx: [i8],
+    dx: [f32],
+    in_dim: u64,
+    n_blocks: u64,
+    t0: u64,
+    mut rows: [f32],
+    rr: u64,
+    batch: u64,
+) {
+    let zero: simd<i32, 4> = std.simd.i32x4.splat(0)
+    let a0: simd<f32, 4> = std.simd.f32x4.splat(0.0f32)
+    let a1: simd<f32, 4> = std.simd.f32x4.splat(0.0f32)
+    let a2: simd<f32, 4> = std.simd.f32x4.splat(0.0f32)
+    let a3: simd<f32, 4> = std.simd.f32x4.splat(0.0f32)
+    let x0: u64 = t0 * in_dim
+    let x1: u64 = (t0 + 1u64) * in_dim
+    let x2: u64 = (t0 + 2u64) * in_dim
+    let x3: u64 = (t0 + 3u64) * in_dim
+    let d0: u64 = t0 * n_blocks
+    let d1: u64 = (t0 + 1u64) * n_blocks
+    let d2: u64 = (t0 + 2u64) * n_blocks
+    let d3: u64 = (t0 + 3u64) * n_blocks
+    let b: u64 = 0u64
+    while b < n_blocks {
+        let wa: simd<i8, 16> = std.simd.i8x16.load(w_row, b * 34u64 + 2u64)
+        let wb: simd<i8, 16> = std.simd.i8x16.load(w_row, b * 34u64 + 18u64)
+        let sw: f32 = sc[b]
+        let bo: u64 = b * 32u64
+        let s0: simd<i32, 4> = std.simd.i8x16.sdot(std.simd.i8x16.sdot(zero, wa, std.simd.i8x16.load_slice(qx, x0 + bo)), wb, std.simd.i8x16.load_slice(qx, x0 + bo + 16u64))
+        a0 = std.simd.f32x4.fma(std.simd.i32x4.to_f32(s0), std.simd.f32x4.splat(sw * dx[d0 + b]), a0)
+        let s1: simd<i32, 4> = std.simd.i8x16.sdot(std.simd.i8x16.sdot(zero, wa, std.simd.i8x16.load_slice(qx, x1 + bo)), wb, std.simd.i8x16.load_slice(qx, x1 + bo + 16u64))
+        a1 = std.simd.f32x4.fma(std.simd.i32x4.to_f32(s1), std.simd.f32x4.splat(sw * dx[d1 + b]), a1)
+        let s2: simd<i32, 4> = std.simd.i8x16.sdot(std.simd.i8x16.sdot(zero, wa, std.simd.i8x16.load_slice(qx, x2 + bo)), wb, std.simd.i8x16.load_slice(qx, x2 + bo + 16u64))
+        a2 = std.simd.f32x4.fma(std.simd.i32x4.to_f32(s2), std.simd.f32x4.splat(sw * dx[d2 + b]), a2)
+        let s3: simd<i32, 4> = std.simd.i8x16.sdot(std.simd.i8x16.sdot(zero, wa, std.simd.i8x16.load_slice(qx, x3 + bo)), wb, std.simd.i8x16.load_slice(qx, x3 + bo + 16u64))
+        a3 = std.simd.f32x4.fma(std.simd.i32x4.to_f32(s3), std.simd.f32x4.splat(sw * dx[d3 + b]), a3)
+        b += 1u64
+    }
+    rows[rr * batch + t0] = std.simd.f32x4.reduce_add(a0)
+    rows[rr * batch + t0 + 1u64] = std.simd.f32x4.reduce_add(a1)
+    rows[rr * batch + t0 + 2u64] = std.simd.f32x4.reduce_add(a2)
+    rows[rr * batch + t0 + 3u64] = std.simd.f32x4.reduce_add(a3)
+}
+
+priv fn dot4_q8_0_row_2pass(
+    w_row: [u8],
+    sc: [f32],
+    qhi: [i8],
+    dhi: [f32],
+    qlo: [i8],
+    dlo: [f32],
+    in_dim: u64,
+    n_blocks: u64,
+    t0: u64,
+    mut rows: [f32],
+    r: u64,
+    out_dim: u64,
+    t_base: u64,
+) {
+    let zero: simd<i32, 4> = std.simd.i32x4.splat(0)
+    let h0: simd<f32, 4> = std.simd.f32x4.splat(0.0f32)
+    let l0: simd<f32, 4> = std.simd.f32x4.splat(0.0f32)
+    let h1: simd<f32, 4> = std.simd.f32x4.splat(0.0f32)
+    let l1: simd<f32, 4> = std.simd.f32x4.splat(0.0f32)
+    let h2: simd<f32, 4> = std.simd.f32x4.splat(0.0f32)
+    let l2: simd<f32, 4> = std.simd.f32x4.splat(0.0f32)
+    let h3: simd<f32, 4> = std.simd.f32x4.splat(0.0f32)
+    let l3: simd<f32, 4> = std.simd.f32x4.splat(0.0f32)
+    let x0: u64 = t0 * in_dim
+    let x1: u64 = (t0 + 1u64) * in_dim
+    let x2: u64 = (t0 + 2u64) * in_dim
+    let x3: u64 = (t0 + 3u64) * in_dim
+    let d0: u64 = t0 * n_blocks
+    let d1: u64 = (t0 + 1u64) * n_blocks
+    let d2: u64 = (t0 + 2u64) * n_blocks
+    let d3: u64 = (t0 + 3u64) * n_blocks
+    let b: u64 = 0u64
+    while b < n_blocks {
+        let wa: simd<i8, 16> = std.simd.i8x16.load(w_row, b * 34u64 + 2u64)
+        let wb: simd<i8, 16> = std.simd.i8x16.load(w_row, b * 34u64 + 18u64)
+        let sw: f32 = sc[b]
+        let bo: u64 = b * 32u64
+        let sh0: simd<i32, 4> = std.simd.i8x16.sdot(std.simd.i8x16.sdot(zero, wa, std.simd.i8x16.load_slice(qhi, x0 + bo)), wb, std.simd.i8x16.load_slice(qhi, x0 + bo + 16u64))
+        let sl0: simd<i32, 4> = std.simd.i8x16.sdot(std.simd.i8x16.sdot(zero, wa, std.simd.i8x16.load_slice(qlo, x0 + bo)), wb, std.simd.i8x16.load_slice(qlo, x0 + bo + 16u64))
+        h0 = std.simd.f32x4.fma(std.simd.i32x4.to_f32(sh0), std.simd.f32x4.splat(sw * dhi[d0 + b]), h0)
+        l0 = std.simd.f32x4.fma(std.simd.i32x4.to_f32(sl0), std.simd.f32x4.splat(sw * dlo[d0 + b]), l0)
+        let sh1: simd<i32, 4> = std.simd.i8x16.sdot(std.simd.i8x16.sdot(zero, wa, std.simd.i8x16.load_slice(qhi, x1 + bo)), wb, std.simd.i8x16.load_slice(qhi, x1 + bo + 16u64))
+        let sl1: simd<i32, 4> = std.simd.i8x16.sdot(std.simd.i8x16.sdot(zero, wa, std.simd.i8x16.load_slice(qlo, x1 + bo)), wb, std.simd.i8x16.load_slice(qlo, x1 + bo + 16u64))
+        h1 = std.simd.f32x4.fma(std.simd.i32x4.to_f32(sh1), std.simd.f32x4.splat(sw * dhi[d1 + b]), h1)
+        l1 = std.simd.f32x4.fma(std.simd.i32x4.to_f32(sl1), std.simd.f32x4.splat(sw * dlo[d1 + b]), l1)
+        let sh2: simd<i32, 4> = std.simd.i8x16.sdot(std.simd.i8x16.sdot(zero, wa, std.simd.i8x16.load_slice(qhi, x2 + bo)), wb, std.simd.i8x16.load_slice(qhi, x2 + bo + 16u64))
+        let sl2: simd<i32, 4> = std.simd.i8x16.sdot(std.simd.i8x16.sdot(zero, wa, std.simd.i8x16.load_slice(qlo, x2 + bo)), wb, std.simd.i8x16.load_slice(qlo, x2 + bo + 16u64))
+        h2 = std.simd.f32x4.fma(std.simd.i32x4.to_f32(sh2), std.simd.f32x4.splat(sw * dhi[d2 + b]), h2)
+        l2 = std.simd.f32x4.fma(std.simd.i32x4.to_f32(sl2), std.simd.f32x4.splat(sw * dlo[d2 + b]), l2)
+        let sh3: simd<i32, 4> = std.simd.i8x16.sdot(std.simd.i8x16.sdot(zero, wa, std.simd.i8x16.load_slice(qhi, x3 + bo)), wb, std.simd.i8x16.load_slice(qhi, x3 + bo + 16u64))
+        let sl3: simd<i32, 4> = std.simd.i8x16.sdot(std.simd.i8x16.sdot(zero, wa, std.simd.i8x16.load_slice(qlo, x3 + bo)), wb, std.simd.i8x16.load_slice(qlo, x3 + bo + 16u64))
+        h3 = std.simd.f32x4.fma(std.simd.i32x4.to_f32(sh3), std.simd.f32x4.splat(sw * dhi[d3 + b]), h3)
+        l3 = std.simd.f32x4.fma(std.simd.i32x4.to_f32(sl3), std.simd.f32x4.splat(sw * dlo[d3 + b]), l3)
+        b += 1u64
+    }
+    let o0: u64 = (t0 - t_base) * out_dim + r
+    rows[o0] = std.simd.f32x4.reduce_add(std.simd.f32x4.add(h0, l0))
+    rows[o0 + out_dim] = std.simd.f32x4.reduce_add(std.simd.f32x4.add(h1, l1))
+    rows[o0 + 2u64 * out_dim] = std.simd.f32x4.reduce_add(std.simd.f32x4.add(h2, l2))
+    rows[o0 + 3u64 * out_dim] = std.simd.f32x4.reduce_add(std.simd.f32x4.add(h3, l3))
+}
+
+priv fn dot4_q8_0_row(
+    w_row: [u8],
+    sc: [f32],
+    qx: [i8],
+    dx: [f32],
+    in_dim: u64,
+    n_blocks: u64,
+    t0: u64,
+    mut rows: [f32],
+    r: u64,
+    out_dim: u64,
+    t_base: u64,
+) {
+    let zero: simd<i32, 4> = std.simd.i32x4.splat(0)
+    let a0: simd<f32, 4> = std.simd.f32x4.splat(0.0f32)
+    let a1: simd<f32, 4> = std.simd.f32x4.splat(0.0f32)
+    let a2: simd<f32, 4> = std.simd.f32x4.splat(0.0f32)
+    let a3: simd<f32, 4> = std.simd.f32x4.splat(0.0f32)
+    let x0: u64 = t0 * in_dim
+    let x1: u64 = (t0 + 1u64) * in_dim
+    let x2: u64 = (t0 + 2u64) * in_dim
+    let x3: u64 = (t0 + 3u64) * in_dim
+    let d0: u64 = t0 * n_blocks
+    let d1: u64 = (t0 + 1u64) * n_blocks
+    let d2: u64 = (t0 + 2u64) * n_blocks
+    let d3: u64 = (t0 + 3u64) * n_blocks
+    let b: u64 = 0u64
+    while b < n_blocks {
+        let wa: simd<i8, 16> = std.simd.i8x16.load(w_row, b * 34u64 + 2u64)
+        let wb: simd<i8, 16> = std.simd.i8x16.load(w_row, b * 34u64 + 18u64)
+        let sw: f32 = sc[b]
+        let bo: u64 = b * 32u64
+        let s0: simd<i32, 4> = std.simd.i8x16.sdot(std.simd.i8x16.sdot(zero, wa, std.simd.i8x16.load_slice(qx, x0 + bo)), wb, std.simd.i8x16.load_slice(qx, x0 + bo + 16u64))
+        a0 = std.simd.f32x4.fma(std.simd.i32x4.to_f32(s0), std.simd.f32x4.splat(sw * dx[d0 + b]), a0)
+        let s1: simd<i32, 4> = std.simd.i8x16.sdot(std.simd.i8x16.sdot(zero, wa, std.simd.i8x16.load_slice(qx, x1 + bo)), wb, std.simd.i8x16.load_slice(qx, x1 + bo + 16u64))
+        a1 = std.simd.f32x4.fma(std.simd.i32x4.to_f32(s1), std.simd.f32x4.splat(sw * dx[d1 + b]), a1)
+        let s2: simd<i32, 4> = std.simd.i8x16.sdot(std.simd.i8x16.sdot(zero, wa, std.simd.i8x16.load_slice(qx, x2 + bo)), wb, std.simd.i8x16.load_slice(qx, x2 + bo + 16u64))
+        a2 = std.simd.f32x4.fma(std.simd.i32x4.to_f32(s2), std.simd.f32x4.splat(sw * dx[d2 + b]), a2)
+        let s3: simd<i32, 4> = std.simd.i8x16.sdot(std.simd.i8x16.sdot(zero, wa, std.simd.i8x16.load_slice(qx, x3 + bo)), wb, std.simd.i8x16.load_slice(qx, x3 + bo + 16u64))
+        a3 = std.simd.f32x4.fma(std.simd.i32x4.to_f32(s3), std.simd.f32x4.splat(sw * dx[d3 + b]), a3)
+        b += 1u64
+    }
+    let o0: u64 = (t0 - t_base) * out_dim + r
+    rows[o0] = std.simd.f32x4.reduce_add(a0)
+    rows[o0 + out_dim] = std.simd.f32x4.reduce_add(a1)
+    rows[o0 + 2u64 * out_dim] = std.simd.f32x4.reduce_add(a2)
+    rows[o0 + 3u64 * out_dim] = std.simd.f32x4.reduce_add(a3)
+}
+
+/// Prepared weight matrix for the fused kernels. `kind` is 8 for packed
+/// Q8_0 weights with pre-converted f32 scales, 12 for unpacked Q4_K, 14 for
+/// unpacked Q6_K, and 0 when no fast path applies (F32 and legacy types).
+pub struct FastWeight {
+    pub kind: u32
+    pub in_dim: u64
+    pub out_dim: u64
+    pub q: Vec<i8>
+    pub scales: Vec<f32>
+    pub mins: Vec<f32>
+}
+
+/// Prepare a weight tensor for the fused kernels. Q8_0 keeps its packed
+/// bytes and pre-converts the f16 block scales; Q4_K/Q6_K are unpacked to
+/// int8 values plus per-group f32 scales (and mins for Q4_K).
+pub fn prepare_weight(ggml_type: u32, bytes: [u8], in_dim: u64, out_dim: u64) -> FastWeight {
+    if ggml_type == 8u32 && in_dim % 32u64 == 0u64 && out_dim > 0u64 {
+        let n_blocks: u64 = in_dim / 32u64
+        let scales: Vec<f32> = qmd.embed_graph.zeros_f32(out_dim * n_blocks)
+        let sd: [f32] = scales.slice_mut(0u64, out_dim * n_blocks)
+        if unpack_q8_scales(bytes, out_dim, n_blocks, mut sd) {
+            return FastWeight { kind: 8u32, in_dim, out_dim, q: [], scales, mins: [] }
+        }
+        return FastWeight { kind: 0u32, in_dim, out_dim, q: [], scales: [], mins: [] }
+    }
+    if ggml_type == 12u32 {
+        match unpack_q4_k(bytes, in_dim, out_dim) {
+            .Some(m) => return FastWeight { kind: 12u32, in_dim, out_dim, q: m.q, scales: m.scales, mins: m.mins },
+            .None => return FastWeight { kind: 0u32, in_dim, out_dim, q: [], scales: [], mins: [] },
+        }
+    }
+    if ggml_type == 14u32 {
+        match unpack_q6_k(bytes, in_dim, out_dim) {
+            .Some(m) => return FastWeight { kind: 14u32, in_dim, out_dim, q: m.q, scales: m.scales, mins: m.mins },
+            .None => return FastWeight { kind: 0u32, in_dim, out_dim, q: [], scales: [], mins: [] },
+        }
+    }
+    FastWeight { kind: 0u32, in_dim, out_dim, q: [], scales: [], mins: [] }
+}
+
+/// Unpack a Q4_K matrix (`out_dim` rows of `in_dim` elements) into int8
+/// values with per-32-group scales and mins.
+pub fn unpack_q4_k(bytes: [u8], in_dim: u64, out_dim: u64) -> Option<FastWeight> {
+    if in_dim == 0u64 || out_dim == 0u64 || in_dim % 256u64 != 0u64 {
+        return .None
+    }
+    let n_blocks: u64 = in_dim / 256u64
+    let row_bytes: u64 = n_blocks * 144u64
+    if bytes.len() < out_dim * row_bytes {
+        return .None
+    }
+    let q: Vec<i8> = Vec.with_capacity(out_dim * in_dim)
+    for _ in 0..out_dim * in_dim {
+        q.push(0i8)
+    }
+    let n_groups: u64 = out_dim * (in_dim / 32u64)
+    let scales: Vec<f32> = qmd.embed_graph.zeros_f32(n_groups)
+    let mins: Vec<f32> = qmd.embed_graph.zeros_f32(n_groups)
+    for r in 0..out_dim {
+        let row_at: u64 = r * row_bytes
+        let q_row: u64 = r * in_dim
+        let g_row: u64 = r * (in_dim / 32u64)
+        for b in 0..n_blocks {
+            let at: u64 = row_at + b * 144u64
+            let d: f32 = qmd.dequant.f16_to_f32(qmd.dequant.read_u16_le(bytes, at))
+            let dmin: f32 = qmd.dequant.f16_to_f32(qmd.dequant.read_u16_le(bytes, at + 2u64))
+            for g in 0..4u64 {
+                let (sc0, m0) = qmd.dequant.scale_min_k4(g * 2u64, bytes, at + 4u64)
+                let (sc1, m1) = qmd.dequant.scale_min_k4(g * 2u64 + 1u64, bytes, at + 4u64)
+                let gi: u64 = g_row + b * 8u64 + g * 2u64
+                scales[gi] = d * sc0.to_f32()
+                mins[gi] = dmin * m0.to_f32()
+                scales[gi + 1u64] = d * sc1.to_f32()
+                mins[gi + 1u64] = dmin * m1.to_f32()
+                let qoff: u64 = at + 16u64 + g * 32u64
+                let qo: u64 = q_row + b * 256u64 + g * 64u64
+                for l in 0..32u64 {
+                    let qb: u8 = bytes[qoff + l]
+                    q[qo + l] = (qb & 0x0fu8).to_i32().to_i8()
+                    q[qo + 32u64 + l] = (qb >> 4u8).to_i32().to_i8()
+                }
+            }
+        }
+    }
+    .Some(FastWeight {
+        kind: 12u32,
+        in_dim,
+        out_dim,
+        q,
+        scales,
+        mins,
+    })
+}
+
+/// Unpack a Q6_K matrix into int8 values with per-16-group scales.
+pub fn unpack_q6_k(bytes: [u8], in_dim: u64, out_dim: u64) -> Option<FastWeight> {
+    if in_dim == 0u64 || out_dim == 0u64 || in_dim % 256u64 != 0u64 {
+        return .None
+    }
+    let n_blocks: u64 = in_dim / 256u64
+    let row_bytes: u64 = n_blocks * 210u64
+    if bytes.len() < out_dim * row_bytes {
+        return .None
+    }
+    let q: Vec<i8> = Vec.with_capacity(out_dim * in_dim)
+    for _ in 0..out_dim * in_dim {
+        q.push(0i8)
+    }
+    let n_groups: u64 = out_dim * (in_dim / 16u64)
+    let scales: Vec<f32> = qmd.embed_graph.zeros_f32(n_groups)
+    let mins: Vec<f32> = []
+    for r in 0..out_dim {
+        let row_at: u64 = r * row_bytes
+        let q_row: u64 = r * in_dim
+        let g_row: u64 = r * (in_dim / 16u64)
+        for b in 0..n_blocks {
+            let at: u64 = row_at + b * 210u64
+            let d: f32 = qmd.dequant.f16_to_f32(qmd.dequant.read_u16_le(bytes, at + 208u64))
+            for n in 0..2u64 {
+                let yoff: u64 = q_row + b * 256u64 + n * 128u64
+                let ql_off: u64 = at + n * 64u64
+                let qh_off: u64 = at + 128u64 + n * 32u64
+                let sc_off: u64 = at + 192u64 + n * 8u64
+                let g_off: u64 = g_row + b * 16u64 + n * 8u64
+                for l in 0..32u64 {
+                    let si: u64 = l / 16u64
+                    let ql0: u8 = bytes[ql_off + l]
+                    let ql1: u8 = bytes[ql_off + l + 32u64]
+                    let qh: u8 = bytes[qh_off + l]
+                    let q1: i32 = ((ql0 & 0x0fu8).to_i32() | (((qh >> 0u8) & 3u8).to_i32() << 4)) - 32
+                    let q2: i32 = ((ql1 & 0x0fu8).to_i32() | (((qh >> 2u8) & 3u8).to_i32() << 4)) - 32
+                    let q3: i32 = ((ql0 >> 4u8).to_i32() | (((qh >> 4u8) & 3u8).to_i32() << 4)) - 32
+                    let q4: i32 = ((ql1 >> 4u8).to_i32() | (((qh >> 6u8) & 3u8).to_i32() << 4)) - 32
+                    q[yoff + l] = q1.to_i8()
+                    q[yoff + l + 32u64] = q2.to_i8()
+                    q[yoff + l + 64u64] = q3.to_i8()
+                    q[yoff + l + 96u64] = q4.to_i8()
+                    if l % 16u64 == 0u64 {
+                        let s0: f32 = bytes[sc_off + si].to_i8().to_f32()
+                        let s1: f32 = bytes[sc_off + si + 2u64].to_i8().to_f32()
+                        let s2: f32 = bytes[sc_off + si + 4u64].to_i8().to_f32()
+                        let s3: f32 = bytes[sc_off + si + 6u64].to_i8().to_f32()
+                        scales[g_off + si] = d * s0
+                        scales[g_off + 2u64 + si] = d * s1
+                        scales[g_off + 4u64 + si] = d * s2
+                        scales[g_off + 6u64 + si] = d * s3
+                    }
+                }
+            }
+        }
+    }
+    .Some(FastWeight {
+        kind: 14u32,
+        in_dim,
+        out_dim,
+        q,
+        scales,
+        mins,
+    })
+}
+
+/// Fused Q4_K x Q8_0 dot over `n_groups` 32-element groups.
+@inline(always)
+pub fn dot_q4k_q8_0(q: [i8], scales: [f32], mins: [f32], xq: [i8], xd: [f32], xm: [f32], n_groups: u64) -> f32 {
+    let zero: simd<i32, 4> = std.simd.i32x4.splat(0)
+    let a0: simd<f32, 4> = std.simd.f32x4.splat(0.0f32)
+    let a1: simd<f32, 4> = std.simd.f32x4.splat(0.0f32)
+    let a2: simd<f32, 4> = std.simd.f32x4.splat(0.0f32)
+    let a3: simd<f32, 4> = std.simd.f32x4.splat(0.0f32)
+    let m0: f32 = 0.0f32
+    let m1: f32 = 0.0f32
+    let m2: f32 = 0.0f32
+    let m3: f32 = 0.0f32
+    let g: u64 = 0u64
+    while g + 4u64 <= n_groups {
+        let g0: u64 = g + 0u64
+        let qa0: simd<i8, 16> = std.simd.i8x16.load_slice(q, g0 * 32u64)
+        let qb0: simd<i8, 16> = std.simd.i8x16.load_slice(q, g0 * 32u64 + 16u64)
+        let xa0: simd<i8, 16> = std.simd.i8x16.load_slice(xq, g0 * 32u64)
+        let xb0: simd<i8, 16> = std.simd.i8x16.load_slice(xq, g0 * 32u64 + 16u64)
+        let s0: simd<i32, 4> = std.simd.i8x16.sdot(std.simd.i8x16.sdot(zero, qa0, xa0), qb0, xb0)
+        a0 = std.simd.f32x4.fma(std.simd.i32x4.to_f32(s0), std.simd.f32x4.splat(scales[g0] * xd[g0]), a0)
+        m0 += mins[g0] * xm[g0]
+        let g1: u64 = g + 1u64
+        let qa1: simd<i8, 16> = std.simd.i8x16.load_slice(q, g1 * 32u64)
+        let qb1: simd<i8, 16> = std.simd.i8x16.load_slice(q, g1 * 32u64 + 16u64)
+        let xa1: simd<i8, 16> = std.simd.i8x16.load_slice(xq, g1 * 32u64)
+        let xb1: simd<i8, 16> = std.simd.i8x16.load_slice(xq, g1 * 32u64 + 16u64)
+        let s1: simd<i32, 4> = std.simd.i8x16.sdot(std.simd.i8x16.sdot(zero, qa1, xa1), qb1, xb1)
+        a1 = std.simd.f32x4.fma(std.simd.i32x4.to_f32(s1), std.simd.f32x4.splat(scales[g1] * xd[g1]), a1)
+        m1 += mins[g1] * xm[g1]
+        let g2: u64 = g + 2u64
+        let qa2: simd<i8, 16> = std.simd.i8x16.load_slice(q, g2 * 32u64)
+        let qb2: simd<i8, 16> = std.simd.i8x16.load_slice(q, g2 * 32u64 + 16u64)
+        let xa2: simd<i8, 16> = std.simd.i8x16.load_slice(xq, g2 * 32u64)
+        let xb2: simd<i8, 16> = std.simd.i8x16.load_slice(xq, g2 * 32u64 + 16u64)
+        let s2: simd<i32, 4> = std.simd.i8x16.sdot(std.simd.i8x16.sdot(zero, qa2, xa2), qb2, xb2)
+        a2 = std.simd.f32x4.fma(std.simd.i32x4.to_f32(s2), std.simd.f32x4.splat(scales[g2] * xd[g2]), a2)
+        m2 += mins[g2] * xm[g2]
+        let g3: u64 = g + 3u64
+        let qa3: simd<i8, 16> = std.simd.i8x16.load_slice(q, g3 * 32u64)
+        let qb3: simd<i8, 16> = std.simd.i8x16.load_slice(q, g3 * 32u64 + 16u64)
+        let xa3: simd<i8, 16> = std.simd.i8x16.load_slice(xq, g3 * 32u64)
+        let xb3: simd<i8, 16> = std.simd.i8x16.load_slice(xq, g3 * 32u64 + 16u64)
+        let s3: simd<i32, 4> = std.simd.i8x16.sdot(std.simd.i8x16.sdot(zero, qa3, xa3), qb3, xb3)
+        a3 = std.simd.f32x4.fma(std.simd.i32x4.to_f32(s3), std.simd.f32x4.splat(scales[g3] * xd[g3]), a3)
+        m3 += mins[g3] * xm[g3]
+        g += 4u64
+    }
+    let total: f32 = std.simd.f32x4.reduce_add(std.simd.f32x4.add(std.simd.f32x4.add(a0, a1), std.simd.f32x4.add(a2, a3))) - (m0 + m1 + m2 + m3)
+    while g < n_groups {
+        let qa: simd<i8, 16> = std.simd.i8x16.load_slice(q, g * 32u64)
+        let qb: simd<i8, 16> = std.simd.i8x16.load_slice(q, g * 32u64 + 16u64)
+        let xa: simd<i8, 16> = std.simd.i8x16.load_slice(xq, g * 32u64)
+        let xb: simd<i8, 16> = std.simd.i8x16.load_slice(xq, g * 32u64 + 16u64)
+        let s: simd<i32, 4> = std.simd.i8x16.sdot(std.simd.i8x16.sdot(zero, qa, xa), qb, xb)
+        total += std.simd.f32x4.reduce_add(std.simd.f32x4.fma(std.simd.i32x4.to_f32(s), std.simd.f32x4.splat(scales[g] * xd[g]), std.simd.f32x4.splat(0.0f32))) - mins[g] * xm[g]
+        g += 1u64
+    }
+    total
+}
+
+/// Fused Q6_K x Q8_0 dot over `n_groups` 16-element groups.
+@inline(always)
+pub fn dot_q6k_q8_0(q: [i8], scales: [f32], xq: [i8], xd: [f32], n_groups: u64) -> f32 {
+    let zero: simd<i32, 4> = std.simd.i32x4.splat(0)
+    let a0: simd<f32, 4> = std.simd.f32x4.splat(0.0f32)
+    let a1: simd<f32, 4> = std.simd.f32x4.splat(0.0f32)
+    let a2: simd<f32, 4> = std.simd.f32x4.splat(0.0f32)
+    let a3: simd<f32, 4> = std.simd.f32x4.splat(0.0f32)
+    let g: u64 = 0u64
+    while g + 4u64 <= n_groups {
+        let g0: u64 = g + 0u64
+        let qa0: simd<i8, 16> = std.simd.i8x16.load_slice(q, g0 * 16u64)
+        let xa0: simd<i8, 16> = std.simd.i8x16.load_slice(xq, g0 * 16u64)
+        let s0: simd<i32, 4> = std.simd.i8x16.sdot(zero, qa0, xa0)
+        a0 = std.simd.f32x4.fma(std.simd.i32x4.to_f32(s0), std.simd.f32x4.splat(scales[g0] * xd[g0 / 2u64]), a0)
+        let g1: u64 = g + 1u64
+        let qa1: simd<i8, 16> = std.simd.i8x16.load_slice(q, g1 * 16u64)
+        let xa1: simd<i8, 16> = std.simd.i8x16.load_slice(xq, g1 * 16u64)
+        let s1: simd<i32, 4> = std.simd.i8x16.sdot(zero, qa1, xa1)
+        a1 = std.simd.f32x4.fma(std.simd.i32x4.to_f32(s1), std.simd.f32x4.splat(scales[g1] * xd[g1 / 2u64]), a1)
+        let g2: u64 = g + 2u64
+        let qa2: simd<i8, 16> = std.simd.i8x16.load_slice(q, g2 * 16u64)
+        let xa2: simd<i8, 16> = std.simd.i8x16.load_slice(xq, g2 * 16u64)
+        let s2: simd<i32, 4> = std.simd.i8x16.sdot(zero, qa2, xa2)
+        a2 = std.simd.f32x4.fma(std.simd.i32x4.to_f32(s2), std.simd.f32x4.splat(scales[g2] * xd[g2 / 2u64]), a2)
+        let g3: u64 = g + 3u64
+        let qa3: simd<i8, 16> = std.simd.i8x16.load_slice(q, g3 * 16u64)
+        let xa3: simd<i8, 16> = std.simd.i8x16.load_slice(xq, g3 * 16u64)
+        let s3: simd<i32, 4> = std.simd.i8x16.sdot(zero, qa3, xa3)
+        a3 = std.simd.f32x4.fma(std.simd.i32x4.to_f32(s3), std.simd.f32x4.splat(scales[g3] * xd[g3 / 2u64]), a3)
+        g += 4u64
+    }
+    let total: f32 = std.simd.f32x4.reduce_add(std.simd.f32x4.add(std.simd.f32x4.add(a0, a1), std.simd.f32x4.add(a2, a3)))
+    while g < n_groups {
+        let qa: simd<i8, 16> = std.simd.i8x16.load_slice(q, g * 16u64)
+        let xa: simd<i8, 16> = std.simd.i8x16.load_slice(xq, g * 16u64)
+        let s: simd<i32, 4> = std.simd.i8x16.sdot(zero, qa, xa)
+        total += std.simd.f32x4.reduce_add(std.simd.f32x4.fma(std.simd.i32x4.to_f32(s), std.simd.f32x4.splat(scales[g] * xd[g / 2u64]), std.simd.f32x4.splat(0.0f32)))
+        g += 1u64
+    }
+    total
+}
+
+/// Row-parallel matmul against an unpacked Q4_K/Q6_K matrix.
+pub fn matmul_unpacked_par(
+    m: FastWeight,
+    x: [f32],
+    mut out: [f32],
+    batch: u64,
+) -> bool needs { std.tasks.Tasks } {
+    let in_dim: u64 = m.in_dim
+    let out_dim: u64 = m.out_dim
+    if in_dim == 0u64 || out_dim == 0u64 || batch == 0u64 || in_dim % 32u64 != 0u64 {
+        return false
+    }
+    if x.len() < batch * in_dim || out.len() < batch * out_dim {
+        return false
+    }
+    let n_blocks: u64 = in_dim / 32u64
+    if m.q.len() < out_dim * in_dim {
+        return false
+    }
+    let qx: Vec<i8> = Vec.with_capacity(batch * in_dim)
+    for _ in 0..batch * in_dim {
+        qx.push(0i8)
+    }
+    let dx: Vec<f32> = qmd.embed_graph.zeros_f32(batch * n_blocks)
+    let sums: Vec<i32> = Vec.with_capacity(batch * n_blocks)
+    for _ in 0..batch * n_blocks {
+        sums.push(0i32)
+    }
+    for t in 0..batch {
+        let qd: [i8] = qx.slice_mut(t * in_dim, t * in_dim + in_dim)
+        let dd: [f32] = dx.slice_mut(t * n_blocks, t * n_blocks + n_blocks)
+        let sd: [i32] = sums.slice_mut(t * n_blocks, t * n_blocks + n_blocks)
+        if !quantize_q8_0(x[t * in_dim..t * in_dim + in_dim], mut qd, mut dd, mut sd) {
+            return false
+        }
+    }
+    let xm: Vec<f32> = qmd.embed_graph.zeros_f32(batch * n_blocks)
+    for i in 0..batch * n_blocks {
+        xm[i] = dx[i] * sums[i].to_f32()
+    }
+    let width: u64 = std.tasks.Tasks.width()
+    let rows_per_chunk: u64 = if out_dim >= width * 8u64 { out_dim / (width * 8u64) } else { 1u64 }
+    let tmp: Vec<f32> = qmd.embed_graph.zeros_f32(out_dim * batch)
+    let chunk_elems: u64 = rows_per_chunk * batch
+    let q4k: bool = m.kind == 12u32
+    let g_per_row: u64 = if q4k { in_dim / 32u64 } else { in_dim / 16u64 }
+    std.tasks.par_for_chunks_mut(mut tmp[0..out_dim * batch], chunk_elems, |chunk_idx, mut rows| {
+        let r0: u64 = chunk_idx * rows_per_chunk
+        let nr: u64 = rows.len() / batch
+        for rr in 0..nr {
+            let r: u64 = r0 + rr
+            let q_row: [i8] = m.q[r * in_dim..r * in_dim + in_dim]
+            let sc_row: [f32] = m.scales[r * g_per_row..r * g_per_row + g_per_row]
+            if q4k {
+                let mn_row: [f32] = m.mins[r * g_per_row..r * g_per_row + g_per_row]
+                for t in 0..batch {
+                    let xq: [i8] = qx[t * in_dim..t * in_dim + in_dim]
+                    let xd: [f32] = dx[t * n_blocks..t * n_blocks + n_blocks]
+                    let xmt: [f32] = xm[t * n_blocks..t * n_blocks + n_blocks]
+                    rows[rr * batch + t] = dot_q4k_q8_0(q_row, sc_row, mn_row, xq, xd, xmt, n_blocks)
+                }
+            } else {
+                for t in 0..batch {
+                    let xq: [i8] = qx[t * in_dim..t * in_dim + in_dim]
+                    let xd: [f32] = dx[t * n_blocks..t * n_blocks + n_blocks]
+                    rows[rr * batch + t] = dot_q6k_q8_0(q_row, sc_row, xq, xd, g_per_row)
+                }
+            }
+        }
+    })
+    if batch == 1u64 {
+        for r in 0..out_dim {
+            out[r] = tmp[r]
+        }
+    } else {
+        for r in 0..out_dim {
+            for t in 0..batch {
+                out[t * out_dim + r] = tmp[r * batch + t]
+            }
+        }
+    }
+    true
+}
+
+/// Unified fused matmul: dispatches on the prepared weight kind and returns
+/// false when no fast path applies (the caller falls back to the generic
+/// dequantizing matmul).
+pub fn matmul_fast_par(
+    w: FastWeight,
+    w_bytes: [u8],
+    in_dim: u64,
+    out_dim: u64,
+    x: [f32],
+    mut out: [f32],
+    batch: u64,
+    two_pass: bool,
+) -> bool needs { std.tasks.Tasks } {
+    if w.kind == 8u32 {
+        if two_pass {
+            return matmul_q8_0_q8_0_tok_par2(w_bytes, w.scales, in_dim, out_dim, x, mut out, batch)
+        }
+        return matmul_q8_0_q8_0_tok_par(w_bytes, w.scales, in_dim, out_dim, x, mut out, batch)
+    }
+    if w.kind == 12u32 || w.kind == 14u32 {
+        if two_pass {
+            return matmul_unpacked_par2(w, x, mut out, batch)
+        }
+        return matmul_unpacked_par(w, x, mut out, batch)
+    }
+    false
+}
+
+/// Sequential Q8_0 fused matmul (no task pool).
+pub fn matmul_q8_0_q8_0_seq(
+    w_bytes: [u8],
+    scales: [f32],
+    in_dim: u64,
+    out_dim: u64,
+    x: [f32],
+    mut out: [f32],
+    batch: u64,
+) -> bool {
+    if in_dim == 0u64 || out_dim == 0u64 || batch == 0u64 || in_dim % 32u64 != 0u64 {
+        return false
+    }
+    if x.len() < batch * in_dim || out.len() < batch * out_dim {
+        return false
+    }
+    let n_blocks: u64 = in_dim / 32u64
+    let row_bytes: u64 = n_blocks * 34u64
+    if w_bytes.len() < out_dim * row_bytes || scales.len() < out_dim * n_blocks {
+        return false
+    }
+    let qx: Vec<i8> = Vec.with_capacity(batch * in_dim)
+    for _ in 0..batch * in_dim {
+        qx.push(0i8)
+    }
+    let dx: Vec<f32> = qmd.embed_graph.zeros_f32(batch * n_blocks)
+    let sums: Vec<i32> = Vec.with_capacity(batch * n_blocks)
+    for _ in 0..batch * n_blocks {
+        sums.push(0i32)
+    }
+    for t in 0..batch {
+        let qd: [i8] = qx.slice_mut(t * in_dim, t * in_dim + in_dim)
+        let dd: [f32] = dx.slice_mut(t * n_blocks, t * n_blocks + n_blocks)
+        let sd: [i32] = sums.slice_mut(t * n_blocks, t * n_blocks + n_blocks)
+        if !quantize_q8_0(x[t * in_dim..t * in_dim + in_dim], mut qd, mut dd, mut sd) {
+            return false
+        }
+    }
+    for r in 0..out_dim {
+        let w_row: [u8] = w_bytes[r * row_bytes..r * row_bytes + row_bytes]
+        let sc: [f32] = scales[r * n_blocks..r * n_blocks + n_blocks]
+        for t in 0..batch {
+            let xq: [i8] = qx[t * in_dim..t * in_dim + in_dim]
+            let xd: [f32] = dx[t * n_blocks..t * n_blocks + n_blocks]
+            out[t * out_dim + r] = dot_q8_0_q8_0(w_row, sc, xq, xd, n_blocks)
+        }
+    }
+    true
+}
+
+/// Sequential unpacked Q4_K/Q6_K matmul (no task pool).
+pub fn matmul_unpacked_seq(m: FastWeight, x: [f32], mut out: [f32], batch: u64) -> bool {
+    let in_dim: u64 = m.in_dim
+    let out_dim: u64 = m.out_dim
+    if in_dim == 0u64 || out_dim == 0u64 || batch == 0u64 || in_dim % 32u64 != 0u64 {
+        return false
+    }
+    if x.len() < batch * in_dim || out.len() < batch * out_dim || m.q.len() < out_dim * in_dim {
+        return false
+    }
+    let n_blocks: u64 = in_dim / 32u64
+    let qx: Vec<i8> = Vec.with_capacity(batch * in_dim)
+    for _ in 0..batch * in_dim {
+        qx.push(0i8)
+    }
+    let dx: Vec<f32> = qmd.embed_graph.zeros_f32(batch * n_blocks)
+    let sums: Vec<i32> = Vec.with_capacity(batch * n_blocks)
+    for _ in 0..batch * n_blocks {
+        sums.push(0i32)
+    }
+    for t in 0..batch {
+        let qd: [i8] = qx.slice_mut(t * in_dim, t * in_dim + in_dim)
+        let dd: [f32] = dx.slice_mut(t * n_blocks, t * n_blocks + n_blocks)
+        let sd: [i32] = sums.slice_mut(t * n_blocks, t * n_blocks + n_blocks)
+        if !quantize_q8_0(x[t * in_dim..t * in_dim + in_dim], mut qd, mut dd, mut sd) {
+            return false
+        }
+    }
+    let xm: Vec<f32> = qmd.embed_graph.zeros_f32(batch * n_blocks)
+    for i in 0..batch * n_blocks {
+        xm[i] = dx[i] * sums[i].to_f32()
+    }
+    let q4k: bool = m.kind == 12u32
+    let g_per_row: u64 = if q4k { in_dim / 32u64 } else { in_dim / 16u64 }
+    for r in 0..out_dim {
+        let q_row: [i8] = m.q[r * in_dim..r * in_dim + in_dim]
+        let sc_row: [f32] = m.scales[r * g_per_row..r * g_per_row + g_per_row]
+        if q4k {
+            let mn_row: [f32] = m.mins[r * g_per_row..r * g_per_row + g_per_row]
+            for t in 0..batch {
+                let xq: [i8] = qx[t * in_dim..t * in_dim + in_dim]
+                let xd: [f32] = dx[t * n_blocks..t * n_blocks + n_blocks]
+                let xmt: [f32] = xm[t * n_blocks..t * n_blocks + n_blocks]
+                out[t * out_dim + r] = dot_q4k_q8_0(q_row, sc_row, mn_row, xq, xd, xmt, n_blocks)
+            }
+        } else {
+            for t in 0..batch {
+                let xq: [i8] = qx[t * in_dim..t * in_dim + in_dim]
+                let xd: [f32] = dx[t * n_blocks..t * n_blocks + n_blocks]
+                out[t * out_dim + r] = dot_q6k_q8_0(q_row, sc_row, xq, xd, g_per_row)
+            }
+        }
+    }
+    true
+}
+
+/// Sequential fused matmul dispatcher.
+pub fn matmul_fast_seq(
+    w: FastWeight,
+    w_bytes: [u8],
+    in_dim: u64,
+    out_dim: u64,
+    x: [f32],
+    mut out: [f32],
+    batch: u64,
+    two_pass: bool,
+) -> bool {
+    if w.kind == 8u32 {
+        if two_pass {
+            return matmul_q8_0_q8_0_seq2(w_bytes, w.scales, in_dim, out_dim, x, mut out, batch)
+        }
+        return matmul_q8_0_q8_0_seq(w_bytes, w.scales, in_dim, out_dim, x, mut out, batch)
+    }
+    if w.kind == 12u32 || w.kind == 14u32 {
+        if two_pass {
+            return matmul_unpacked_seq2(w, x, mut out, batch)
+        }
+        return matmul_unpacked_seq(w, x, mut out, batch)
+    }
+    false
+}
+
+/// Token-split Q8_0 fused matmul: chunks of tokens run on the task pool and
+/// write contiguous output rows, avoiding the transpose.
+pub fn matmul_q8_0_q8_0_tok_par(
+    w_bytes: [u8],
+    scales: [f32],
+    in_dim: u64,
+    out_dim: u64,
+    x: [f32],
+    mut out: [f32],
+    batch: u64,
+) -> bool needs { std.tasks.Tasks } {
+    if in_dim == 0u64 || out_dim == 0u64 || batch == 0u64 || in_dim % 32u64 != 0u64 {
+        return false
+    }
+    if x.len() < batch * in_dim || out.len() < batch * out_dim {
+        return false
+    }
+    let n_blocks: u64 = in_dim / 32u64
+    let row_bytes: u64 = n_blocks * 34u64
+    if w_bytes.len() < out_dim * row_bytes || scales.len() < out_dim * n_blocks {
+        return false
+    }
+    let qx: Vec<i8> = Vec.with_capacity(batch * in_dim)
+    for _ in 0..batch * in_dim {
+        qx.push(0i8)
+    }
+    let dx: Vec<f32> = qmd.embed_graph.zeros_f32(batch * n_blocks)
+    let sums: Vec<i32> = Vec.with_capacity(batch * n_blocks)
+    for _ in 0..batch * n_blocks {
+        sums.push(0i32)
+    }
+    for t in 0..batch {
+        let qd: [i8] = qx.slice_mut(t * in_dim, t * in_dim + in_dim)
+        let dd: [f32] = dx.slice_mut(t * n_blocks, t * n_blocks + n_blocks)
+        let sd: [i32] = sums.slice_mut(t * n_blocks, t * n_blocks + n_blocks)
+        if !quantize_q8_0(x[t * in_dim..t * in_dim + in_dim], mut qd, mut dd, mut sd) {
+            return false
+        }
+    }
+    let width: u64 = std.tasks.Tasks.width()
+    let chunk: u64 = if batch >= width * 4u64 { batch / (width * 4u64) } else { 1u64 }
+    std.tasks.par_for_chunks_mut(mut out[0..batch * out_dim], chunk * out_dim, |ci, mut rows| {
+        let t0: u64 = ci * chunk
+        let nt: u64 = rows.len() / out_dim
+        for r in 0..out_dim {
+            let w_row: [u8] = w_bytes[r * row_bytes..r * row_bytes + row_bytes]
+            let sc: [f32] = scales[r * n_blocks..r * n_blocks + n_blocks]
+            let tt: u64 = 0u64
+            while tt + 4u64 <= nt {
+                dot4_q8_0_row(w_row, sc, qx, dx, in_dim, n_blocks, t0 + tt, mut rows, r, out_dim, t0)
+                tt += 4u64
+            }
+            while tt < nt {
+                let t: u64 = t0 + tt
+                let xq: [i8] = qx[t * in_dim..t * in_dim + in_dim]
+                let xd: [f32] = dx[t * n_blocks..t * n_blocks + n_blocks]
+                rows[tt * out_dim + r] = dot_q8_0_q8_0(w_row, sc, xq, xd, n_blocks)
+                tt += 1u64
+            }
+        }
+    })
+    true
+}
+
+/// Quantize one f32 vector to two Q8_0 components: a coarse pass (`q_hi`,
+/// `d_hi`) and the residual pass (`q_lo`, `d_lo`). The sum of the two
+/// reconstructions has ~16 bits of precision per element, which keeps
+/// f32-activation parity while still using sdot.
+pub fn quantize_q8_0_2pass(
+    x: [f32],
+    mut q_hi: [i8],
+    mut d_hi: [f32],
+    mut sums_hi: [i32],
+    mut q_lo: [i8],
+    mut d_lo: [f32],
+    mut sums_lo: [i32],
+) -> bool {
+    let n: u64 = x.len()
+    if n == 0u64 || n % 32u64 != 0u64 {
+        return false
+    }
+    let n_blocks: u64 = n / 32u64
+    if q_hi.len() < n || q_lo.len() < n || d_hi.len() < n_blocks || d_lo.len() < n_blocks
+        || sums_hi.len() < n_blocks || sums_lo.len() < n_blocks {
+        return false
+    }
+    let res: Vec<f32> = qmd.embed_graph.zeros_f32(32u64)
+    let rd: [f32] = res.slice_mut(0u64, 32u64)
+    for b in 0..n_blocks {
+        let base: u64 = b * 32u64
+        let amax: f32 = block_amax(x, base)
+        let d: f32 = amax / 127.0f32
+        d_hi[b] = d
+        if d == 0.0f32 {
+            for j in 0..32u64 {
+                q_hi[base + j] = 0i8
+            }
+            sums_hi[b] = 0i32
+            d_lo[b] = 0.0f32
+            for j in 0..32u64 {
+                q_lo[base + j] = 0i8
+            }
+            sums_lo[b] = 0i32
+            continue
+        }
+        let inv: f32 = 1.0f32 / d
+        let sum: i32 = 0i32
+        let ramax: f32 = 0.0f32
+        for j in 0..32u64 {
+            let v: f32 = std.f32.round(x[base + j] * inv)
+            let q: i32 = clamp_i32(v.to_i32(), -127i32, 127i32)
+            q_hi[base + j] = q.to_i8()
+            sum += q
+            let r: f32 = x[base + j] - d * q.to_f32()
+            rd[j] = r
+            let ar: f32 = std.f32.abs(r)
+            if ar > ramax { ramax = ar }
+        }
+        sums_hi[b] = sum
+        let dl: f32 = ramax / 127.0f32
+        d_lo[b] = dl
+        if dl == 0.0f32 {
+            for j in 0..32u64 {
+                q_lo[base + j] = 0i8
+            }
+            sums_lo[b] = 0i32
+            continue
+        }
+        let linv: f32 = 1.0f32 / dl
+        let lsum: i32 = 0i32
+        for j in 0..32u64 {
+            let v: f32 = std.f32.round(rd[j] * linv)
+            let q: i32 = clamp_i32(v.to_i32(), -127i32, 127i32)
+            q_lo[base + j] = q.to_i8()
+            lsum += q
+        }
+        sums_lo[b] = lsum
+    }
+    true
+}
+
+/// Two-pass fused Q8_0 x Q8_0 dot.
+@inline(always)
+pub fn dot_q8_0_q8_0_2pass(
+    w_row: [u8],
+    scales: [f32],
+    xq_hi: [i8],
+    xd_hi: [f32],
+    xq_lo: [i8],
+    xd_lo: [f32],
+    n_blocks: u64,
+) -> f32 {
+    let zero: simd<i32, 4> = std.simd.i32x4.splat(0)
+    let acc0: simd<f32, 4> = std.simd.f32x4.splat(0.0f32)
+    let acc1: simd<f32, 4> = std.simd.f32x4.splat(0.0f32)
+    let b: u64 = 0u64
+    while b + 2u64 <= n_blocks {
+        let wa: simd<i8, 16> = std.simd.i8x16.load(w_row, b * 34u64 + 2u64)
+        let wb: simd<i8, 16> = std.simd.i8x16.load(w_row, b * 34u64 + 18u64)
+        let bo: u64 = b * 32u64
+        let sha: simd<i32, 4> = std.simd.i8x16.sdot(std.simd.i8x16.sdot(zero, wa, std.simd.i8x16.load_slice(xq_hi, bo)), wb, std.simd.i8x16.load_slice(xq_hi, bo + 16u64))
+        let sla: simd<i32, 4> = std.simd.i8x16.sdot(std.simd.i8x16.sdot(zero, wa, std.simd.i8x16.load_slice(xq_lo, bo)), wb, std.simd.i8x16.load_slice(xq_lo, bo + 16u64))
+        let sw: f32 = scales[b]
+        acc0 = std.simd.f32x4.fma(std.simd.i32x4.to_f32(sha), std.simd.f32x4.splat(sw * xd_hi[b]), acc0)
+        acc0 = std.simd.f32x4.fma(std.simd.i32x4.to_f32(sla), std.simd.f32x4.splat(sw * xd_lo[b]), acc0)
+        let b1: u64 = b + 1u64
+        let wa1: simd<i8, 16> = std.simd.i8x16.load(w_row, b1 * 34u64 + 2u64)
+        let wb1: simd<i8, 16> = std.simd.i8x16.load(w_row, b1 * 34u64 + 18u64)
+        let bo1: u64 = b1 * 32u64
+        let sha1: simd<i32, 4> = std.simd.i8x16.sdot(std.simd.i8x16.sdot(zero, wa1, std.simd.i8x16.load_slice(xq_hi, bo1)), wb1, std.simd.i8x16.load_slice(xq_hi, bo1 + 16u64))
+        let sla1: simd<i32, 4> = std.simd.i8x16.sdot(std.simd.i8x16.sdot(zero, wa1, std.simd.i8x16.load_slice(xq_lo, bo1)), wb1, std.simd.i8x16.load_slice(xq_lo, bo1 + 16u64))
+        let sw1: f32 = scales[b1]
+        acc1 = std.simd.f32x4.fma(std.simd.i32x4.to_f32(sha1), std.simd.f32x4.splat(sw1 * xd_hi[b1]), acc1)
+        acc1 = std.simd.f32x4.fma(std.simd.i32x4.to_f32(sla1), std.simd.f32x4.splat(sw1 * xd_lo[b1]), acc1)
+        b += 2u64
+    }
+    let total: simd<f32, 4> = std.simd.f32x4.add(acc0, acc1)
+    if b < n_blocks {
+        let wa: simd<i8, 16> = std.simd.i8x16.load(w_row, b * 34u64 + 2u64)
+        let wb: simd<i8, 16> = std.simd.i8x16.load(w_row, b * 34u64 + 18u64)
+        let bo: u64 = b * 32u64
+        let sha: simd<i32, 4> = std.simd.i8x16.sdot(std.simd.i8x16.sdot(zero, wa, std.simd.i8x16.load_slice(xq_hi, bo)), wb, std.simd.i8x16.load_slice(xq_hi, bo + 16u64))
+        let sla: simd<i32, 4> = std.simd.i8x16.sdot(std.simd.i8x16.sdot(zero, wa, std.simd.i8x16.load_slice(xq_lo, bo)), wb, std.simd.i8x16.load_slice(xq_lo, bo + 16u64))
+        let sw: f32 = scales[b]
+        let t2: simd<f32, 4> = std.simd.f32x4.fma(std.simd.i32x4.to_f32(sha), std.simd.f32x4.splat(sw * xd_hi[b]), total)
+        return std.simd.f32x4.reduce_add(std.simd.f32x4.fma(std.simd.i32x4.to_f32(sla), std.simd.f32x4.splat(sw * xd_lo[b]), t2))
+    }
+    std.simd.f32x4.reduce_add(total)
+}
+
+/// Token-split two-pass Q8_0 matmul (f32-activation parity).
+pub fn matmul_q8_0_q8_0_tok_par2(
+    w_bytes: [u8],
+    scales: [f32],
+    in_dim: u64,
+    out_dim: u64,
+    x: [f32],
+    mut out: [f32],
+    batch: u64,
+) -> bool needs { std.tasks.Tasks } {
+    if in_dim == 0u64 || out_dim == 0u64 || batch == 0u64 || in_dim % 32u64 != 0u64 {
+        return false
+    }
+    if x.len() < batch * in_dim || out.len() < batch * out_dim {
+        return false
+    }
+    let n_blocks: u64 = in_dim / 32u64
+    let row_bytes: u64 = n_blocks * 34u64
+    if w_bytes.len() < out_dim * row_bytes || scales.len() < out_dim * n_blocks {
+        return false
+    }
+    let qhi: Vec<i8> = Vec.with_capacity(batch * in_dim)
+    let qlo: Vec<i8> = Vec.with_capacity(batch * in_dim)
+    for _ in 0..batch * in_dim {
+        qhi.push(0i8)
+        qlo.push(0i8)
+    }
+    let dhi: Vec<f32> = qmd.embed_graph.zeros_f32(batch * n_blocks)
+    let dlo: Vec<f32> = qmd.embed_graph.zeros_f32(batch * n_blocks)
+    let shi: Vec<i32> = Vec.with_capacity(batch * n_blocks)
+    let slo: Vec<i32> = Vec.with_capacity(batch * n_blocks)
+    for _ in 0..batch * n_blocks {
+        shi.push(0i32)
+        slo.push(0i32)
+    }
+    for t in 0..batch {
+        let q1: [i8] = qhi.slice_mut(t * in_dim, t * in_dim + in_dim)
+        let d1: [f32] = dhi.slice_mut(t * n_blocks, t * n_blocks + n_blocks)
+        let s1: [i32] = shi.slice_mut(t * n_blocks, t * n_blocks + n_blocks)
+        let q2: [i8] = qlo.slice_mut(t * in_dim, t * in_dim + in_dim)
+        let d2: [f32] = dlo.slice_mut(t * n_blocks, t * n_blocks + n_blocks)
+        let s2: [i32] = slo.slice_mut(t * n_blocks, t * n_blocks + n_blocks)
+        if !quantize_q8_0_2pass(x[t * in_dim..t * in_dim + in_dim], mut q1, mut d1, mut s1, mut q2, mut d2, mut s2) {
+            return false
+        }
+    }
+    let width: u64 = std.tasks.Tasks.width()
+    let chunk: u64 = if batch >= width * 4u64 { batch / (width * 4u64) } else { 1u64 }
+    std.tasks.par_for_chunks_mut(mut out[0..batch * out_dim], chunk * out_dim, |ci, mut rows| {
+        let t0: u64 = ci * chunk
+        let nt: u64 = rows.len() / out_dim
+        for r in 0..out_dim {
+            let w_row: [u8] = w_bytes[r * row_bytes..r * row_bytes + row_bytes]
+            let sc: [f32] = scales[r * n_blocks..r * n_blocks + n_blocks]
+            let tt: u64 = 0u64
+            while tt + 4u64 <= nt {
+                dot4_q8_0_row_2pass(w_row, sc, qhi, dhi, qlo, dlo, in_dim, n_blocks, t0 + tt, mut rows, r, out_dim, t0)
+                tt += 4u64
+            }
+            while tt < nt {
+                let t: u64 = t0 + tt
+                let xh: [i8] = qhi[t * in_dim..t * in_dim + in_dim]
+                let dh: [f32] = dhi[t * n_blocks..t * n_blocks + n_blocks]
+                let xl: [i8] = qlo[t * in_dim..t * in_dim + in_dim]
+                let dl: [f32] = dlo[t * n_blocks..t * n_blocks + n_blocks]
+                rows[tt * out_dim + r] = dot_q8_0_q8_0_2pass(w_row, sc, xh, dh, xl, dl, n_blocks)
+                tt += 1u64
+            }
+        }
+    })
+    true
+}
+
+/// Sequential two-pass Q8_0 matmul (f32-activation parity).
+pub fn matmul_q8_0_q8_0_seq2(
+    w_bytes: [u8],
+    scales: [f32],
+    in_dim: u64,
+    out_dim: u64,
+    x: [f32],
+    mut out: [f32],
+    batch: u64,
+) -> bool {
+    if in_dim == 0u64 || out_dim == 0u64 || batch == 0u64 || in_dim % 32u64 != 0u64 {
+        return false
+    }
+    if x.len() < batch * in_dim || out.len() < batch * out_dim {
+        return false
+    }
+    let n_blocks: u64 = in_dim / 32u64
+    let row_bytes: u64 = n_blocks * 34u64
+    if w_bytes.len() < out_dim * row_bytes || scales.len() < out_dim * n_blocks {
+        return false
+    }
+    let qhi: Vec<i8> = Vec.with_capacity(batch * in_dim)
+    let qlo: Vec<i8> = Vec.with_capacity(batch * in_dim)
+    for _ in 0..batch * in_dim {
+        qhi.push(0i8)
+        qlo.push(0i8)
+    }
+    let dhi: Vec<f32> = qmd.embed_graph.zeros_f32(batch * n_blocks)
+    let dlo: Vec<f32> = qmd.embed_graph.zeros_f32(batch * n_blocks)
+    let shi: Vec<i32> = Vec.with_capacity(batch * n_blocks)
+    let slo: Vec<i32> = Vec.with_capacity(batch * n_blocks)
+    for _ in 0..batch * n_blocks {
+        shi.push(0i32)
+        slo.push(0i32)
+    }
+    for t in 0..batch {
+        let q1: [i8] = qhi.slice_mut(t * in_dim, t * in_dim + in_dim)
+        let d1: [f32] = dhi.slice_mut(t * n_blocks, t * n_blocks + n_blocks)
+        let s1: [i32] = shi.slice_mut(t * n_blocks, t * n_blocks + n_blocks)
+        let q2: [i8] = qlo.slice_mut(t * in_dim, t * in_dim + in_dim)
+        let d2: [f32] = dlo.slice_mut(t * n_blocks, t * n_blocks + n_blocks)
+        let s2: [i32] = slo.slice_mut(t * n_blocks, t * n_blocks + n_blocks)
+        if !quantize_q8_0_2pass(x[t * in_dim..t * in_dim + in_dim], mut q1, mut d1, mut s1, mut q2, mut d2, mut s2) {
+            return false
+        }
+    }
+    for r in 0..out_dim {
+        let w_row: [u8] = w_bytes[r * row_bytes..r * row_bytes + row_bytes]
+        let sc: [f32] = scales[r * n_blocks..r * n_blocks + n_blocks]
+        for t in 0..batch {
+            let xh: [i8] = qhi[t * in_dim..t * in_dim + in_dim]
+            let dh: [f32] = dhi[t * n_blocks..t * n_blocks + n_blocks]
+            let xl: [i8] = qlo[t * in_dim..t * in_dim + in_dim]
+            let dl: [f32] = dlo[t * n_blocks..t * n_blocks + n_blocks]
+            out[t * out_dim + r] = dot_q8_0_q8_0_2pass(w_row, sc, xh, dh, xl, dl, n_blocks)
+        }
+    }
+    true
+}
+
+@inline(always)
+pub fn dot4_q4k_q8_0_2pass(
+    q: [i8],
+    scales: [f32],
+    mins: [f32],
+    xh: [i8],
+    dh: [f32],
+    xl: [i8],
+    dl: [f32],
+    xm: [f32],
+    in_dim: u64,
+    n_groups: u64,
+    t0: u64,
+    mut out: [f32],
+    out_base: u64,
+    out_stride: u64,
+) {
+    let zero: simd<i32, 4> = std.simd.i32x4.splat(0)
+    let h0: simd<f32, 4> = std.simd.f32x4.splat(0.0f32)
+    let l0: simd<f32, 4> = std.simd.f32x4.splat(0.0f32)
+    let m0: f32 = 0.0f32
+    let h1: simd<f32, 4> = std.simd.f32x4.splat(0.0f32)
+    let l1: simd<f32, 4> = std.simd.f32x4.splat(0.0f32)
+    let m1: f32 = 0.0f32
+    let h2: simd<f32, 4> = std.simd.f32x4.splat(0.0f32)
+    let l2: simd<f32, 4> = std.simd.f32x4.splat(0.0f32)
+    let m2: f32 = 0.0f32
+    let h3: simd<f32, 4> = std.simd.f32x4.splat(0.0f32)
+    let l3: simd<f32, 4> = std.simd.f32x4.splat(0.0f32)
+    let m3: f32 = 0.0f32
+    let x0: u64 = (t0 + 0u64) * in_dim
+    let d0: u64 = (t0 + 0u64) * n_groups
+    let x1: u64 = (t0 + 1u64) * in_dim
+    let d1: u64 = (t0 + 1u64) * n_groups
+    let x2: u64 = (t0 + 2u64) * in_dim
+    let d2: u64 = (t0 + 2u64) * n_groups
+    let x3: u64 = (t0 + 3u64) * in_dim
+    let d3: u64 = (t0 + 3u64) * n_groups
+    let g: u64 = 0u64
+    while g < n_groups {
+        let qa: simd<i8, 16> = std.simd.i8x16.load_slice(q, g * 32u64)
+        let qb: simd<i8, 16> = std.simd.i8x16.load_slice(q, g * 32u64 + 16u64)
+        let bo: u64 = g * 32u64
+        let sc: f32 = scales[g]
+        let mn: f32 = mins[g]
+        let sha0: simd<i32, 4> = std.simd.i8x16.sdot(std.simd.i8x16.sdot(zero, qa, std.simd.i8x16.load_slice(xh, x0 + bo)), qb, std.simd.i8x16.load_slice(xh, x0 + bo + 16u64))
+        let sla0: simd<i32, 4> = std.simd.i8x16.sdot(std.simd.i8x16.sdot(zero, qa, std.simd.i8x16.load_slice(xl, x0 + bo)), qb, std.simd.i8x16.load_slice(xl, x0 + bo + 16u64))
+        h0 = std.simd.f32x4.fma(std.simd.i32x4.to_f32(sha0), std.simd.f32x4.splat(sc * dh[d0 + g]), h0)
+        l0 = std.simd.f32x4.fma(std.simd.i32x4.to_f32(sla0), std.simd.f32x4.splat(sc * dl[d0 + g]), l0)
+        m0 += mn * xm[d0 + g]
+        let sha1: simd<i32, 4> = std.simd.i8x16.sdot(std.simd.i8x16.sdot(zero, qa, std.simd.i8x16.load_slice(xh, x1 + bo)), qb, std.simd.i8x16.load_slice(xh, x1 + bo + 16u64))
+        let sla1: simd<i32, 4> = std.simd.i8x16.sdot(std.simd.i8x16.sdot(zero, qa, std.simd.i8x16.load_slice(xl, x1 + bo)), qb, std.simd.i8x16.load_slice(xl, x1 + bo + 16u64))
+        h1 = std.simd.f32x4.fma(std.simd.i32x4.to_f32(sha1), std.simd.f32x4.splat(sc * dh[d1 + g]), h1)
+        l1 = std.simd.f32x4.fma(std.simd.i32x4.to_f32(sla1), std.simd.f32x4.splat(sc * dl[d1 + g]), l1)
+        m1 += mn * xm[d1 + g]
+        let sha2: simd<i32, 4> = std.simd.i8x16.sdot(std.simd.i8x16.sdot(zero, qa, std.simd.i8x16.load_slice(xh, x2 + bo)), qb, std.simd.i8x16.load_slice(xh, x2 + bo + 16u64))
+        let sla2: simd<i32, 4> = std.simd.i8x16.sdot(std.simd.i8x16.sdot(zero, qa, std.simd.i8x16.load_slice(xl, x2 + bo)), qb, std.simd.i8x16.load_slice(xl, x2 + bo + 16u64))
+        h2 = std.simd.f32x4.fma(std.simd.i32x4.to_f32(sha2), std.simd.f32x4.splat(sc * dh[d2 + g]), h2)
+        l2 = std.simd.f32x4.fma(std.simd.i32x4.to_f32(sla2), std.simd.f32x4.splat(sc * dl[d2 + g]), l2)
+        m2 += mn * xm[d2 + g]
+        let sha3: simd<i32, 4> = std.simd.i8x16.sdot(std.simd.i8x16.sdot(zero, qa, std.simd.i8x16.load_slice(xh, x3 + bo)), qb, std.simd.i8x16.load_slice(xh, x3 + bo + 16u64))
+        let sla3: simd<i32, 4> = std.simd.i8x16.sdot(std.simd.i8x16.sdot(zero, qa, std.simd.i8x16.load_slice(xl, x3 + bo)), qb, std.simd.i8x16.load_slice(xl, x3 + bo + 16u64))
+        h3 = std.simd.f32x4.fma(std.simd.i32x4.to_f32(sha3), std.simd.f32x4.splat(sc * dh[d3 + g]), h3)
+        l3 = std.simd.f32x4.fma(std.simd.i32x4.to_f32(sla3), std.simd.f32x4.splat(sc * dl[d3 + g]), l3)
+        m3 += mn * xm[d3 + g]
+        g += 1u64
+    }
+    out[out_base + 0u64 * out_stride] = std.simd.f32x4.reduce_add(std.simd.f32x4.add(h0, l0)) - m0
+    out[out_base + 1u64 * out_stride] = std.simd.f32x4.reduce_add(std.simd.f32x4.add(h1, l1)) - m1
+    out[out_base + 2u64 * out_stride] = std.simd.f32x4.reduce_add(std.simd.f32x4.add(h2, l2)) - m2
+    out[out_base + 3u64 * out_stride] = std.simd.f32x4.reduce_add(std.simd.f32x4.add(h3, l3)) - m3
+}
+
+@inline(always)
+pub fn dot4_q6k_q8_0_2pass(
+    q: [i8],
+    scales: [f32],
+    xh: [i8],
+    dh: [f32],
+    xl: [i8],
+    dl: [f32],
+    in_dim: u64,
+    n_groups: u64,
+    t0: u64,
+    mut out: [f32],
+    out_base: u64,
+    out_stride: u64,
+) {
+    let zero: simd<i32, 4> = std.simd.i32x4.splat(0)
+    let h0: simd<f32, 4> = std.simd.f32x4.splat(0.0f32)
+    let l0: simd<f32, 4> = std.simd.f32x4.splat(0.0f32)
+    let h1: simd<f32, 4> = std.simd.f32x4.splat(0.0f32)
+    let l1: simd<f32, 4> = std.simd.f32x4.splat(0.0f32)
+    let h2: simd<f32, 4> = std.simd.f32x4.splat(0.0f32)
+    let l2: simd<f32, 4> = std.simd.f32x4.splat(0.0f32)
+    let h3: simd<f32, 4> = std.simd.f32x4.splat(0.0f32)
+    let l3: simd<f32, 4> = std.simd.f32x4.splat(0.0f32)
+    let x0: u64 = (t0 + 0u64) * in_dim
+    let d0: u64 = (t0 + 0u64) * (n_groups / 2u64)
+    let x1: u64 = (t0 + 1u64) * in_dim
+    let d1: u64 = (t0 + 1u64) * (n_groups / 2u64)
+    let x2: u64 = (t0 + 2u64) * in_dim
+    let d2: u64 = (t0 + 2u64) * (n_groups / 2u64)
+    let x3: u64 = (t0 + 3u64) * in_dim
+    let d3: u64 = (t0 + 3u64) * (n_groups / 2u64)
+    let g: u64 = 0u64
+    while g < n_groups {
+        let qa: simd<i8, 16> = std.simd.i8x16.load_slice(q, g * 16u64)
+        let bo: u64 = g * 16u64
+        let sc: f32 = scales[g]
+        let gb: u64 = g / 2u64
+        let sha0: simd<i32, 4> = std.simd.i8x16.sdot(zero, qa, std.simd.i8x16.load_slice(xh, x0 + bo))
+        let sla0: simd<i32, 4> = std.simd.i8x16.sdot(zero, qa, std.simd.i8x16.load_slice(xl, x0 + bo))
+        h0 = std.simd.f32x4.fma(std.simd.i32x4.to_f32(sha0), std.simd.f32x4.splat(sc * dh[d0 + gb]), h0)
+        l0 = std.simd.f32x4.fma(std.simd.i32x4.to_f32(sla0), std.simd.f32x4.splat(sc * dl[d0 + gb]), l0)
+        let sha1: simd<i32, 4> = std.simd.i8x16.sdot(zero, qa, std.simd.i8x16.load_slice(xh, x1 + bo))
+        let sla1: simd<i32, 4> = std.simd.i8x16.sdot(zero, qa, std.simd.i8x16.load_slice(xl, x1 + bo))
+        h1 = std.simd.f32x4.fma(std.simd.i32x4.to_f32(sha1), std.simd.f32x4.splat(sc * dh[d1 + gb]), h1)
+        l1 = std.simd.f32x4.fma(std.simd.i32x4.to_f32(sla1), std.simd.f32x4.splat(sc * dl[d1 + gb]), l1)
+        let sha2: simd<i32, 4> = std.simd.i8x16.sdot(zero, qa, std.simd.i8x16.load_slice(xh, x2 + bo))
+        let sla2: simd<i32, 4> = std.simd.i8x16.sdot(zero, qa, std.simd.i8x16.load_slice(xl, x2 + bo))
+        h2 = std.simd.f32x4.fma(std.simd.i32x4.to_f32(sha2), std.simd.f32x4.splat(sc * dh[d2 + gb]), h2)
+        l2 = std.simd.f32x4.fma(std.simd.i32x4.to_f32(sla2), std.simd.f32x4.splat(sc * dl[d2 + gb]), l2)
+        let sha3: simd<i32, 4> = std.simd.i8x16.sdot(zero, qa, std.simd.i8x16.load_slice(xh, x3 + bo))
+        let sla3: simd<i32, 4> = std.simd.i8x16.sdot(zero, qa, std.simd.i8x16.load_slice(xl, x3 + bo))
+        h3 = std.simd.f32x4.fma(std.simd.i32x4.to_f32(sha3), std.simd.f32x4.splat(sc * dh[d3 + gb]), h3)
+        l3 = std.simd.f32x4.fma(std.simd.i32x4.to_f32(sla3), std.simd.f32x4.splat(sc * dl[d3 + gb]), l3)
+        g += 1u64
+    }
+    out[out_base + 0u64 * out_stride] = std.simd.f32x4.reduce_add(std.simd.f32x4.add(h0, l0))
+    out[out_base + 1u64 * out_stride] = std.simd.f32x4.reduce_add(std.simd.f32x4.add(h1, l1))
+    out[out_base + 2u64 * out_stride] = std.simd.f32x4.reduce_add(std.simd.f32x4.add(h2, l2))
+    out[out_base + 3u64 * out_stride] = std.simd.f32x4.reduce_add(std.simd.f32x4.add(h3, l3))
+}
+
+/// Two-pass fused Q4_K x Q8_0 dot over `n_groups` 32-element groups.
+@inline(always)
+pub fn dot_q4k_q8_0_2pass(
+    q: [i8],
+    scales: [f32],
+    mins: [f32],
+    xh: [i8],
+    dh: [f32],
+    xl: [i8],
+    dl: [f32],
+    xm: [f32],
+    n_groups: u64,
+) -> f32 {
+    let zero: simd<i32, 4> = std.simd.i32x4.splat(0)
+    let a0: simd<f32, 4> = std.simd.f32x4.splat(0.0f32)
+    let a1: simd<f32, 4> = std.simd.f32x4.splat(0.0f32)
+    let a2: simd<f32, 4> = std.simd.f32x4.splat(0.0f32)
+    let a3: simd<f32, 4> = std.simd.f32x4.splat(0.0f32)
+    let m0: f32 = 0.0f32
+    let m1: f32 = 0.0f32
+    let g: u64 = 0u64
+    while g + 2u64 <= n_groups {
+        let g0: u64 = g + 0u64
+        let qa0: simd<i8, 16> = std.simd.i8x16.load_slice(q, g0 * 32u64)
+        let qb0: simd<i8, 16> = std.simd.i8x16.load_slice(q, g0 * 32u64 + 16u64)
+        let bo0: u64 = g0 * 32u64
+        let sha0: simd<i32, 4> = std.simd.i8x16.sdot(std.simd.i8x16.sdot(zero, qa0, std.simd.i8x16.load_slice(xh, bo0)), qb0, std.simd.i8x16.load_slice(xh, bo0 + 16u64))
+        let sla0: simd<i32, 4> = std.simd.i8x16.sdot(std.simd.i8x16.sdot(zero, qa0, std.simd.i8x16.load_slice(xl, bo0)), qb0, std.simd.i8x16.load_slice(xl, bo0 + 16u64))
+        let sc0: f32 = scales[g0]
+        a0 = std.simd.f32x4.fma(std.simd.i32x4.to_f32(sha0), std.simd.f32x4.splat(sc0 * dh[g0]), a0)
+        a1 = std.simd.f32x4.fma(std.simd.i32x4.to_f32(sla0), std.simd.f32x4.splat(sc0 * dl[g0]), a1)
+        m0 += mins[g0] * xm[g0]
+        let g1: u64 = g + 1u64
+        let qa1: simd<i8, 16> = std.simd.i8x16.load_slice(q, g1 * 32u64)
+        let qb1: simd<i8, 16> = std.simd.i8x16.load_slice(q, g1 * 32u64 + 16u64)
+        let bo1: u64 = g1 * 32u64
+        let sha1: simd<i32, 4> = std.simd.i8x16.sdot(std.simd.i8x16.sdot(zero, qa1, std.simd.i8x16.load_slice(xh, bo1)), qb1, std.simd.i8x16.load_slice(xh, bo1 + 16u64))
+        let sla1: simd<i32, 4> = std.simd.i8x16.sdot(std.simd.i8x16.sdot(zero, qa1, std.simd.i8x16.load_slice(xl, bo1)), qb1, std.simd.i8x16.load_slice(xl, bo1 + 16u64))
+        let sc1: f32 = scales[g1]
+        a2 = std.simd.f32x4.fma(std.simd.i32x4.to_f32(sha1), std.simd.f32x4.splat(sc1 * dh[g1]), a2)
+        a3 = std.simd.f32x4.fma(std.simd.i32x4.to_f32(sla1), std.simd.f32x4.splat(sc1 * dl[g1]), a3)
+        m1 += mins[g1] * xm[g1]
+        g += 2u64
+    }
+    let total: f32 = std.simd.f32x4.reduce_add(std.simd.f32x4.add(std.simd.f32x4.add(a0, a1), std.simd.f32x4.add(a2, a3))) - (m0 + m1)
+    while g < n_groups {
+        let qa: simd<i8, 16> = std.simd.i8x16.load_slice(q, g * 32u64)
+        let qb: simd<i8, 16> = std.simd.i8x16.load_slice(q, g * 32u64 + 16u64)
+        let bo: u64 = g * 32u64
+        let sha: simd<i32, 4> = std.simd.i8x16.sdot(std.simd.i8x16.sdot(zero, qa, std.simd.i8x16.load_slice(xh, bo)), qb, std.simd.i8x16.load_slice(xh, bo + 16u64))
+        let sla: simd<i32, 4> = std.simd.i8x16.sdot(std.simd.i8x16.sdot(zero, qa, std.simd.i8x16.load_slice(xl, bo)), qb, std.simd.i8x16.load_slice(xl, bo + 16u64))
+        let sc: f32 = scales[g]
+        let tv: simd<f32, 4> = std.simd.f32x4.fma(std.simd.i32x4.to_f32(sha), std.simd.f32x4.splat(sc * dh[g]), std.simd.f32x4.splat(0.0f32))
+        let tv2: simd<f32, 4> = std.simd.f32x4.fma(std.simd.i32x4.to_f32(sla), std.simd.f32x4.splat(sc * dl[g]), tv)
+        total += std.simd.f32x4.reduce_add(tv2) - mins[g] * xm[g]
+        g += 1u64
+    }
+    total
+}
+
+/// Two-pass fused Q6_K x Q8_0 dot over `n_groups` 16-element groups.
+@inline(always)
+pub fn dot_q6k_q8_0_2pass(
+    q: [i8],
+    scales: [f32],
+    xh: [i8],
+    dh: [f32],
+    xl: [i8],
+    dl: [f32],
+    n_groups: u64,
+) -> f32 {
+    let zero: simd<i32, 4> = std.simd.i32x4.splat(0)
+    let a0: simd<f32, 4> = std.simd.f32x4.splat(0.0f32)
+    let a1: simd<f32, 4> = std.simd.f32x4.splat(0.0f32)
+    let a2: simd<f32, 4> = std.simd.f32x4.splat(0.0f32)
+    let a3: simd<f32, 4> = std.simd.f32x4.splat(0.0f32)
+    let g: u64 = 0u64
+    while g + 2u64 <= n_groups {
+        let g0: u64 = g + 0u64
+        let qa0: simd<i8, 16> = std.simd.i8x16.load_slice(q, g0 * 16u64)
+        let bo0: u64 = g0 * 16u64
+        let sha0: simd<i32, 4> = std.simd.i8x16.sdot(zero, qa0, std.simd.i8x16.load_slice(xh, bo0))
+        let sla0: simd<i32, 4> = std.simd.i8x16.sdot(zero, qa0, std.simd.i8x16.load_slice(xl, bo0))
+        let sc0: f32 = scales[g0]
+        a0 = std.simd.f32x4.fma(std.simd.i32x4.to_f32(sha0), std.simd.f32x4.splat(sc0 * dh[g0 / 2u64]), a0)
+        a1 = std.simd.f32x4.fma(std.simd.i32x4.to_f32(sla0), std.simd.f32x4.splat(sc0 * dl[g0 / 2u64]), a1)
+        let g1: u64 = g + 1u64
+        let qa1: simd<i8, 16> = std.simd.i8x16.load_slice(q, g1 * 16u64)
+        let bo1: u64 = g1 * 16u64
+        let sha1: simd<i32, 4> = std.simd.i8x16.sdot(zero, qa1, std.simd.i8x16.load_slice(xh, bo1))
+        let sla1: simd<i32, 4> = std.simd.i8x16.sdot(zero, qa1, std.simd.i8x16.load_slice(xl, bo1))
+        let sc1: f32 = scales[g1]
+        a2 = std.simd.f32x4.fma(std.simd.i32x4.to_f32(sha1), std.simd.f32x4.splat(sc1 * dh[g1 / 2u64]), a2)
+        a3 = std.simd.f32x4.fma(std.simd.i32x4.to_f32(sla1), std.simd.f32x4.splat(sc1 * dl[g1 / 2u64]), a3)
+        g += 2u64
+    }
+    let total: f32 = std.simd.f32x4.reduce_add(std.simd.f32x4.add(std.simd.f32x4.add(a0, a1), std.simd.f32x4.add(a2, a3)))
+    while g < n_groups {
+        let qa: simd<i8, 16> = std.simd.i8x16.load_slice(q, g * 16u64)
+        let bo: u64 = g * 16u64
+        let sha: simd<i32, 4> = std.simd.i8x16.sdot(zero, qa, std.simd.i8x16.load_slice(xh, bo))
+        let sla: simd<i32, 4> = std.simd.i8x16.sdot(zero, qa, std.simd.i8x16.load_slice(xl, bo))
+        let sc: f32 = scales[g]
+        let tv: simd<f32, 4> = std.simd.f32x4.fma(std.simd.i32x4.to_f32(sha), std.simd.f32x4.splat(sc * dh[g / 2u64]), std.simd.f32x4.splat(0.0f32))
+        let tv2: simd<f32, 4> = std.simd.f32x4.fma(std.simd.i32x4.to_f32(sla), std.simd.f32x4.splat(sc * dl[g / 2u64]), tv)
+        total += std.simd.f32x4.reduce_add(tv2)
+        g += 1u64
+    }
+    total
+}
+
+/// Row-parallel two-pass matmul against an unpacked Q4_K/Q6_K matrix.
+pub fn matmul_unpacked_par2(
+    m: FastWeight,
+    x: [f32],
+    mut out: [f32],
+    batch: u64,
+) -> bool needs { std.tasks.Tasks } {
+    let in_dim: u64 = m.in_dim
+    let out_dim: u64 = m.out_dim
+    if in_dim == 0u64 || out_dim == 0u64 || batch == 0u64 || in_dim % 32u64 != 0u64 {
+        return false
+    }
+    if x.len() < batch * in_dim || out.len() < batch * out_dim || m.q.len() < out_dim * in_dim {
+        return false
+    }
+    let n_blocks: u64 = in_dim / 32u64
+    let qhi: Vec<i8> = Vec.with_capacity(batch * in_dim)
+    let qlo: Vec<i8> = Vec.with_capacity(batch * in_dim)
+    for _ in 0..batch * in_dim {
+        qhi.push(0i8)
+        qlo.push(0i8)
+    }
+    let dhi: Vec<f32> = qmd.embed_graph.zeros_f32(batch * n_blocks)
+    let dlo: Vec<f32> = qmd.embed_graph.zeros_f32(batch * n_blocks)
+    let shi: Vec<i32> = Vec.with_capacity(batch * n_blocks)
+    let slo: Vec<i32> = Vec.with_capacity(batch * n_blocks)
+    for _ in 0..batch * n_blocks {
+        shi.push(0i32)
+        slo.push(0i32)
+    }
+    for t in 0..batch {
+        let q1: [i8] = qhi.slice_mut(t * in_dim, t * in_dim + in_dim)
+        let d1: [f32] = dhi.slice_mut(t * n_blocks, t * n_blocks + n_blocks)
+        let s1: [i32] = shi.slice_mut(t * n_blocks, t * n_blocks + n_blocks)
+        let q2: [i8] = qlo.slice_mut(t * in_dim, t * in_dim + in_dim)
+        let d2: [f32] = dlo.slice_mut(t * n_blocks, t * n_blocks + n_blocks)
+        let s2: [i32] = slo.slice_mut(t * n_blocks, t * n_blocks + n_blocks)
+        if !quantize_q8_0_2pass(x[t * in_dim..t * in_dim + in_dim], mut q1, mut d1, mut s1, mut q2, mut d2, mut s2) {
+            return false
+        }
+    }
+    let xm: Vec<f32> = qmd.embed_graph.zeros_f32(batch * n_blocks)
+    for i in 0..batch * n_blocks {
+        xm[i] = dhi[i] * shi[i].to_f32() + dlo[i] * slo[i].to_f32()
+    }
+    let width: u64 = std.tasks.Tasks.width()
+    let rows_per_chunk: u64 = if out_dim >= width * 8u64 { out_dim / (width * 8u64) } else { 1u64 }
+    let tmp: Vec<f32> = qmd.embed_graph.zeros_f32(out_dim * batch)
+    let chunk_elems: u64 = rows_per_chunk * batch
+    let q4k: bool = m.kind == 12u32
+    let g_per_row: u64 = if q4k { in_dim / 32u64 } else { in_dim / 16u64 }
+    std.tasks.par_for_chunks_mut(mut tmp[0..out_dim * batch], chunk_elems, |chunk_idx, mut rows| {
+        let r0: u64 = chunk_idx * rows_per_chunk
+        let nr: u64 = rows.len() / batch
+        for rr in 0..nr {
+            let r: u64 = r0 + rr
+            let q_row: [i8] = m.q[r * in_dim..r * in_dim + in_dim]
+            let sc_row: [f32] = m.scales[r * g_per_row..r * g_per_row + g_per_row]
+            if q4k {
+                let mn_row: [f32] = m.mins[r * g_per_row..r * g_per_row + g_per_row]
+                let t: u64 = 0u64
+                while t + 4u64 <= batch {
+                    dot4_q4k_q8_0_2pass(q_row, sc_row, mn_row, qhi, dhi, qlo, dlo, xm, in_dim, n_blocks, t, mut rows, rr * batch + t, 1u64)
+                    t += 4u64
+                }
+                while t < batch {
+                    let xh: [i8] = qhi[t * in_dim..t * in_dim + in_dim]
+                    let dh: [f32] = dhi[t * n_blocks..t * n_blocks + n_blocks]
+                    let xl: [i8] = qlo[t * in_dim..t * in_dim + in_dim]
+                    let dl: [f32] = dlo[t * n_blocks..t * n_blocks + n_blocks]
+                    let xmt: [f32] = xm[t * n_blocks..t * n_blocks + n_blocks]
+                    rows[rr * batch + t] = dot_q4k_q8_0_2pass(q_row, sc_row, mn_row, xh, dh, xl, dl, xmt, n_blocks)
+                    t += 1u64
+                }
+            } else {
+                let t: u64 = 0u64
+                while t + 4u64 <= batch {
+                    dot4_q6k_q8_0_2pass(q_row, sc_row, qhi, dhi, qlo, dlo, in_dim, g_per_row, t, mut rows, rr * batch + t, 1u64)
+                    t += 4u64
+                }
+                while t < batch {
+                    let xh: [i8] = qhi[t * in_dim..t * in_dim + in_dim]
+                    let dh: [f32] = dhi[t * n_blocks..t * n_blocks + n_blocks]
+                    let xl: [i8] = qlo[t * in_dim..t * in_dim + in_dim]
+                    let dl: [f32] = dlo[t * n_blocks..t * n_blocks + n_blocks]
+                    rows[rr * batch + t] = dot_q6k_q8_0_2pass(q_row, sc_row, xh, dh, xl, dl, g_per_row)
+                    t += 1u64
+                }
+            }
+        }
+    })
+    if batch == 1u64 {
+        for r in 0..out_dim {
+            out[r] = tmp[r]
+        }
+    } else {
+        for r in 0..out_dim {
+            for t in 0..batch {
+                out[t * out_dim + r] = tmp[r * batch + t]
+            }
+        }
+    }
+    true
+}
+
+/// Sequential two-pass matmul against an unpacked Q4_K/Q6_K matrix.
+pub fn matmul_unpacked_seq2(m: FastWeight, x: [f32], mut out: [f32], batch: u64) -> bool {
+    let in_dim: u64 = m.in_dim
+    let out_dim: u64 = m.out_dim
+    if in_dim == 0u64 || out_dim == 0u64 || batch == 0u64 || in_dim % 32u64 != 0u64 {
+        return false
+    }
+    if x.len() < batch * in_dim || out.len() < batch * out_dim || m.q.len() < out_dim * in_dim {
+        return false
+    }
+    let n_blocks: u64 = in_dim / 32u64
+    let qhi: Vec<i8> = Vec.with_capacity(batch * in_dim)
+    let qlo: Vec<i8> = Vec.with_capacity(batch * in_dim)
+    for _ in 0..batch * in_dim {
+        qhi.push(0i8)
+        qlo.push(0i8)
+    }
+    let dhi: Vec<f32> = qmd.embed_graph.zeros_f32(batch * n_blocks)
+    let dlo: Vec<f32> = qmd.embed_graph.zeros_f32(batch * n_blocks)
+    let shi: Vec<i32> = Vec.with_capacity(batch * n_blocks)
+    let slo: Vec<i32> = Vec.with_capacity(batch * n_blocks)
+    for _ in 0..batch * n_blocks {
+        shi.push(0i32)
+        slo.push(0i32)
+    }
+    for t in 0..batch {
+        let q1: [i8] = qhi.slice_mut(t * in_dim, t * in_dim + in_dim)
+        let d1: [f32] = dhi.slice_mut(t * n_blocks, t * n_blocks + n_blocks)
+        let s1: [i32] = shi.slice_mut(t * n_blocks, t * n_blocks + n_blocks)
+        let q2: [i8] = qlo.slice_mut(t * in_dim, t * in_dim + in_dim)
+        let d2: [f32] = dlo.slice_mut(t * n_blocks, t * n_blocks + n_blocks)
+        let s2: [i32] = slo.slice_mut(t * n_blocks, t * n_blocks + n_blocks)
+        if !quantize_q8_0_2pass(x[t * in_dim..t * in_dim + in_dim], mut q1, mut d1, mut s1, mut q2, mut d2, mut s2) {
+            return false
+        }
+    }
+    let xm: Vec<f32> = qmd.embed_graph.zeros_f32(batch * n_blocks)
+    for i in 0..batch * n_blocks {
+        xm[i] = dhi[i] * shi[i].to_f32() + dlo[i] * slo[i].to_f32()
+    }
+    let q4k: bool = m.kind == 12u32
+    let g_per_row: u64 = if q4k { in_dim / 32u64 } else { in_dim / 16u64 }
+    for r in 0..out_dim {
+        let q_row: [i8] = m.q[r * in_dim..r * in_dim + in_dim]
+        let sc_row: [f32] = m.scales[r * g_per_row..r * g_per_row + g_per_row]
+        if q4k {
+            let mn_row: [f32] = m.mins[r * g_per_row..r * g_per_row + g_per_row]
+            let t: u64 = 0u64
+            while t + 4u64 <= batch {
+                dot4_q4k_q8_0_2pass(q_row, sc_row, mn_row, qhi, dhi, qlo, dlo, xm, in_dim, n_blocks, t, mut out, t * out_dim + r, out_dim)
+                t += 4u64
+            }
+            while t < batch {
+                let xh: [i8] = qhi[t * in_dim..t * in_dim + in_dim]
+                let dh: [f32] = dhi[t * n_blocks..t * n_blocks + n_blocks]
+                let xl: [i8] = qlo[t * in_dim..t * in_dim + in_dim]
+                let dl: [f32] = dlo[t * n_blocks..t * n_blocks + n_blocks]
+                let xmt: [f32] = xm[t * n_blocks..t * n_blocks + n_blocks]
+                out[t * out_dim + r] = dot_q4k_q8_0_2pass(q_row, sc_row, mn_row, xh, dh, xl, dl, xmt, n_blocks)
+                t += 1u64
+            }
+        } else {
+            let t: u64 = 0u64
+            while t + 4u64 <= batch {
+                dot4_q6k_q8_0_2pass(q_row, sc_row, qhi, dhi, qlo, dlo, in_dim, g_per_row, t, mut out, t * out_dim + r, out_dim)
+                t += 4u64
+            }
+            while t < batch {
+                let xh: [i8] = qhi[t * in_dim..t * in_dim + in_dim]
+                let dh: [f32] = dhi[t * n_blocks..t * n_blocks + n_blocks]
+                let xl: [i8] = qlo[t * in_dim..t * in_dim + in_dim]
+                let dl: [f32] = dlo[t * n_blocks..t * n_blocks + n_blocks]
+                out[t * out_dim + r] = dot_q6k_q8_0_2pass(q_row, sc_row, xh, dh, xl, dl, g_per_row)
+                t += 1u64
+            }
+        }
+    }
+    true
+}

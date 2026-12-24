@@ -781,6 +781,230 @@ pub fn count_phrase_hits(tokens: Vec<Vec<u8>>, phrase: Phrase) -> u64 {
     hits
 }
 
+/// Stem `buf[0..n]` in place (same algorithm as `fts_porter_stem` on a
+/// prefixed token) and return the new length.
+priv fn fts_porter_stem_bytes(mut buf: [u8; 64], mut n: u64) -> u64 {
+    if n <= 2u64 || n > FTS_PORTER_MAX_TOKEN {
+        return n
+    }
+    n = fts_porter_step1a(buf, n)
+    if fts_porter_step1b(mut buf, mut n) {
+        if !fts_porter_step1b2(mut buf, mut n) {
+            if n >= 2 {
+                let c = buf[n - 1]
+                if !fts_porter_is_vowel(c, false) && c != 'l' && c != 's' && c != 'z' && c == buf[n - 2] {
+                    n -= 1
+                } else if fts_porter_m_eq1(buf, n) && fts_porter_ostar(buf, n) {
+                    buf[n] = 'e'
+                    n += 1
+                }
+            }
+        }
+    }
+    if n >= 1 && buf[n - 1] == 'y' && fts_porter_vowel(buf, n - 1) {
+        buf[n - 1] = 'i'
+    }
+    fts_porter_step2(mut buf, mut n)
+    fts_porter_step3(mut buf, mut n)
+    fts_porter_step4(buf, mut n)
+    if n >= 1 && buf[n - 1] == 'e' {
+        if fts_porter_m_gt1(buf, n - 1) || (fts_porter_m_eq1(buf, n - 1) && !fts_porter_ostar(buf, n - 1)) {
+            n -= 1
+        }
+    }
+    if n > 1 && buf[n - 1] == 'l' && buf[n - 2] == 'l' && fts_porter_m_gt1(buf, n - 1) {
+        n -= 1
+    }
+    n
+}
+
+priv fn term_matches(buf: [u8; 64], n: u64, term: Vec<u8>, prefix: bool) -> bool {
+    let tl: u64 = term.len()
+    if tl == 0u64 {
+        return false
+    }
+    let want: u64 = tl - 1u64
+    if prefix {
+        if n < want {
+            return false
+        }
+    } else {
+        if n != want {
+            return false
+        }
+    }
+    let i: u64 = 0u64
+    while i < want {
+        if buf[i] != term[i + 1u64] {
+            return false
+        }
+        i += 1u64
+    }
+    true
+}
+
+/// Count hits for single-token phrases in `text` without materializing the
+/// token list. Matches `tokenize` + `count_phrase_hits` for one-token phrases.
+/// Returns (hits per term, total token count, ok); `ok` is false when a token
+/// exceeds the 64-byte Porter buffer, so the caller falls back to `tokenize`.
+pub fn count_single_terms(text: str, terms: Vec<Vec<u8>>, prefixes: Vec<bool>) -> (Vec<u64>, u64, bool) {
+    let bytes: [u8] = text
+    let hits: Vec<u64> = Vec.with_capacity(terms.len())
+    for _ in 0..terms.len() {
+        hits.push(0u64)
+    }
+    let buf: [u8; 64] = [0u8; 64]
+    let len: u64 = 0u64
+    let too_long: bool = false
+    let total: u64 = 0u64
+    let ok: bool = true
+    let i: u64 = 0u64
+    while i < bytes.len {
+        let b0 = bytes[i]
+        if b0 < 0x80u8 {
+            if (b0 >= 'a' && b0 <= 'z') || (b0 >= '0' && b0 <= '9') {
+                if len < 64u64 {
+                    buf[len] = b0
+                    len += 1u64
+                } else {
+                    too_long = true
+                }
+            } else if b0 >= 'A' && b0 <= 'Z' {
+                if len < 64u64 {
+                    buf[len] = b0 + 32u8
+                    len += 1u64
+                } else {
+                    too_long = true
+                }
+            } else if len > 0u64 || too_long {
+                if too_long {
+                    ok = false
+                    break
+                }
+                let n: u64 = fts_porter_stem_bytes(mut buf, mut len)
+                total += 1u64
+                for ti in 0..terms.len() {
+                    if term_matches(buf, n, terms[ti], prefixes[ti]) {
+                        hits[ti] += 1u64
+                    }
+                }
+                len = 0u64
+            }
+            i += 1u64
+        } else {
+            let (cp, next) = fts_decode_utf8(bytes, i)
+            i = next
+            if fts_is_diacritic(cp) {
+                continue
+            }
+            if fts_is_sep(cp) {
+                if len > 0u64 || too_long {
+                    if too_long {
+                        ok = false
+                        break
+                    }
+                    let n: u64 = fts_porter_stem_bytes(mut buf, mut len)
+                    total += 1u64
+                    for ti in 0..terms.len() {
+                        if term_matches(buf, n, terms[ti], prefixes[ti]) {
+                            hits[ti] += 1u64
+                        }
+                    }
+                    len = 0u64
+                }
+            } else {
+                let folded = fts_fold_cp(cp)
+                let tmp: [u8; 4] = [0u8, 0u8, 0u8, 0u8]
+                let nb: u64 = if folded < 0x80u32 {
+                    tmp[0] = folded.to_u8()
+                    1u64
+                } else if folded < 0x800u32 {
+                    tmp[0] = (0xc0u32 | (folded >> 6u32)).to_u8()
+                    tmp[1] = (0x80u32 | (folded & 0x3fu32)).to_u8()
+                    2u64
+                } else if folded < 0x1_0000u32 {
+                    tmp[0] = (0xe0u32 | (folded >> 12u32)).to_u8()
+                    tmp[1] = (0x80u32 | ((folded >> 6u32) & 0x3fu32)).to_u8()
+                    tmp[2] = (0x80u32 | (folded & 0x3fu32)).to_u8()
+                    3u64
+                } else {
+                    tmp[0] = (0xf0u32 | ((folded >> 18u32) & 0x07u32)).to_u8()
+                    tmp[1] = (0x80u32 | ((folded >> 12u32) & 0x3fu32)).to_u8()
+                    tmp[2] = (0x80u32 | ((folded >> 6u32) & 0x3fu32)).to_u8()
+                    tmp[3] = (0x80u32 | (folded & 0x3fu32)).to_u8()
+                    4u64
+                }
+                let k: u64 = 0u64
+                while k < nb {
+                    if len < 64u64 {
+                        buf[len] = tmp[k]
+                        len += 1u64
+                    } else {
+                        too_long = true
+                    }
+                    k += 1u64
+                }
+            }
+        }
+    }
+    if ok && (len > 0u64 || too_long) {
+        if too_long {
+            ok = false
+        } else {
+            let n: u64 = fts_porter_stem_bytes(mut buf, mut len)
+            total += 1u64
+            for ti in 0..terms.len() {
+                if term_matches(buf, n, terms[ti], prefixes[ti]) {
+                    hits[ti] += 1u64
+                }
+            }
+        }
+    }
+    (hits, total, ok)
+}
+
+/// BM25 magnitude for single-token phrases from precomputed per-column term
+/// hits and token counts (same formula as `bm25_magnitude`).
+pub fn bm25_single_terms(
+    hits: Vec<Vec<u64>>,
+    totals: Vec<u64>,
+    weights: [f64; 4],
+    n_rows: u64,
+    avgdl: f64,
+    n_hits: Vec<u64>,
+) -> f64 {
+    let k1: f64 = 1.2
+    let b: f64 = 0.75
+    let dl: u64 = 0
+    for t in totals {
+        dl += t
+    }
+    let avg: f64 = if avgdl <= 0.0 { 1.0 } else { avgdl }
+    let n: f64 = n_rows.to_f64()
+    let score: f64 = 0.0
+    let np: u64 = if hits.len() > 0u64 { hits[0].len() } else { 0u64 }
+    let pi: u64 = 0
+    while pi < np {
+        let nh: f64 = if pi < n_hits.len() { n_hits[pi].to_f64() } else { 0.0 }
+        let idf: f64 = std.f64.ln((n - nh + 0.5) / (nh + 0.5))
+        if idf <= 0.0 {
+            idf = 1.0e-6
+        }
+        let wtf: f64 = 0.0
+        let ci: u64 = 0
+        while ci < hits.len() && ci < 4u64 {
+            wtf += weights[ci] * hits[ci][pi].to_f64()
+            ci += 1u64
+        }
+        if wtf > 0.0 {
+            let denom: f64 = wtf + k1 * (1.0 - b + b * dl.to_f64() / avg)
+            score += idf * (wtf * (k1 + 1.0)) / denom
+        }
+        pi += 1u64
+    }
+    score
+}
+
 /// BM25 magnitude (positive; SQLite's bm25() returns its negation) with
 /// k1 = 1.2, b = 0.75, per-column weights, and FTS5's IDF clamp.
 pub fn bm25_magnitude(
