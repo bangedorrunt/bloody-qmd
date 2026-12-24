@@ -1158,8 +1158,8 @@ priv fn fts_scan_segment_postings(
     is_prefix: bool,
     idx_rows: Vec<FtsIdxRow>,
     mut out: Vec<FtsPosting>,
-) needs { std.sys.Fs } fails { qmd.error.Error } {
-    if seg.pgno_first == 0u64 || seg.pgno_first > seg.pgno_last { return }
+) -> Option<()> needs { std.sys.Fs } fails { qmd.error.Error } {
+    if seg.pgno_first == 0u64 || seg.pgno_first > seg.pgno_last { return .Some(()) }
     let pg_start: u64 = seg.pgno_first
     let found_idx: bool = false
     for row in idx_rows {
@@ -1174,17 +1174,17 @@ priv fn fts_scan_segment_postings(
     let pg: u64 = if found_idx { pg_start } else { seg.pgno_first }
     let page: qmd.store_fts.LeafPage = match fts_load_leaf(mut store, seg.segid, pg)? {
         .Some(p) => p,
-        .None => return,
+        .None => return .None,
     }
     let ti: u64 = 0u64
     let cur_term: Vec<u8> = []
     loop {
         while ti >= page.offs.len() {
-            if pg >= seg.pgno_last { return }
+            if pg >= seg.pgno_last { return .Some(()) }
             pg += 1u64
             let next_page: qmd.store_fts.LeafPage = match fts_load_leaf(mut store, seg.segid, pg)? {
                 .Some(p) => p,
-                .None => return,
+                .None => return .None,
             }
             page = next_page
             ti = 0u64
@@ -1193,7 +1193,7 @@ priv fn fts_scan_segment_postings(
         let hdr = qmd.store_fts.decode_term_hdr(page, ti, mut cur_term)
         let (doc_start, next_off) = match hdr {
             .Some(v) => v,
-            .None => return,
+            .None => return .None,
         }
         let want: bool = false
         let past: bool = false
@@ -1208,7 +1208,7 @@ priv fn fts_scan_segment_postings(
                 .Less => (),
             }
         }
-        if past { return }
+        if past { return .Some(()) }
         if !want {
             ti += 1u64
             continue
@@ -1232,26 +1232,27 @@ priv fn fts_scan_segment_postings(
             let is_abs: bool = first_row || (dr.on_cont && dr.pos == dr.cont_roff)
             let delta: u64 = match fts_dr_varint(mut store, mut dr)? {
                 .Some(v) => v,
-                .None => return,
+                .None => return .None,
             }
             let rowid: i64 = if is_abs { delta.to_i64() } else { prev_rowid.wrapping_add(delta.to_i64()) }
-            if !first_row && rowid <= prev_rowid { return }
+            if !first_row && rowid <= prev_rowid { return .None }
             if dr.on_cont && is_abs { dr.on_cont = false }
             prev_rowid = rowid
             first_row = false
             let sz_del: u64 = match fts_dr_varint(mut store, mut dr)? {
                 .Some(v) => v,
-                .None => return,
+                .None => return .None,
             }
+            if (sz_del & 1u64) != 0u64 { return .None }
             let pos_len: u64 = sz_del >> 1u64
             if pos_len == 0u64 { continue }
             let poslist: Vec<u8> = match fts_dr_bytes(mut store, mut dr, pos_len)? {
                 .Some(v) => v,
-                .None => return,
+                .None => return .None,
             }
             let counts: [u64; 4] = match qmd.store_fts.decode_poslist_counts(poslist.view_of()) {
                 .Some(c) => c,
-                .None => return,
+                .None => return .None,
             }
             out.push(FtsPosting { term: cur_term.clone(), rowid, seg_rank, counts })
         }
@@ -1264,8 +1265,9 @@ priv fn fts_scan_segment_postings(
         } else {
             ti += 1u64
         }
-        if !is_prefix { return }
+        if !is_prefix { return .Some(()) }
     }
+    .Some(())
 }
 
 priv fn fts_phrase_postings(
@@ -1278,7 +1280,11 @@ priv fn fts_phrase_postings(
     let raw: Vec<FtsPosting> = []
     let si: u64 = 0u64
     while si < segs.len() {
-        fts_scan_segment_postings(mut store, segs[si].clone(), si, key.clone(), phrase.prefix, idx_rows, mut raw)?
+        let scan_res: Option<()> = fts_scan_segment_postings(mut store, segs[si].clone(), si, key.clone(), phrase.prefix, idx_rows, mut raw)?
+        match scan_res {
+            .Some(_) => {},
+            .None => return .None,
+        }
         si += 1u64
     }
     if raw.len() == 0u64 { return .Some([]) }
