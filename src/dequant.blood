@@ -501,38 +501,6 @@ pub fn quantize_q8_0(x: [f32], n_elems: u64) -> Q8Vec {
     Q8Vec { quants, scales }
 }
 
-/// Dot product of a Q8_0 weight row with an f32 activation, fusing dequant
-/// and multiply-accumulate without materializing the dequantized row.
-pub fn dot_q8_0_f32(w_bytes: [u8], x: [f32], n_elems: u64) -> f32 {
-    if n_elems % 32u64 != 0u64 {
-        return 0.0f32
-    }
-    let n_blocks: u64 = n_elems / 32u64
-    if w_bytes.len() < n_blocks * 34u64 || x.len() < n_elems {
-        return 0.0f32
-    }
-    let acc: simd<f32, 8> = std.simd.f32x8.splat(0.0f32)
-    for b in 0..n_blocks {
-        let at: u64 = b * 34u64
-        let d: f32 = f16_to_f32(read_u16_le(w_bytes, at))
-        let base: u64 = b * 32u64
-        let v0: simd<i8, 16> = std.simd.i8x16.load(w_bytes, at + 2u64)
-        let v1: simd<i8, 16> = std.simd.i8x16.load(w_bytes, at + 18u64)
-        let a0: [i8; 16] = std.simd.i8x16.to_array(v0)
-        let a1: [i8; 16] = std.simd.i8x16.to_array(v1)
-        let ds: simd<f32, 8> = std.simd.f32x8.splat(d)
-        let g0: simd<f32, 8> = std.simd.f32x8.from_array([a0[0].to_f32(), a0[1].to_f32(), a0[2].to_f32(), a0[3].to_f32(), a0[4].to_f32(), a0[5].to_f32(), a0[6].to_f32(), a0[7].to_f32()])
-        acc = std.simd.f32x8.fma(std.simd.f32x8.mul(g0, ds), std.simd.f32x8.load_slice(x, base), acc)
-        let g1: simd<f32, 8> = std.simd.f32x8.from_array([a0[8].to_f32(), a0[9].to_f32(), a0[10].to_f32(), a0[11].to_f32(), a0[12].to_f32(), a0[13].to_f32(), a0[14].to_f32(), a0[15].to_f32()])
-        acc = std.simd.f32x8.fma(std.simd.f32x8.mul(g1, ds), std.simd.f32x8.load_slice(x, base + 8u64), acc)
-        let g2: simd<f32, 8> = std.simd.f32x8.from_array([a1[0].to_f32(), a1[1].to_f32(), a1[2].to_f32(), a1[3].to_f32(), a1[4].to_f32(), a1[5].to_f32(), a1[6].to_f32(), a1[7].to_f32()])
-        acc = std.simd.f32x8.fma(std.simd.f32x8.mul(g2, ds), std.simd.f32x8.load_slice(x, base + 16u64), acc)
-        let g3: simd<f32, 8> = std.simd.f32x8.from_array([a1[8].to_f32(), a1[9].to_f32(), a1[10].to_f32(), a1[11].to_f32(), a1[12].to_f32(), a1[13].to_f32(), a1[14].to_f32(), a1[15].to_f32()])
-        acc = std.simd.f32x8.fma(std.simd.f32x8.mul(g3, ds), std.simd.f32x8.load_slice(x, base + 24u64), acc)
-    }
-    std.simd.f32x8.reduce_add(acc)
-}
-
 /// Dot product of a Q8_0 weight row with a pre-quantized Q8_0 activation.
 pub fn dot_q8_0_q8_0(w_bytes: [u8], quants: [i8], scales: [f32], n_elems: u64) -> f32 {
     if n_elems % 32u64 != 0u64 {
