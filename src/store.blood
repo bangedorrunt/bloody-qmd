@@ -1165,13 +1165,9 @@ pub fn Store.search_fts(
             let context: Option<str> = owned_text(cell_owned(rows, r, 8u64) ?? bsqlite.OwnedVal.Null)
             let body: str = owned_text(cell_owned(rows, r, 9u64) ?? bsqlite.OwnedVal.Null) ?? ""
             let filepath: str = "${coll}/${path}"
-            let columns: Vec<Vec<Vec<u8>>> = [
-                qmd.store_fts.tokenize(filepath),
-                qmd.store_fts.tokenize(title),
-                qmd.store_fts.tokenize(body),
-                qmd.store_fts.tokenize(context ?? ""),
-            ]
-            let mag: f64 = qmd.store_fts.bm25_magnitude(parsed.positive, columns, [10.0, 2.0, 1.0, 1.5], n_rows, avgdl, n_hits)
+            let context_text: str = match context.clone() { .Some(c) => c.clone(), .None => "".clone() }
+            let columns: Vec<str> = [filepath.clone(), title.clone(), body.clone(), context_text.clone()]
+            let mag: f64 = qmd.store_fts.bm25_magnitude_streaming(parsed.positive.clone(), columns, [10.0, 2.0, 1.0, 1.5], n_rows, avgdl, n_hits.clone())
             let score: f64 = qmd.search.normalize_bm25(mag)
             let doc: qmd.document.Document = qmd.document.Document {
                 collection: coll,

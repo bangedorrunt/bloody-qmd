@@ -781,6 +781,150 @@ pub fn count_phrase_hits(tokens: Vec<Vec<u8>>, phrase: Phrase) -> u64 {
     hits
 }
 
+pub struct ColumnScan {
+    pub tokens: u64
+    pub hits: Vec<u64>
+}
+
+priv fn tok_matches_single(tok: Vec<u8>, ph: Phrase) -> bool {
+    let want: Vec<u8> = ph.tokens[0].clone()
+    if ph.prefix {
+        if tok_starts_with(tok, want) { return true }
+    } else {
+        if tok_eq(tok, want) { return true }
+    }
+    false
+}
+
+priv fn scan_emit_single(move tok: Vec<u8>, phrases: Vec<Phrase>, mut hits: Vec<u64>) {
+    let n: u64 = phrases.len()
+    let raw_matched: Vec<bool> = []
+    let need_stem: bool = false
+    let pi: u64 = 0
+    while pi < n {
+        let ph: Phrase = phrases[pi].clone()
+        let want: Vec<u8> = ph.tokens[0].clone()
+        let matched: bool = tok_matches_single(tok.clone(), ph.clone())
+        raw_matched.push(matched)
+        if !matched && tok.len() >= want.len() && tok.len() <= want.len() + 8u64 && tok.len() > 1u64 && want.len() > 1u64 && tok[1] == want[1] {
+            need_stem = true
+        }
+        pi += 1u64
+    }
+    let stemmed: Vec<u8> = if need_stem {
+        let s: Vec<u8> = tok.clone()
+        fts_porter_stem(mut s)
+        s
+    } else {
+        tok.clone()
+    }
+    pi = 0u64
+    while pi < n {
+        if raw_matched[pi] {
+            hits[pi] += 1u64
+        } else if need_stem {
+            if tok_matches_single(stemmed.clone(), phrases[pi].clone()) {
+                hits[pi] += 1u64
+            }
+        }
+        pi += 1u64
+    }
+}
+
+pub fn scan_column(text: str, phrases: Vec<Phrase>) -> ColumnScan {
+    let hits: Vec<u64> = []
+    for i in 0..phrases.len() { hits.push(0u64) }
+    let multi: bool = false
+    for ph in phrases.clone() {
+        if ph.tokens.len() != 1u64 { multi = true }
+    }
+    if multi {
+        let toks: Vec<Vec<u8>> = tokenize(text)
+        let n: u64 = toks.len()
+        for pi in 0..phrases.len() {
+            hits[pi] = count_phrase_hits(toks.clone(), phrases[pi].clone())
+        }
+        return ColumnScan { tokens: n, hits }
+    }
+    let bytes: [u8] = text
+    let non_ascii: bool = false
+    let bi: u64 = 0
+    while bi < bytes.len {
+        if bytes[bi] >= 0x80u8 { non_ascii = true; break }
+        bi += 1u64
+    }
+    if non_ascii {
+        let toks: Vec<Vec<u8>> = tokenize(text)
+        let n: u64 = toks.len()
+        for pi in 0..phrases.len() {
+            hits[pi] = count_phrase_hits(toks.clone(), phrases[pi].clone())
+        }
+        return ColumnScan { tokens: n, hits }
+    }
+    let cur: Vec<u8> = [TOKEN_PREFIX]
+    let total: u64 = 0
+    let i: u64 = 0
+    while i < bytes.len {
+        let b0 = bytes[i]
+        if (b0 >= 'a' && b0 <= 'z') || (b0 >= '0' && b0 <= '9') {
+            if cur.len() <= 32_768u64 { cur.push(b0) }
+        } else if b0 >= 'A' && b0 <= 'Z' {
+            if cur.len() <= 32_768u64 { cur.push(b0 + 32u8) }
+        } else if cur.len() > 1u64 {
+            total += 1u64
+            scan_emit_single(move cur, phrases.clone(), mut hits)
+            cur = [TOKEN_PREFIX]
+        }
+        i += 1u64
+    }
+    if cur.len() > 1u64 {
+        total += 1u64
+        scan_emit_single(move cur, phrases.clone(), mut hits)
+    }
+    ColumnScan { tokens: total, hits }
+}
+
+pub fn bm25_magnitude_streaming(
+    phrases: Vec<Phrase>,
+    columns: Vec<str>,
+    weights: [f64; 4],
+    n_rows: u64,
+    avgdl: f64,
+    n_hits: Vec<u64>,
+) -> f64 {
+    let k1: f64 = 1.2
+    let b: f64 = 0.75
+    let dl: u64 = 0
+    let col_hits: Vec<Vec<u64>> = []
+    for ci in 0..columns.len() {
+        let scan: ColumnScan = scan_column(columns[ci].clone(), phrases.clone())
+        dl += scan.tokens
+        col_hits.push(scan.hits.clone())
+    }
+    let avg: f64 = if avgdl <= 0.0 { 1.0 } else { avgdl }
+    let n: f64 = n_rows.to_f64()
+    let score: f64 = 0.0
+    let pi: u64 = 0
+    while pi < phrases.len() {
+        let nh: f64 = if pi < n_hits.len() { n_hits[pi].to_f64() } else { 0.0 }
+        let idf: f64 = std.f64.ln((n - nh + 0.5) / (nh + 0.5))
+        if idf <= 0.0 { idf = 1.0e-6 }
+        let wtf: f64 = 0.0
+        let ci: u64 = 0
+        while ci < col_hits.len() && ci < 4u64 {
+            let tf: f64 = if pi < col_hits[ci].len() { col_hits[ci][pi].to_f64() } else { 0.0 }
+            wtf += weights[ci] * tf
+            ci += 1u64
+        }
+        if wtf > 0.0 {
+            let denom: f64 = wtf + k1 * (1.0 - b + b * dl.to_f64() / avg)
+            score += idf * (wtf * (k1 + 1.0)) / denom
+        }
+        pi += 1u64
+    }
+    score
+}
+
 /// BM25 magnitude (positive; SQLite's bm25() returns its negation) with
 /// k1 = 1.2, b = 0.75, per-column weights, and FTS5's IDF clamp.
 pub fn bm25_magnitude(
