@@ -259,27 +259,37 @@ pub fn matmul_quant_rows_par(
     if w_bytes.len() < out_dim * row_bytes {
         return false
     }
-    let tokens_per_chunk: u64 = if batch >= 32u64 { 16u64 } else { 1u64 }
-    let chunk_elems: u64 = tokens_per_chunk * out_dim
-    std.tasks.par_for_chunks_mut(mut out[0..batch * out_dim], chunk_elems, |chunk_idx, mut rows| {
-        let t0: u64 = chunk_idx * tokens_per_chunk
-        let nt: u64 = rows.len() / out_dim
+    if batch == 1u64 {
+        let xb: [f32] = x[0..in_dim]
+        return qmd.compute_par.matvec_quant_par(ggml_type, w_bytes, in_dim, out_dim, xb, mut out[0..out_dim])
+    }
+    let tmp: Vec<f32> = zeros_f32(out_dim * batch)
+    let chunk_rows: u64 = 16u64
+    std.tasks.par_for_chunks_mut(mut tmp[0..out_dim * batch], chunk_rows * batch, |chunk_idx, mut rows| {
+        let r0: u64 = chunk_idx * chunk_rows
+        let nr: u64 = rows.len() / batch
         let scratch: Vec<f32> = zeros_f32(in_dim)
         let ss: [f32] = scratch.slice_mut(0u64, in_dim)
-        for r in 0..out_dim {
+        for i in 0..nr {
+            let r: u64 = r0 + i
             let row: [u8] = w_bytes[r * row_bytes..r * row_bytes + row_bytes]
             if qmd.dequant.dequant_row(ggml_type, row, in_dim, mut ss) {
-                for t in 0..nt {
-                    let xb: [f32] = x[(t0 + t) * in_dim..(t0 + t) * in_dim + in_dim]
-                    rows[t * out_dim + r] = qmd.compute.dot_f32(ss, xb)
+                for t in 0..batch {
+                    let xb: [f32] = x[t * in_dim..t * in_dim + in_dim]
+                    rows[i * batch + t] = qmd.compute.dot_f32(ss, xb)
                 }
             } else {
-                for t in 0..nt {
-                    rows[t * out_dim + r] = 0.0f32
+                for t in 0..batch {
+                    rows[i * batch + t] = 0.0f32
                 }
             }
         }
     })
+    for r in 0..out_dim {
+        for t in 0..batch {
+            out[t * out_dim + r] = tmp[r * batch + t]
+        }
+    }
     true
 }
 
