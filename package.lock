@@ -79,6 +79,15 @@ Lock {
       caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio]
     }
     LockedDep {
+      name: "metal"
+      url: "https://github.com/bangedorrunt/bloody-qmd.git"
+      version: "0.1.0"
+      commit: "5b0018953d8cf9074775495247f75cf40a8a58a4"
+      hash: "blake3:2b7a36948e42b7d11d6a29993ecc4f8c78b59420f0ea0c83483aab62bc029389"
+      path: "metal"
+      allow_ffi: true
+    }
+    LockedDep {
       name: "schedule"
       url: "https://github.com/anomalyco/blood.git"
       version: "0.1.0"
