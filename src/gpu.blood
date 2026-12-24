@@ -276,7 +276,7 @@ priv fn ensure_ready(mut st: GpuState) -> bool needs { metal.MetalSys } {
         let dev = metal.Device.system_default()?
         let queue = dev.new_queue()?
         let lib = dev.new_library("${qmd.gpu_msl.SOURCE}${qmd.gpu_model_msl.SOURCE}")?
-        let names: [str; 61] = [
+        let names: [str; 63] = [
             "unpack_q8_0",
             "xsum_kernel",
             "gemv_i8",
@@ -338,9 +338,11 @@ priv fn ensure_ready(mut st: GpuState) -> bool needs { metal.MetalSys } {
             "gemv_q6k_norm",
             "gemv_reduce",
             "gemv_q4k_pair_norm8",
+            "gemv_q4k8",
+            "gemv_q4k_pair_norm16",
         ]
-        let pipes: Vec<metal.Pipeline> = Vec.with_capacity(61u64)
-        for i in 0..61u64 {
+        let pipes: Vec<metal.Pipeline> = Vec.with_capacity(63u64)
+        for i in 0..63u64 {
             let f = lib.new_function(names[i])?
             let p = dev.new_pipeline(f)?
             f.close()
@@ -684,6 +686,72 @@ priv fn enc_gemv_split(
             enc.set_u32s(2, [w.out_dim.to_u32(), n_splits.to_u32(), hr])?
             enc.dispatch((w.out_dim + 255u64) / 256u64, 1u64, 1u64, 256u64, 1u64, 1u64)?
         }
+        true
+    } catch {
+        metal.Error { .. } => false
+    }
+    res
+}
+
+priv fn enc_gemv_q4k8(
+    enc: metal.Encoder,
+    pipes: Vec<metal.Pipeline>,
+    w: WeightBuf,
+    x: metal.Buffer,
+    xsum: metal.Buffer,
+    y: metal.Buffer,
+    part: metal.Buffer,
+    has_residual: bool,
+    n_splits: u64,
+) -> bool needs { metal.MetalSys } {
+    let hr: u32 = if has_residual { 1u32 } else { 0u32 }
+    let res: bool = try {
+        enc.set_pipeline(pipes[61])?
+        enc.set_buffer(0, w.q, 0u64)?
+        enc.set_buffer(1, part, 0u64)?
+        enc.set_buffer(3, x, 0u64)?
+        enc.set_buffer(4, xsum, 0u64)?
+        enc.set_buffer(5, y, 0u64)?
+        enc.set_u32s(7, [w.in_dim.to_u32(), w.out_dim.to_u32(), 32u32, 0u32, hr, 0u32, 0u32, n_splits.to_u32(), 0u32])?
+        enc.dispatch((w.out_dim + 31u64) / 32u64, n_splits, 1u64, 128u64, 1u64, 1u64)?
+        if n_splits > 1u64 {
+            enc.set_pipeline(pipes[59])?
+            enc.set_buffer(0, part, 0u64)?
+            enc.set_buffer(1, y, 0u64)?
+            enc.set_u32s(2, [w.out_dim.to_u32(), n_splits.to_u32(), hr])?
+            enc.dispatch((w.out_dim + 255u64) / 256u64, 1u64, 1u64, 256u64, 1u64, 1u64)?
+        }
+        true
+    } catch {
+        metal.Error { .. } => false
+    }
+    res
+}
+
+priv fn enc_gemv_q4k_pair_norm16(
+    enc: metal.Encoder,
+    pipe: metal.Pipeline,
+    w0: metal.Buffer,
+    w1: metal.Buffer,
+    x: metal.Buffer,
+    nw: metal.Buffer,
+    y0: metal.Buffer,
+    y1: metal.Buffer,
+    in_dim: u64,
+    n0: u64,
+    n1: u64,
+    eps: f32,
+) -> bool needs { metal.MetalSys } {
+    let res: bool = try {
+        enc.set_pipeline(pipe)?
+        enc.set_buffer(0, w0, 0u64)?
+        enc.set_buffer(1, w1, 0u64)?
+        enc.set_buffer(3, x, 0u64)?
+        enc.set_buffer(4, nw, 0u64)?
+        enc.set_buffer(5, y0, 0u64)?
+        enc.set_buffer(6, y1, 0u64)?
+        enc.set_u32s(7, [in_dim.to_u32(), n0.to_u32(), n1.to_u32(), eps.to_bits()])?
+        enc.dispatch((n0 + n1 + 63u64) / 64u64, 1u64, 1u64, 128u64, 1u64, 1u64)?
         true
     } catch {
         metal.Error { .. } => false
@@ -1093,7 +1161,7 @@ priv fn qwen3_register_locked(mut st: GpuState, cfg: Qwen3GpuCfg, handles: [u64]
         let pf_gate = st.devices[0].new_buffer(pf_max * cfg.ffn * 4u64)?
         let pf_up = st.devices[0].new_buffer(pf_max * cfg.ffn * 4u64)?
         let part_n: u64 = if cfg.ffn > cfg.embd { cfg.ffn } else { cfg.embd }
-        let part = st.devices[0].new_buffer(4u64 * part_n * 4u64)?
+        let part = st.devices[0].new_buffer(8u64 * part_n * 4u64)?
         let cos_v: Vec<f32> = Vec.with_capacity(cfg.capacity * half)
         let sin_v: Vec<f32> = Vec.with_capacity(cfg.capacity * half)
         let theta_scale: f32 = std.f32.pow(cfg.rope_base, -2.0f32 / cfg.head_dim.to_f32())
@@ -1168,6 +1236,37 @@ priv struct DecodeBuf {
     n: u64
 }
 
+/// Split-K count for the 8-row Q4_K GEMV: prefer 3 balanced splits (two
+/// warp-wide group passes each), then 2, then none.
+priv fn gemv8_splits(in_dim: u64) -> u64 {
+    let n_groups: u64 = in_dim / 32u64
+    if n_groups >= 96u64 && n_groups % 3u64 == 0u64 {
+        return 3u64
+    }
+    if n_groups >= 64u64 && n_groups % 2u64 == 0u64 {
+        return 2u64
+    }
+    1u64
+}
+
+/// Split-K count for a Q4_K GEMV: the largest divisor of the group count
+/// (at most 8) that keeps at least one full warp of groups per split.
+priv fn gemv_splits(in_dim: u64, gs: u64) -> u64 {
+    let n_groups: u64 = in_dim / gs
+    let cap: u64 = n_groups / 32u64
+    let s: u64 = if cap > 8u64 { 8u64 } else { cap }
+    let out: u64 = if s < 1u64 { 1u64 } else { s }
+    let k: u64 = out
+    while k > 1u64 {
+        if n_groups % k == 0u64 {
+            out = k
+            break
+        }
+        k -= 1u64
+    }
+    out
+}
+
 priv fn qwen3_decode_run(mut st: GpuState, model: u64, hidden_in: [f32], pos: u64, want_logits: bool) -> DecodeBuf needs { metal.MetalSys } {
     if model == 0u64 || model > st.models.len() {
         return DecodeBuf { handle: 0u64, n: 0u64 }
@@ -1237,13 +1336,17 @@ priv fn qwen3_decode_run(mut st: GpuState, model: u64, hidden_in: [f32], pos: u6
             if !enc_gemv(enc, st.pipelines, st.weights[ho - 1u64], st.models[mi].attn_out, st.models[mi].xsum, st.models[mi].hidden, true, 128u64) {
                 return DecodeBuf { handle: 0u64, n: 0u64 }
             }
-            if !enc_gemv_q4k_pair_norm8(enc, st.pipelines[60], st.weights[hg - 1u64].q, st.weights[hu - 1u64].q, st.models[mi].hidden, st.weights[h_fn - 1u64].q, st.models[mi].gate, st.models[mi].up, cfg.embd, cfg.ffn, cfg.ffn, cfg.rms_eps) {
+            if !enc_gemv_q4k_pair_norm16(enc, st.pipelines[62], st.weights[hg - 1u64].q, st.weights[hu - 1u64].q, st.models[mi].hidden, st.weights[h_fn - 1u64].q, st.models[mi].gate, st.models[mi].up, cfg.embd, cfg.ffn, cfg.ffn, cfg.rms_eps) {
                 return DecodeBuf { handle: 0u64, n: 0u64 }
             }
             if !enc_swiglu_xsum(enc, st.pipelines[40], st.models[mi].gate, st.models[mi].up, st.models[mi].xsum, cfg.ffn / 32u64) {
                 return DecodeBuf { handle: 0u64, n: 0u64 }
             }
-            if !enc_gemv_split(enc, st.pipelines, st.weights[hd - 1u64], st.models[mi].gate, st.models[mi].xsum, st.models[mi].hidden, st.models[mi].part, true, 4u64, 128u64) {
+            if st.weights[hd - 1u64].kind == 12u32 {
+                if !enc_gemv_q4k8(enc, st.pipelines, st.weights[hd - 1u64], st.models[mi].gate, st.models[mi].xsum, st.models[mi].hidden, st.models[mi].part, true, gemv8_splits(cfg.ffn)) {
+                    return DecodeBuf { handle: 0u64, n: 0u64 }
+                }
+            } else if !enc_gemv_split(enc, st.pipelines, st.weights[hd - 1u64], st.models[mi].gate, st.models[mi].xsum, st.models[mi].hidden, st.models[mi].part, true, gemv_splits(cfg.ffn, 32u64), 128u64) {
                 return DecodeBuf { handle: 0u64, n: 0u64 }
             }
         }
@@ -3183,6 +3286,34 @@ pub layer Gpu.Metal: Gpu needs { metal.MetalSys } {
                         let _ = enc_attention_combine(enc, st.pipelines[13], st.models[0u64].attn_part, st.models[0u64].attn_out, st.models[0u64].xsum, cfg.n_heads, cfg.head_dim, true)
                     } else if kind == 18u32 {
                         let _ = enc_qk_norm_rope_kv(enc, st.pipelines[53], st.models[0u64].q, st.models[0u64].k, st.weights[st.models[0u64].handles[cfg.block_count * 7u64 + 1u64] - 1u64].q, st.weights[st.models[0u64].handles[cfg.block_count * 7u64 + 2u64] - 1u64].q, st.models[0u64].cos, st.models[0u64].sin, st.models[0u64].q_rope, st.models[0u64].v, st.models[0u64].kv_k, st.models[0u64].kv_v, cfg.n_heads, cfg.n_kv_heads, cfg.head_dim, 300u64, cfg.rms_eps, 0u64, cfg.capacity)
+                    } else if kind == 19u32 {
+                        let _ = enc_gemv_split(enc, st.pipelines, st.weights[st.models[0u64].handles[6u64] - 1u64], st.models[0u64].gate, st.models[0u64].xsum, st.models[0u64].hidden, st.models[0u64].part, true, gemv_splits(cfg.ffn, 32u64), 128u64)
+                    } else if kind == 20u32 {
+                        let _ = enc_gemv_split(enc, st.pipelines, st.weights[st.models[0u64].handles[6u64] - 1u64], st.models[0u64].gate, st.models[0u64].xsum, st.models[0u64].hidden, st.models[0u64].part, true, 4u64, 128u64)
+                    } else if kind == 21u32 {
+                        let _ = enc_gemv_split(enc, st.pipelines, st.weights[st.models[0u64].handles[6u64] - 1u64], st.models[0u64].gate, st.models[0u64].xsum, st.models[0u64].hidden, st.models[0u64].part, true, 3u64, 128u64)
+                    } else if kind == 22u32 {
+                        let _ = enc_gemv_split(enc, st.pipelines, st.weights[st.models[0u64].handles[6u64] - 1u64], st.models[0u64].gate, st.models[0u64].xsum, st.models[0u64].hidden, st.models[0u64].part, true, 8u64, 128u64)
+                    } else if kind == 23u32 {
+                        let _ = enc_gemv_q4k8(enc, st.pipelines, st.weights[st.models[0u64].handles[6u64] - 1u64], st.models[0u64].gate, st.models[0u64].xsum, st.models[0u64].hidden, st.models[0u64].part, true, gemv_splits(cfg.ffn, 32u64))
+                    } else if kind == 24u32 {
+                        let _ = enc_gemv_q4k8(enc, st.pipelines, st.weights[st.models[0u64].handles[6u64] - 1u64], st.models[0u64].gate, st.models[0u64].xsum, st.models[0u64].hidden, st.models[0u64].part, true, 1u64)
+                    } else if kind == 25u32 {
+                        let _ = enc_gemv_q4k8(enc, st.pipelines, st.weights[st.models[0u64].handles[6u64] - 1u64], st.models[0u64].gate, st.models[0u64].xsum, st.models[0u64].hidden, st.models[0u64].part, true, 3u64)
+                    } else if kind == 26u32 {
+                        let _ = enc_gemv_q4k8(enc, st.pipelines, st.weights[st.models[0u64].handles[6u64] - 1u64], st.models[0u64].gate, st.models[0u64].xsum, st.models[0u64].hidden, st.models[0u64].part, true, 2u64)
+                    } else if kind == 27u32 {
+                        let _ = enc_gemv_q4k8(enc, st.pipelines, st.weights[st.models[0u64].handles[6u64] - 1u64], st.models[0u64].gate, st.models[0u64].xsum, st.models[0u64].hidden, st.models[0u64].part, true, 4u64)
+                    } else if kind == 28u32 {
+                        let _ = enc_gemv_q4k8(enc, st.pipelines, st.weights[st.models[0u64].handles[3u64] - 1u64], st.models[0u64].attn_out, st.models[0u64].xsum, st.models[0u64].hidden, st.models[0u64].part, true, 1u64)
+                    } else if kind == 29u32 {
+                        let _ = enc_gemv_q4k8(enc, st.pipelines, st.weights[st.models[0u64].handles[3u64] - 1u64], st.models[0u64].attn_out, st.models[0u64].xsum, st.models[0u64].hidden, st.models[0u64].part, true, 2u64)
+                    } else if kind == 36u32 {
+                        let _ = enc_gemv_q4k_pair_norm8(enc, st.pipelines[60], st.weights[st.models[0u64].handles[4u64] - 1u64].q, st.weights[st.models[0u64].handles[5u64] - 1u64].q, st.models[0u64].hidden, st.weights[st.models[0u64].handles[cfg.block_count * 7u64 + 3u64] - 1u64].q, st.models[0u64].gate, st.models[0u64].up, cfg.embd, cfg.ffn, cfg.ffn, cfg.rms_eps)
+                    } else if kind == 37u32 {
+                        let _ = enc_swiglu_xsum(enc, st.pipelines[40], st.models[0u64].gate, st.models[0u64].up, st.models[0u64].xsum, cfg.ffn / 32u64)
+                    } else if kind == 38u32 {
+                        let _ = enc_gemv_q4k_pair_norm16(enc, st.pipelines[62], st.weights[st.models[0u64].handles[4u64] - 1u64].q, st.weights[st.models[0u64].handles[5u64] - 1u64].q, st.models[0u64].hidden, st.weights[st.models[0u64].handles[cfg.block_count * 7u64 + 3u64] - 1u64].q, st.models[0u64].gate, st.models[0u64].up, cfg.embd, cfg.ffn, cfg.ffn, cfg.rms_eps)
                     }
                 }
                 enc.end()?
