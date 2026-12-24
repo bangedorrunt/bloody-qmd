@@ -1160,7 +1160,7 @@ pub fn embed_document_par(model: GemmaModel, text: str, title: Option<str>) -> V
 pub fn embed_documents_par(model: GemmaModel, texts: Vec<str>, titles: Vec<Option<str>>) -> Vec<Vec<f32>> needs { std.tasks.Tasks, qmd.gpu.Gpu } fails { qmd.error.Error } {
     let out: Vec<Vec<f32>> = Vec.with_capacity(texts.len())
     for i in 0..texts.len() {
-        out.push(embed_document_par(model.clone(), texts[i].clone(), titles[i].clone())?)
+        out.push(embed_document_par(model, texts[i].clone(), titles[i].clone())?)
     }
     out
 }
