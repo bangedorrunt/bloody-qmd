@@ -602,6 +602,44 @@ pub fn tokenize(text: str) -> Vec<Vec<u8>> {
     out
 }
 
+/// Tokenize UTF-8 text with unicode61 (remove_diacritics=1), without porter.
+/// Each token is prefixed with `TOKEN_PREFIX` (0x30), matching FTS5's term keys.
+pub fn tokenize_unicode61(text: str) -> Vec<Vec<u8>> {
+    let bytes: [u8] = text
+    let out: Vec<Vec<u8>> = []
+    let cur: Vec<u8> = [TOKEN_PREFIX]
+    let i: u64 = 0
+    while i < bytes.len {
+        let b0 = bytes[i]
+        if b0 < 0x80u8 {
+            if (b0 >= 'a' && b0 <= 'z') || (b0 >= '0' && b0 <= '9') {
+                if cur.len() <= 32_768u64 { cur.push(b0) }
+            } else if b0 >= 'A' && b0 <= 'Z' {
+                if cur.len() <= 32_768u64 { cur.push(b0 + 32u8) }
+            } else if cur.len() > 1u64 {
+                out.push(move cur)
+                cur = [TOKEN_PREFIX]
+            }
+            i += 1u64
+        } else {
+            let (cp, next) = fts_decode_utf8(bytes, i)
+            i = next
+            if fts_is_diacritic(cp) { continue }
+            if fts_is_sep(cp) {
+                if cur.len() > 1u64 {
+                    out.push(move cur)
+                    cur = [TOKEN_PREFIX]
+                }
+            } else {
+                let folded = fts_fold_cp(cp)
+                fts_push_utf8_trunc(mut cur, folded)
+            }
+        }
+    }
+    if cur.len() > 1u64 { out.push(move cur) }
+    out
+}
+
 /// A parsed FTS5 phrase: tokenized terms plus whether the last term is a prefix.
 pub struct Phrase {
     pub tokens: Vec<Vec<u8>>
