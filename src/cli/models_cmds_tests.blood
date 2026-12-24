@@ -81,7 +81,7 @@ test "models_cmds: download_model streams chunks and falls back across mirrors" 
         assert body == "abcdef"
         assert !std.sys.Fs.exists("/home/u/.cache/qmd/models/embeddinggemma-300M-Q8_0.tmp")?
         let err: str = std.sys.Stdio.Capture.stderr_text()?
-        assert err.contains("  mirror https://hf-mirror.com failed: http: HTTP status 500 for https://hf-mirror.com/${repo}/resolve/main/${name}\n")
+        assert err.contains("  mirror https://hf-mirror.com failed: HTTP status server error (500 Internal Server Error) for url (https://hf-mirror.com/${repo}/resolve/main/${name})\n")
         assert http.ClientStubCtrl.request_count() == 2u64
         let sent = http.ClientStubCtrl.requests()
         assert sent[0].url == "https://hf-mirror.com/${repo}/resolve/main/${name}"
@@ -98,12 +98,12 @@ test "models_cmds: download_model fails when every mirror fails" {
         let manager = qmd.models.manager.ModelManager.new()?
         let r = try manager.download_model(name)
         match r {
-            .Err(e) => assert qmd.error.Error.message(e) == "http: HTTP status 404 for https://huggingface.co/${repo}/resolve/main/${name}",
+            .Err(e) => assert qmd.error.Error.message(e) == "HTTP status client error (404 Not Found) for url (https://huggingface.co/${repo}/resolve/main/${name})",
             .Ok(_) => assert false,
         }
         let err: str = std.sys.Stdio.Capture.stderr_text()?
-        assert err.contains("  mirror https://hf-mirror.com failed: http: HTTP status 404")
-        assert err.contains("  mirror https://huggingface.co failed: http: HTTP status 404")
+        assert err.contains("  mirror https://hf-mirror.com failed: HTTP status client error (404 Not Found)")
+        assert err.contains("  mirror https://huggingface.co failed: HTTP status client error (404 Not Found)")
         assert !std.sys.Fs.exists(model_path(name))?
     }
 }

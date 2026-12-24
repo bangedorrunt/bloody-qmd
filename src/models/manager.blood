@@ -56,6 +56,88 @@ pub fn ModelManager.list_models(m: ModelManager) -> Vec<(str, str, bool)> needs 
     out
 }
 
+/// Canonical reason phrase for an HTTP status code, matching the `http` crate.
+pub fn status_reason(status: u16) -> Option<str> {
+    match status {
+        100u16 => .Some("Continue"),
+        101u16 => .Some("Switching Protocols"),
+        102u16 => .Some("Processing"),
+        103u16 => .Some("Early Hints"),
+        200u16 => .Some("OK"),
+        201u16 => .Some("Created"),
+        202u16 => .Some("Accepted"),
+        203u16 => .Some("Non Authoritative Information"),
+        204u16 => .Some("No Content"),
+        205u16 => .Some("Reset Content"),
+        206u16 => .Some("Partial Content"),
+        207u16 => .Some("Multi-Status"),
+        208u16 => .Some("Already Reported"),
+        226u16 => .Some("IM Used"),
+        300u16 => .Some("Multiple Choices"),
+        301u16 => .Some("Moved Permanently"),
+        302u16 => .Some("Found"),
+        303u16 => .Some("See Other"),
+        304u16 => .Some("Not Modified"),
+        305u16 => .Some("Use Proxy"),
+        307u16 => .Some("Temporary Redirect"),
+        308u16 => .Some("Permanent Redirect"),
+        400u16 => .Some("Bad Request"),
+        401u16 => .Some("Unauthorized"),
+        402u16 => .Some("Payment Required"),
+        403u16 => .Some("Forbidden"),
+        404u16 => .Some("Not Found"),
+        405u16 => .Some("Method Not Allowed"),
+        406u16 => .Some("Not Acceptable"),
+        407u16 => .Some("Proxy Authentication Required"),
+        408u16 => .Some("Request Timeout"),
+        409u16 => .Some("Conflict"),
+        410u16 => .Some("Gone"),
+        411u16 => .Some("Length Required"),
+        412u16 => .Some("Precondition Failed"),
+        413u16 => .Some("Payload Too Large"),
+        414u16 => .Some("URI Too Long"),
+        415u16 => .Some("Unsupported Media Type"),
+        416u16 => .Some("Range Not Satisfiable"),
+        417u16 => .Some("Expectation Failed"),
+        418u16 => .Some("I'm a teapot"),
+        421u16 => .Some("Misdirected Request"),
+        422u16 => .Some("Unprocessable Entity"),
+        423u16 => .Some("Locked"),
+        424u16 => .Some("Failed Dependency"),
+        425u16 => .Some("Too Early"),
+        426u16 => .Some("Upgrade Required"),
+        428u16 => .Some("Precondition Required"),
+        429u16 => .Some("Too Many Requests"),
+        431u16 => .Some("Request Header Fields Too Large"),
+        451u16 => .Some("Unavailable For Legal Reasons"),
+        500u16 => .Some("Internal Server Error"),
+        501u16 => .Some("Not Implemented"),
+        502u16 => .Some("Bad Gateway"),
+        503u16 => .Some("Service Unavailable"),
+        504u16 => .Some("Gateway Timeout"),
+        505u16 => .Some("HTTP Version Not Supported"),
+        506u16 => .Some("Variant Also Negotiates"),
+        507u16 => .Some("Insufficient Storage"),
+        508u16 => .Some("Loop Detected"),
+        _ => .None,
+    }
+}
+
+/// Reqwest-style error text for a non-success HTTP status.
+pub fn status_error_text(status: u16, url: str) -> str {
+    let prefix: str = if status >= 400u16 && status < 500u16 {
+        "HTTP status client error"
+    } else if status >= 500u16 && status < 600u16 {
+        "HTTP status server error"
+    } else {
+        "HTTP status error"
+    }
+    match status_reason(status) {
+        .Some(reason) => "${prefix} (${status} ${reason}) for url (${url})",
+        .None => "${prefix} (${status}) for url (${url})",
+    }
+}
+
 /// Build the download URL for a mirror, repo, and model filename.
 pub fn download_url(mirror: str, repo: str, model_name: str) -> str {
     "${mirror}/${repo}/resolve/main/${model_name}"
@@ -122,7 +204,7 @@ priv fn download_from_url(url: str, dest: str) -> () needs { std.sys.Fs, http.Cl
     let (status, _headers, body) = http.OpenedResponse.into_parts(opened)
     defer http.Client.close_body_quiet(move body)
     if status < 200u16 || status >= 300u16 {
-        fail qmd.error.Error.Http("HTTP status ${status} for ${url}")
+        fail qmd.error.Error.Context(status_error_text(status, url))
     }
     let temp_path: str = replace_extension(dest, "tmp")
     let fd: std.os.Fd = try { std.sys.Fs.open(temp_path, std.sys.OpenHow.Truncate)? } catch {
