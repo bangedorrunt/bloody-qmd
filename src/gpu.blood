@@ -41,6 +41,16 @@ pub struct GemmaGpuCfg {
     pub has_dense: bool
 }
 
+/// One packed weight span inside a model file for `upload_f16_batch`.
+@derive(Copy)
+pub struct UploadF16Span {
+    pub offset: u64
+    pub len: u64
+    pub kind: u32
+    pub in_dim: u64
+    pub out_dim: u64
+}
+
 /// Dimensions and hyperparameters for the BERT reranker graph on the GPU.
 @derive(Copy)
 pub struct BertGpuCfg {
@@ -71,6 +81,7 @@ pub shareable service Gpu {
     fn last_wait_ns() -> u64
     fn bench_kernel(kind: u32, iters: u64) -> u64
     fn upload_f16(kind: u32, in_dim: u64, out_dim: u64, bytes: [u8]) -> u64
+    fn upload_f16_batch(all: [u8], spans: Vec<UploadF16Span>) -> Vec<u64>
     fn upload_f32(kind: u32, in_dim: u64, out_dim: u64, bytes: [u8]) -> u64
     fn gemma_register(cfg: GemmaGpuCfg, handles: [u64]) -> u64
     fn gemma_forward(model: u64, tokens: [u64], mut out: [f32]) -> bool
@@ -111,6 +122,7 @@ pub layer Gpu.Cpu: Gpu {
     fn last_wait_ns() -> u64 { 0u64 }
     fn bench_kernel(_kind: u32, _iters: u64) -> u64 { 0u64 }
     fn upload_f16(_kind: u32, _in_dim: u64, _out_dim: u64, _bytes: [u8]) -> u64 { 0u64 }
+    fn upload_f16_batch(_all: [u8], _spans: Vec<UploadF16Span>) -> Vec<u64> { [] }
     fn upload_f32(_kind: u32, _in_dim: u64, _out_dim: u64, _bytes: [u8]) -> u64 { 0u64 }
     fn gemma_register(_cfg: GemmaGpuCfg, _handles: [u64]) -> u64 { 0u64 }
     fn gemma_forward(_model: u64, _tokens: [u64], mut _out: [f32]) -> bool { false }
@@ -1627,6 +1639,52 @@ priv fn upload_f16_locked(mut st: GpuState, kind: u32, in_dim: u64, out_dim: u64
     }
 }
 
+priv fn upload_f16_batch_locked(mut st: GpuState, all: [u8], spans: Vec<UploadF16Span>) -> Vec<u64> needs { metal.MetalSys } {
+    let out: Vec<u64> = Vec.with_capacity(spans.len())
+    if spans.len() == 0u64 { return out }
+    let res: Option<Vec<u64>> = try {
+        let packed = st.devices[0].new_buffer(all.len())?
+        packed.write(0u64, all)?
+        let cb = st.queues[0].new_command_buffer()?
+        let enc = cb.compute_encoder()?
+        let handles: Vec<u64> = Vec.with_capacity(spans.len())
+        for sp in spans {
+            let block_bytes: u64 = if sp.kind == 8u32 { 34u64 } else if sp.kind == 12u32 { 144u64 } else if sp.kind == 14u32 { 210u64 } else { 0u64 }
+            let block_elems: u64 = if sp.kind == 8u32 { 32u64 } else if sp.kind == 12u32 || sp.kind == 14u32 { 256u64 } else { 0u64 }
+            let pi: u64 = if sp.kind == 8u32 { 14u64 } else if sp.kind == 12u32 { 15u64 } else if sp.kind == 14u32 { 16u64 } else { 0u64 }
+            if block_bytes == 0u64 || block_elems == 0u64 || sp.in_dim % block_elems != 0u64 || sp.offset + sp.len > all.len() {
+                return []
+            }
+            let n_blocks: u64 = sp.out_dim * (sp.in_dim / block_elems)
+            let packed_len: u64 = n_blocks * block_bytes
+            if sp.len < packed_len { return [] }
+            let f16b = st.devices[0].new_buffer(sp.out_dim * sp.in_dim * 2u64)?
+            enc.set_pipeline(st.pipelines[pi])?
+            enc.set_buffer(0, packed, sp.offset)?
+            enc.set_buffer(1, f16b, 0u64)?
+            enc.set_u32s(2, [n_blocks.to_u32()])?
+            enc.dispatch((n_blocks * 32u64 + 255u64) / 256u64, 1u64, 1u64, 256u64, 1u64, 1u64)?
+            let d1 = st.devices[0].new_buffer(4u64)?
+            let d2 = st.devices[0].new_buffer(4u64)?
+            st.weights.push(WeightBuf { kind: 100u32, in_dim: sp.in_dim, out_dim: sp.out_dim, q: f16b, scales: d1, mins: d2, has_mins: false })
+            handles.push(st.weights.len())
+        }
+        enc.end()?
+        cb.commit()?
+        cb.wait()?
+        enc.close()
+        cb.close()
+        packed.close()
+        .Some(handles)
+    } catch {
+        metal.Error { .. } => .None
+    }
+    match res {
+        .Some(h) => h,
+        .None => [],
+    }
+}
+
 priv fn upload_f32_locked(mut st: GpuState, kind: u32, in_dim: u64, out_dim: u64, bytes: [u8]) -> u64 needs { metal.MetalSys } {
     if in_dim == 0u64 || out_dim == 0u64 {
         return 0u64
@@ -2929,6 +2987,12 @@ pub layer Gpu.Metal: Gpu needs { metal.MetalSys } {
         std.sync.Shared.with_mutex(state) { mut st =>
             if !ensure_ready(mut st) { return 0u64 }
             upload_f16_locked(mut st, kind, in_dim, out_dim, bytes)
+        }
+    }
+    fn upload_f16_batch(all: [u8], spans: Vec<UploadF16Span>) -> Vec<u64> {
+        std.sync.Shared.with_mutex(state) { mut st =>
+            if !ensure_ready(mut st) { return [] }
+            upload_f16_batch_locked(mut st, all, spans)
         }
     }
     fn upload_f32(kind: u32, in_dim: u64, out_dim: u64, bytes: [u8]) -> u64 {
