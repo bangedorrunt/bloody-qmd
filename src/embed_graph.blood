@@ -274,6 +274,16 @@ pub fn matmul_quant_rows(
     if w_bytes.len() < out_dim * row_bytes {
         return false
     }
+    if ggml_type == qmd.dequant.GGML_TYPE_Q8_0 {
+        for r in 0..out_dim {
+            let row: [u8] = w_bytes[r * row_bytes..r * row_bytes + row_bytes]
+            for t in 0..batch {
+                let xb: [f32] = x[t * in_dim..t * in_dim + in_dim]
+                out[t * out_dim + r] = qmd.dequant.dot_q8_0_f32(row, xb, in_dim)
+            }
+        }
+        return true
+    }
     let scratch: Vec<f32> = zeros_f32(in_dim)
     let ss: [f32] = scratch.slice_mut(0u64, in_dim)
     for r in 0..out_dim {
