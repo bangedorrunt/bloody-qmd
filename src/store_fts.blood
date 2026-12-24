@@ -781,6 +781,163 @@ pub fn count_phrase_hits(tokens: Vec<Vec<u8>>, phrase: Phrase) -> u64 {
     hits
 }
 
+pub fn read_varint(b: [u8], at: u64) -> Option<(u64, u64)> {
+    let v: u64 = 0u64
+    let i: u64 = 0u64
+    while i < 9u64 {
+        if at + i >= b.len { return .None }
+        let c = b[at + i]
+        if i == 8u64 {
+            v = (v << 8u64) | c.to_u64()
+            return .Some((v, at + 9u64))
+        }
+        v = (v << 7u64) | (c & 0x7fu8).to_u64()
+        if c < 0x80u8 { return .Some((v, at + i + 1u64)) }
+        i += 1u64
+    }
+    .None
+}
+
+pub fn be16(b: [u8], off: u64) -> Option<u64> {
+    if off + 2u64 > b.len { return .None }
+    .Some((b[off].to_u64() << 8u64) | b[off + 1u64].to_u64())
+}
+
+pub fn be32(b: [u8], off: u64) -> Option<u64> {
+    if off + 4u64 > b.len { return .None }
+    .Some((b[off].to_u64() << 24u64) | (b[off + 1u64].to_u64() << 16u64) | (b[off + 2u64].to_u64() << 8u64) | b[off + 3u64].to_u64())
+}
+
+pub fn bytes_cmp(a: [u8], b: [u8]) -> std.Ordering {
+    let n: u64 = if a.len < b.len { a.len } else { b.len }
+    let i: u64 = 0u64
+    while i < n {
+        if a[i] < b[i] { return .Less }
+        if a[i] > b[i] { return .Greater }
+        i += 1u64
+    }
+    if a.len < b.len { .Less } else if a.len > b.len { .Greater } else { .Equal }
+}
+
+pub fn bytes_starts_with_pub(a: [u8], b: [u8]) -> bool {
+    if a.len < b.len { return false }
+    let i: u64 = 0u64
+    while i < b.len {
+        if a[i] != b[i] { return false }
+        i += 1u64
+    }
+    true
+}
+
+pub struct FtsSegInfo {
+    pub segid: u64
+    pub pgno_first: u64
+    pub pgno_last: u64
+}
+
+pub fn parse_struct(blob: [u8]) -> Option<Vec<FtsSegInfo>> {
+    if blob.len < 7u64 { return .None }
+    if blob.len >= 8u64 && blob[4] == 0xffu8 && blob[5] == 0u8 && blob[6] == 0u8 && blob[7] == 1u8 { return .None }
+    let (n_level, a1) = read_varint(blob, 4u64)?
+    let (claimed_total, a2) = read_varint(blob, a1)?
+    let (n_write, a3) = read_varint(blob, a2)?
+    let at: u64 = a3
+    let out: Vec<FtsSegInfo> = []
+    let total: u64 = 0u64
+    let li: u64 = 0u64
+    while li < n_level {
+        let (n_merge, b1) = read_varint(blob, at)?
+        let (n_seg, b2) = read_varint(blob, b1)?
+        at = b2
+        let si: u64 = 0u64
+        while si < n_seg {
+            let (segid, c1) = read_varint(blob, at)?
+            let (pf, c2) = read_varint(blob, c1)?
+            let (pl, c3) = read_varint(blob, c2)?
+            at = c3
+            out.push(FtsSegInfo { segid, pgno_first: pf, pgno_last: pl })
+            total += 1u64
+            si += 1u64
+        }
+        li += 1u64
+    }
+    if total != claimed_total { return .None }
+    .Some(out)
+}
+
+pub struct LeafPage {
+    pub bytes: Vec<u8>
+    pub roff: u64
+    pub sz: u64
+    pub offs: Vec<u64>
+}
+
+pub fn parse_leaf(move raw: Vec<u8>) -> Option<LeafPage> {
+    if raw.len() < 4u64 { return .None }
+    let roff = be16(raw.view_of(), 0u64)?
+    let sz = be16(raw.view_of(), 2u64)?
+    if sz < 4u64 || sz > raw.len() { return .None }
+    let offs: Vec<u64> = []
+    let at: u64 = sz
+    let acc: u64 = 0u64
+    while at < raw.len() {
+        let (delta, next) = read_varint(raw.view_of(), at)?
+        at = next
+        if delta > sz - acc { return .None }
+        acc += delta
+        if acc < 4u64 || acc >= sz { return .None }
+        if offs.len() > 0u64 && acc <= offs[offs.len() - 1u64] { return .None }
+        offs.push(acc)
+    }
+    .Some(LeafPage { bytes: raw, roff, sz, offs })
+}
+
+pub fn decode_term_hdr(page: LeafPage, ti: u64, mut cur_term: Vec<u8>) -> Option<(u64, u64)> {
+    if ti >= page.offs.len() { return .None }
+    let off = page.offs[ti]
+    let next_off = if ti + 1u64 < page.offs.len() { page.offs[ti + 1u64] } else { page.sz }
+    if off >= next_off || next_off > page.sz || page.sz > page.bytes.len() { return .None }
+    let bounded = page.bytes.view_of()[0u64..next_off]
+    let at: u64 = off
+    let n_pref: u64 = 0u64
+    if ti > 0u64 {
+        let (np, a1) = read_varint(bounded, at)?
+        n_pref = np
+        at = a1
+        if n_pref > cur_term.len() || at >= next_off { return .None }
+    } else {
+        cur_term.clear()
+    }
+    let (n_suf, a2) = read_varint(bounded, at)?
+    at = a2
+    if n_suf > next_off - at { return .None }
+    cur_term.truncate(n_pref)
+    let j: u64 = 0u64
+    while j < n_suf { cur_term.push(bounded[at + j]); j += 1u64 }
+    .Some((at + n_suf, next_off))
+}
+
+pub fn decode_poslist_counts(poslist: [u8]) -> Option<[u64; 4]> {
+    let counts: [u64; 4] = [0u64, 0u64, 0u64, 0u64]
+    let col: u64 = 0u64
+    let at: u64 = 0u64
+    while at < poslist.len {
+        let (v, next) = read_varint(poslist, at)?
+        at = next
+        if v == 1u64 {
+            if at >= poslist.len { return .None }
+            let (c, next2) = read_varint(poslist, at)?
+            at = next2
+            col = c
+        } else if v >= 2u64 {
+            if col < 4u64 { counts[col] += 1u64 }
+        } else {
+            return .None
+        }
+    }
+    .Some(counts)
+}
+
 pub struct ColumnScan {
     pub tokens: u64
     pub hits: Vec<u64>
@@ -925,6 +1082,41 @@ pub fn bm25_magnitude_streaming(
         while ci < col_hits.len() && ci < 4u64 {
             let tf: f64 = if pi < col_hits[ci].len() { col_hits[ci][pi].to_f64() } else { 0.0 }
             wtf += weights[ci] * tf
+            ci += 1u64
+        }
+        if wtf > 0.0 {
+            let denom: f64 = wtf + k1 * (1.0 - b + b * dl.to_f64() / avg)
+            score += idf * (wtf * (k1 + 1.0)) / denom
+        }
+        pi += 1u64
+    }
+    score
+}
+
+pub fn bm25_magnitude_counts(
+    phrases: Vec<Phrase>,
+    counts: Vec<[u64; 4]>,
+    weights: [f64; 4],
+    dl: u64,
+    n_rows: u64,
+    avgdl: f64,
+    n_hits: Vec<u64>,
+) -> f64 {
+    let k1: f64 = 1.2
+    let b: f64 = 0.75
+    let avg: f64 = if avgdl <= 0.0 { 1.0 } else { avgdl }
+    let n: f64 = n_rows.to_f64()
+    let score: f64 = 0.0
+    let pi: u64 = 0
+    while pi < phrases.len() {
+        let nh: f64 = if pi < n_hits.len() { n_hits[pi].to_f64() } else { 0.0 }
+        let idf: f64 = std.f64.ln((n - nh + 0.5) / (nh + 0.5))
+        if idf <= 0.0 { idf = 1.0e-6 }
+        let wtf: f64 = 0.0
+        let ci: u64 = 0
+        while ci < 4u64 {
+            let tf: u64 = if pi < counts.len() { counts[pi][ci] } else { 0u64 }
+            wtf += weights[ci] * tf.to_f64()
             ci += 1u64
         }
         if wtf > 0.0 {
