@@ -1006,56 +1006,62 @@ into int8 values plus per-group f32 scales, and row-split/token-tiled matmuls.
 
 GPU kernels:
 
-- **Qwen3 decode**: fused rmsnorm+gemv pairs (`gemv_q4k_pair_norm8` for q+k,
-  `gemv_q6k_norm` for v, `gemv_q4k_pair_norm16_swiglu` for gate+up with fused
-  SwiGLU and xsum), split-K down gemv with reduce, qk norm+rope+kv, attention
-  split/combine (pos >= 32) and single-kernel attention (pos < 32), and the
-  Q6_K output gemv. Q4_K/Q6_K nibble dequantization uses the exact IEEE bit
-  trick (`as_type<float>(0x4B000000 | nibble) - 8388608.0f`) instead of
-  int-to-float conversion, which is ~1.5x faster on the GPU.
-- **Qwen3 prefill**: M32/M64 N64 K32/K64 `simdgroup_matrix<float>` GEMMs
-  (`gemm_q4k_n64`, `gemm_q6k_n64`, `gemm_q4k_m32n64_k64`,
-  `gemm_q6k_m32n64_db`), batched attention, norm/rope/copy-kv, SwiGLU and
-  residual add.
+- **Qwen3 decode**: fused rmsnorm+gemv pairs (`gemv_q4k_pair_q6k_norm8` for
+  q+k+v in one kernel, `gemv_q4k_pair_norm16_swiglu` for gate+up with fused
+  SwiGLU and xsum), split-K down gemv with reduce, qk norm+rope+kv, 8-split
+  attention with combine (pos >= 32) and single-kernel attention (pos < 32),
+  and the Q6_K output gemv. Q4_K nibble dequantization uses a half2 bit trick
+  (`as_type<half2>(0x64006400 | packed) - half2(1024.0h)` then `float2`),
+  which is ~14% faster than the fp32 bit trick; Q6_K uses the exact IEEE bit
+  trick (`as_type<float>(0x4B000000 | byte) - 8388608.0f`).
+- **Qwen3 prefill**: fp16 `simdgroup_matrix<half>` mixed-precision GEMMs
+  (`gemm_q4k_f16_m32n64_k64`, `gemm_q6k_f16_m32n64_db`,
+  `gemm_q4k_f16_n64`) with fp32 accumulation, batched attention,
+  norm/rope/copy-kv, SwiGLU and residual add.
 - **Gemma embed**: f16 GEMM, batched attention, mean pool, gather.
 - **BERT rerank**: f32 GEMM, tiled attention, GELU, gather.
 - **Sampler**: the top-k scan is parallelized across the task pool
   (`sample_token_par`); each worker keeps a local min-heap and the main thread
   merges them with the same total order, so the sampled token matches the
-  sequential `sample_token` exactly.
+  sequential `sample_token` exactly. On the GPU decode path, `topk_max` and
+  `topk_collect` kernels run in the same command buffer as the output gemv
+  and return the logits within 12.0 of the max (typically 4-150 candidates),
+  which the CPU samples with the same heap/top-p chain.
 - Fixed threadgroup memory race in `attention_decode` and `attention_batch`
   (missing barrier before `sh[]` reuse); generate bench max logit diff 0.0.
 
 `scripts/bench_vs_rust.py` runs the same corpus and cached GGUF models through
 both CLIs and the engines, alternating Rust and Blood samples and reporting
 medians. On the M4 Max (32-core GPU, 14 CPU cores, shared with other crew
-threads, load average 5-9), suite v16 interleaved medians were:
+threads, load average 4-6), suite v19 interleaved medians were:
 
 | Benchmark | Rust qmd v1.3.0 | Blood | Blood/Rust | Winner |
 | --- | ---: | ---: | ---: | --- |
-| CLI startup (`--version`) | 6.18 ms | 4.46 ms | 0.72x | Blood |
-| CLI `status` | 8.12 ms | 6.96 ms | 0.86x | Blood |
-| CLI `get` | 6.57 ms | 5.37 ms | 0.82x | Blood |
-| CLI `ls` | 7.26 ms | 5.57 ms | 0.77x | Blood |
-| CLI `search` | 7.07 ms | 6.76 ms | 0.96x | Blood |
-| CLI `add` (200 docs, fresh index) | 89.75 ms | 51.95 ms | 0.58x | Blood |
-| CLI `update` (no-op) | 13.31 ms | 11.88 ms | 0.89x | Blood |
-| CLI `index` (no-op) | 15.39 ms | 12.89 ms | 0.84x | Blood |
-| CLI `embed` (200 docs) | 7893.93 ms | 4484.81 ms | 0.57x | Blood |
-| CLI `vsearch` (200 docs) | 245.07 ms | 207.75 ms | 0.85x | Blood |
-| CLI `query` (cached expansion) | 1253.51 ms | 1029.35 ms | 0.82x | Blood |
-| Engine embed, 512-token doc | 37.66 ms | 26.43 ms | 0.70x | Blood |
-| Engine embed, short query | 7.84 ms | 4.52 ms | 0.58x | Blood |
-| Engine rerank, 20 candidates | 504.47 ms | 104.06 ms | 0.21x | Blood |
-| Engine generate, 300 tokens | 1458.17 ms | 1515.73 ms | 1.04x | Rust |
+| CLI startup (`--version`) | 5.20 ms | 3.82 ms | 0.74x | Blood |
+| CLI `status` | 7.75 ms | 5.94 ms | 0.77x | Blood |
+| CLI `get` | 6.60 ms | 5.30 ms | 0.80x | Blood |
+| CLI `ls` | 6.75 ms | 5.06 ms | 0.75x | Blood |
+| CLI `search` | 6.65 ms | 6.34 ms | 0.95x | Blood |
+| CLI `add` (200 docs, fresh index) | 91.97 ms | 49.41 ms | 0.54x | Blood |
+| CLI `update` (no-op) | 12.11 ms | 10.95 ms | 0.90x | Blood |
+| CLI `index` (no-op) | 12.55 ms | 11.68 ms | 0.93x | Blood |
+| CLI `embed` (200 docs) | 7658.10 ms | 4210.17 ms | 0.55x | Blood |
+| CLI `vsearch` (200 docs) | 238.18 ms | 213.22 ms | 0.90x | Blood |
+| CLI `query` (cached expansion) | 1255.41 ms | 1034.68 ms | 0.82x | Blood |
+| Engine embed, 512-token doc | 38.60 ms | 26.64 ms | 0.69x | Blood |
+| Engine embed, short query | 8.09 ms | 4.87 ms | 0.60x | Blood |
+| Engine rerank, 20 candidates | 473.08 ms | 103.38 ms | 0.22x | Blood |
+| Engine generate, 300 tokens | 1471.01 ms | 1423.27 ms | 0.97x | Blood |
 
-Blood wins 14 of 15 benchmarks. The remaining gap is `generate_300` (~4%):
-Blood's prefill takes ~30 ms for 55 tokens versus Rust's ~2.5 ms (llama.cpp
-uses fp16 `simdgroup_matrix` GEMMs; Blood's fp32 GEMMs are ~2 TFLOP/s), while
-decode is at parity (~4.5 ms/token GPU time; the Q6_K output gemv alone reads
-127.6 MB per token at the GPU's streaming limit of ~180 GB/s) and the parallel
-sampler adds ~9 ms over 300 tokens. Interleaved single-run comparisons put
-Blood at ~1472-1530 ms and Rust at ~1431-1522 ms (medians ~1495 vs ~1443 ms).
+Blood wins all 15 benchmarks. `generate_300` is 0.97x: prefill is at parity
+(~28.5 ms for 55 tokens on both sides; Rust's `prefill_ms` of ~2.9 ms in the
+harness is the async CPU encode time, with the GPU wait appearing in the first
+sample), and decode is ~4.2 ms/token GPU time (~4.6 ms/token wall including
+the CPU encode, commit/wait latency and sampling). The decode is ALU-bound on
+dequantization (the Q6_K output gemv alone is ~0.67 ms/token at ~100% of the
+GPU's fp32 ALU peak), and each kernel dispatch in the command buffer adds
+~5 us of pipeline drain, which is why the q+k+v fusion and 8-split attention
+matter.
 
 ## Seams for next threads
 

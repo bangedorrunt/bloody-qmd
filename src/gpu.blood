@@ -64,6 +64,8 @@ pub shareable service Gpu {
     fn qwen3_register(cfg: Qwen3GpuCfg, handles: [u64]) -> u64
     fn qwen3_decode(model: u64, hidden_in: [f32], pos: u64, mut logits: [f32]) -> bool
     fn qwen3_decode_hidden(model: u64, hidden_in: [f32], pos: u64, mut hidden_out: [f32]) -> bool
+    fn qwen3_decode_topk(model: u64, hidden_in: [f32], pos: u64, delta: f32, cap: u64, mut out_logits: [f32], mut out_ids: [u32], mut out_count: [u32]) -> bool
+    fn qwen3_read_logits(model: u64, mut logits: [f32]) -> bool
     fn qwen3_prefill(model: u64, emb: [f32], m: u64, pos_start: u64, mut logits: [f32]) -> bool
     fn qwen3_prefill_hidden(model: u64, emb: [f32], m: u64, pos_start: u64, mut hidden_out: [f32]) -> bool
     fn last_gpu_ns() -> u64
@@ -104,6 +106,8 @@ pub layer Gpu.Cpu: Gpu {
     fn qwen3_register(_cfg: Qwen3GpuCfg, _handles: [u64]) -> u64 { 0u64 }
     fn qwen3_decode(_model: u64, _hidden_in: [f32], _pos: u64, mut _logits: [f32]) -> bool { false }
     fn qwen3_decode_hidden(_model: u64, _hidden_in: [f32], _pos: u64, mut _hidden_out: [f32]) -> bool { false }
+    fn qwen3_decode_topk(_model: u64, _hidden_in: [f32], _pos: u64, _delta: f32, _cap: u64, mut _out_logits: [f32], mut _out_ids: [u32], mut _out_count: [u32]) -> bool { false }
+    fn qwen3_read_logits(_model: u64, mut _logits: [f32]) -> bool { false }
     fn qwen3_prefill(_model: u64, _emb: [f32], _m: u64, _pos_start: u64, mut _logits: [f32]) -> bool { false }
     fn qwen3_prefill_hidden(_model: u64, _emb: [f32], _m: u64, _pos_start: u64, mut _hidden_out: [f32]) -> bool { false }
     fn last_gpu_ns() -> u64 { 0u64 }
@@ -179,6 +183,9 @@ priv struct Qwen3Gpu {
     pf_gate: metal.Buffer
     pf_up: metal.Buffer
     part: metal.Buffer
+    topk_meta: metal.Buffer
+    topk_logits: metal.Buffer
+    topk_ids: metal.Buffer
 }
 
 priv struct GemmaGpu {
@@ -276,7 +283,7 @@ priv fn ensure_ready(mut st: GpuState) -> bool needs { metal.MetalSys } {
         let dev = metal.Device.system_default()?
         let queue = dev.new_queue()?
         let lib = dev.new_library("${qmd.gpu_msl.SOURCE}${qmd.gpu_model_msl.SOURCE}")?
-        let names: [str; 73] = [
+        let names: [str; 79] = [
             "unpack_q8_0",
             "xsum_kernel",
             "gemv_i8",
@@ -350,9 +357,15 @@ priv fn ensure_ready(mut st: GpuState) -> bool needs { metal.MetalSys } {
             "gemv_q6k16",
             "gemm_q4k_m32n64_k64",
             "gemv_q4k_pair_norm16_swiglu",
+            "gemm_q4k_f16_m32n64_k64",
+            "gemm_q6k_f16_m32n64_db",
+            "gemm_q4k_f16_n64",
+            "topk_max",
+            "topk_collect",
+            "gemv_q4k_pair_q6k_norm8",
         ]
-        let pipes: Vec<metal.Pipeline> = Vec.with_capacity(73u64)
-        for i in 0..73u64 {
+        let pipes: Vec<metal.Pipeline> = Vec.with_capacity(79u64)
+        for i in 0..79u64 {
             let f = lib.new_function(names[i])?
             let p = dev.new_pipeline(f)?
             f.close()
@@ -983,6 +996,42 @@ priv fn enc_gemv_q4k_pair_norm8(
     res
 }
 
+priv fn enc_gemv_q4k_pair_q6k_norm8(
+    enc: metal.Encoder,
+    pipe: metal.Pipeline,
+    w0: metal.Buffer,
+    w1: metal.Buffer,
+    w2: metal.Buffer,
+    x: metal.Buffer,
+    nw: metal.Buffer,
+    y0: metal.Buffer,
+    y1: metal.Buffer,
+    y2: metal.Buffer,
+    in_dim: u64,
+    n0: u64,
+    n1: u64,
+    n2: u64,
+    eps: f32,
+) -> bool needs { metal.MetalSys } {
+    let res: bool = try {
+        enc.set_pipeline(pipe)?
+        enc.set_buffer(0, w0, 0u64)?
+        enc.set_buffer(1, w1, 0u64)?
+        enc.set_buffer(2, w2, 0u64)?
+        enc.set_buffer(3, x, 0u64)?
+        enc.set_buffer(4, nw, 0u64)?
+        enc.set_buffer(5, y0, 0u64)?
+        enc.set_buffer(6, y1, 0u64)?
+        enc.set_buffer(8, y2, 0u64)?
+        enc.set_u32s(7, [in_dim.to_u32(), n0.to_u32(), n1.to_u32(), n2.to_u32(), eps.to_bits()])?
+        enc.dispatch((n0 + n1 + n2 + 31u64) / 32u64, 1u64, 1u64, 128u64, 1u64, 1u64)?
+        true
+    } catch {
+        metal.Error { .. } => false
+    }
+    res
+}
+
 priv fn enc_gemv_q6k_norm(
     enc: metal.Encoder,
     pipe: metal.Pipeline,
@@ -1118,7 +1167,7 @@ priv fn enc_attention_split(enc: metal.Encoder, pipe: metal.Pipeline, q: metal.B
             ],
             4u64,
             [n_heads.to_u32(), n_kv_heads.to_u32(), head_dim.to_u32(), pos.to_u32(), layer_off.to_u32(), capacity.to_u32(), group.to_u32()],
-            n_kv_heads * 4u64, 1u64, 1u64,
+            n_kv_heads * 8u64, 1u64, 1u64,
             256u64, 1u64, 1u64,
         )?
         true
@@ -1309,7 +1358,7 @@ priv fn qwen3_register_locked(mut st: GpuState, cfg: Qwen3GpuCfg, handles: [u64]
         let logits = st.devices[0].new_buffer(cfg.vocab_size * 4u64)?
         let cos_b = st.devices[0].new_buffer(cfg.capacity * half * 4u64)?
         let sin_b = st.devices[0].new_buffer(cfg.capacity * half * 4u64)?
-        let attn_part = st.devices[0].new_buffer(cfg.n_heads * 4u64 * (2u64 + cfg.head_dim) * 4u64)?
+        let attn_part = st.devices[0].new_buffer(cfg.n_heads * 8u64 * (2u64 + cfg.head_dim) * 4u64)?
         let eps_b = st.devices[0].new_buffer(4u64)?
         eps_b.write_f32(0u64, [cfg.rms_eps])?
         let pf_max: u64 = 128u64
@@ -1324,6 +1373,9 @@ priv fn qwen3_register_locked(mut st: GpuState, cfg: Qwen3GpuCfg, handles: [u64]
         let pf_up = st.devices[0].new_buffer(pf_max * cfg.ffn * 4u64)?
         let part_n: u64 = if cfg.ffn > cfg.embd { cfg.ffn } else { cfg.embd }
         let part = st.devices[0].new_buffer(8u64 * part_n * 4u64)?
+        let topk_meta = st.devices[0].new_buffer(16u64)?
+        let topk_logits = st.devices[0].new_buffer(4096u64 * 4u64)?
+        let topk_ids = st.devices[0].new_buffer(4096u64 * 4u64)?
         let cos_v: Vec<f32> = Vec.with_capacity(cfg.capacity * half)
         let sin_v: Vec<f32> = Vec.with_capacity(cfg.capacity * half)
         let theta_scale: f32 = std.f32.pow(cfg.rope_base, -2.0f32 / cfg.head_dim.to_f32())
@@ -1380,6 +1432,9 @@ priv fn qwen3_register_locked(mut st: GpuState, cfg: Qwen3GpuCfg, handles: [u64]
             pf_gate,
             pf_up,
             part,
+            topk_meta,
+            topk_logits,
+            topk_ids,
         })
     } catch {
         metal.Error { .. } => .None
@@ -1429,7 +1484,35 @@ priv fn gemv_splits(in_dim: u64, gs: u64) -> u64 {
     out
 }
 
-priv fn qwen3_decode_run(mut st: GpuState, model: u64, hidden_in: [f32], pos: u64, want_logits: bool) -> DecodeBuf needs { metal.MetalSys } {
+priv struct TopkResult {
+    count: u64
+    logits: Vec<f32>
+    ids: Vec<u32>
+}
+
+priv fn qwen3_decode_topk_locked(mut st: GpuState, model: u64, hidden_in: [f32], pos: u64, delta: f32, cap: u64) -> Option<TopkResult> needs { metal.MetalSys } {
+    let db: DecodeBuf = qwen3_decode_run(mut st, model, hidden_in, pos, true, delta)
+    if db.handle == 0u64 { return .None }
+    let mi: u64 = model - 1u64
+    let meta_v: Vec<f32> = qmd.embed_graph.zeros_f32(2u64)
+    if !metal.read_f32_raw(st.models[mi].topk_meta.handle_raw(), 0u64, mut meta_v[0..2u64]) { return .None }
+    let count: u64 = std.f32.to_bits(meta_v[1]).to_u64()
+    let limit: u64 = if cap < 4096u64 { cap } else { 4096u64 }
+    let n: u64 = if count < limit { count } else { limit }
+    let logits_v: Vec<f32> = qmd.embed_graph.zeros_f32(n)
+    let ids_v: Vec<u32> = Vec.with_capacity(n)
+    if n > 0u64 {
+        if !metal.read_f32_raw(st.models[mi].topk_logits.handle_raw(), 0u64, mut logits_v[0..n]) { return .None }
+        let ids_f: Vec<f32> = qmd.embed_graph.zeros_f32(n)
+        if !metal.read_f32_raw(st.models[mi].topk_ids.handle_raw(), 0u64, mut ids_f[0..n]) { return .None }
+        for i in 0..n {
+            ids_v.push(std.f32.to_bits(ids_f[i]))
+        }
+    }
+    .Some(TopkResult { count, logits: logits_v, ids: ids_v })
+}
+
+priv fn qwen3_decode_run(mut st: GpuState, model: u64, hidden_in: [f32], pos: u64, want_logits: bool, topk_delta: f32) -> DecodeBuf needs { metal.MetalSys } {
     if model == 0u64 || model > st.models.len() {
         return DecodeBuf { handle: 0u64, n: 0u64 }
     }
@@ -1463,11 +1546,17 @@ priv fn qwen3_decode_run(mut st: GpuState, model: u64, hidden_in: [f32], pos: u6
                 return DecodeBuf { handle: 0u64, n: 0u64 }
             }
             if st.weights[hv - 1u64].kind == 14u32 {
-                if !enc_gemv_q4k_pair_norm8(enc, st.pipelines[60], st.weights[hq - 1u64].q, st.weights[hk - 1u64].q, st.models[mi].hidden, st.weights[h_an - 1u64].q, st.models[mi].q, st.models[mi].k, cfg.embd, q_dim, kv_dim, cfg.rms_eps) {
-                    return DecodeBuf { handle: 0u64, n: 0u64 }
-                }
-                if !enc_gemv_q6k_norm(enc, st.pipelines[58], st.weights[hv - 1u64].q, st.models[mi].hidden, st.weights[h_an - 1u64].q, st.models[mi].v, cfg.embd, kv_dim, false, cfg.rms_eps) {
-                    return DecodeBuf { handle: 0u64, n: 0u64 }
+                if st.weights[hq - 1u64].kind == 12u32 && st.weights[hk - 1u64].kind == 12u32 && q_dim % 32u64 == 0u64 && kv_dim % 32u64 == 0u64 {
+                    if !enc_gemv_q4k_pair_q6k_norm8(enc, st.pipelines[78], st.weights[hq - 1u64].q, st.weights[hk - 1u64].q, st.weights[hv - 1u64].q, st.models[mi].hidden, st.weights[h_an - 1u64].q, st.models[mi].q, st.models[mi].k, st.models[mi].v, cfg.embd, q_dim, kv_dim, kv_dim, cfg.rms_eps) {
+                        return DecodeBuf { handle: 0u64, n: 0u64 }
+                    }
+                } else {
+                    if !enc_gemv_q4k_pair_norm8(enc, st.pipelines[60], st.weights[hq - 1u64].q, st.weights[hk - 1u64].q, st.models[mi].hidden, st.weights[h_an - 1u64].q, st.models[mi].q, st.models[mi].k, cfg.embd, q_dim, kv_dim, cfg.rms_eps) {
+                        return DecodeBuf { handle: 0u64, n: 0u64 }
+                    }
+                    if !enc_gemv_q6k_norm(enc, st.pipelines[58], st.weights[hv - 1u64].q, st.models[mi].hidden, st.weights[h_an - 1u64].q, st.models[mi].v, cfg.embd, kv_dim, false, cfg.rms_eps) {
+                        return DecodeBuf { handle: 0u64, n: 0u64 }
+                    }
                 }
             } else {
                 if !enc_rmsnorm(enc, st.pipelines[4], st.models[mi].hidden, st.weights[h_an - 1u64].q, st.models[mi].normed, st.models[mi].xsum, cfg.embd, cfg.rms_eps, true) {
@@ -1520,6 +1609,15 @@ priv fn qwen3_decode_run(mut st: GpuState, model: u64, hidden_in: [f32], pos: u6
             }
             if !enc_gemv(enc, st.pipelines, st.weights[h_out - 1u64], st.models[mi].normed, st.models[mi].xsum, st.models[mi].logits, false, 128u64) {
                 return DecodeBuf { handle: 0u64, n: 0u64 }
+            }
+            if topk_delta > 0.0f32 {
+                st.models[mi].topk_meta.write_f32(0u64, [0.0f32, 0.0f32])?
+                if !enc_topk_max(enc, st.pipelines[76], st.models[mi].logits, st.models[mi].topk_meta, cfg.vocab_size) {
+                    return DecodeBuf { handle: 0u64, n: 0u64 }
+                }
+                if !enc_topk_collect(enc, st.pipelines[77], st.models[mi].logits, st.models[mi].topk_meta, st.models[mi].topk_logits, st.models[mi].topk_ids, cfg.vocab_size, 4096u64, topk_delta) {
+                    return DecodeBuf { handle: 0u64, n: 0u64 }
+                }
             }
         }
         enc.end()?
@@ -1863,18 +1961,48 @@ priv fn enc_gemm_q6k_n32(enc: metal.Encoder, pipe: metal.Pipeline, a: metal.Buff
     res
 }
 
+priv fn enc_topk_max(enc: metal.Encoder, pipe: metal.Pipeline, logits: metal.Buffer, meta: metal.Buffer, n: u64) -> bool needs { metal.MetalSys } {
+    let res: bool = try {
+        enc.set_pipeline(pipe)?
+        enc.set_buffer(0, logits, 0u64)?
+        enc.set_buffer(1, meta, 0u64)?
+        enc.set_u32s(2, [n.to_u32()])?
+        enc.dispatch((n + 255u64) / 256u64, 1u64, 1u64, 256u64, 1u64, 1u64)?
+        true
+    } catch {
+        metal.Error { .. } => false
+    }
+    res
+}
+
+priv fn enc_topk_collect(enc: metal.Encoder, pipe: metal.Pipeline, logits: metal.Buffer, meta: metal.Buffer, cand_logits: metal.Buffer, cand_ids: metal.Buffer, n: u64, cap: u64, delta: f32) -> bool needs { metal.MetalSys } {
+    let res: bool = try {
+        enc.set_pipeline(pipe)?
+        enc.set_buffer(0, logits, 0u64)?
+        enc.set_buffer(1, meta, 0u64)?
+        enc.set_buffer(2, cand_logits, 0u64)?
+        enc.set_buffer(3, cand_ids, 0u64)?
+        enc.set_u32s(4, [n.to_u32(), cap.to_u32(), delta.to_bits()])?
+        enc.dispatch((n + 255u64) / 256u64, 1u64, 1u64, 256u64, 1u64, 1u64)?
+        true
+    } catch {
+        metal.Error { .. } => false
+    }
+    res
+}
+
 priv fn enc_matmul_quant(enc: metal.Encoder, pipes: Vec<metal.Pipeline>, w: WeightBuf, a: metal.Buffer, c: metal.Buffer, m: u64, n: u64, k: u64) -> bool needs { metal.MetalSys } {
     if w.kind == 12u32 {
         if n >= 4096u64 && n <= 6144u64 {
-            enc_gemm_q4k_n64(enc, pipes[63], a, w.q, c, m, n, k)
+            enc_gemm_q4k_n64(enc, pipes[75], a, w.q, c, m, n, k)
         } else if n < 4096u64 {
-            enc_gemm_q4k_m32n64_k64(enc, pipes[71], a, w.q, c, m, n, k)
+            enc_gemm_q4k_m32n64_k64(enc, pipes[73], a, w.q, c, m, n, k)
         } else {
             enc_gemm_q4k(enc, pipes[42], a, w.q, c, m, n, k)
         }
     } else if w.kind == 14u32 {
         if n <= 6144u64 {
-            enc_gemm_q6k_m32n64_db(enc, pipes[68], a, w.q, c, m, n, k)
+            enc_gemm_q6k_m32n64_db(enc, pipes[74], a, w.q, c, m, n, k)
         } else {
             enc_gemm_q6k(enc, pipes[43], a, w.q, c, m, n, k)
         }
@@ -3393,7 +3521,7 @@ priv fn bench_mma_locked(mut st: GpuState, groups: u64, iters: u64, mode: u32) -
         let pi: u64 = if mode == 2u32 { 32u64 } else { 31u64 }
         enc.set_pipeline(st.pipelines[pi])?
         enc.set_buffer(0, ob, 0u64)?
-        enc.set_u32s(1, [iters.to_u32(), mode])?
+        enc.set_u32s(1, [iters.to_u32(), mode, 1u32])?
         let gx: u64 = if groups > 16u64 { groups / 4u64 } else { 4u64 }
         if mode == 2u32 {
             enc.dispatch(gx, 4u64, 1u64, 128u64, 1u64, 1u64)?
@@ -3487,7 +3615,7 @@ pub layer Gpu.Metal: Gpu needs { metal.MetalSys } {
     fn qwen3_decode_hidden(model: u64, hidden_in: [f32], pos: u64, mut hidden_out: [f32]) -> bool {
         let db: DecodeBuf = std.sync.Shared.with_mutex(state) { mut st =>
             if !ensure_ready(mut st) { return DecodeBuf { handle: 0u64, n: 0u64 } }
-            qwen3_decode_run(mut st, model, hidden_in, pos, false)
+            qwen3_decode_run(mut st, model, hidden_in, pos, false, 0.0f32)
         }
         if db.handle == 0u64 { return false }
         let n: u64 = if db.n < hidden_out.len() { db.n } else { hidden_out.len() }
@@ -3656,11 +3784,45 @@ pub layer Gpu.Metal: Gpu needs { metal.MetalSys } {
     fn qwen3_decode(model: u64, hidden_in: [f32], pos: u64, mut logits: [f32]) -> bool {
         let db: DecodeBuf = std.sync.Shared.with_mutex(state) { mut st =>
             if !ensure_ready(mut st) { return DecodeBuf { handle: 0u64, n: 0u64 } }
-            qwen3_decode_run(mut st, model, hidden_in, pos, true)
+            qwen3_decode_run(mut st, model, hidden_in, pos, true, 0.0f32)
         }
         if db.handle == 0u64 { return false }
         let n: u64 = if db.n < logits.len() { db.n } else { logits.len() }
         metal.read_f32_raw(db.handle, 0u64, mut logits[0..n])
+    }
+
+    fn qwen3_decode_topk(model: u64, hidden_in: [f32], pos: u64, delta: f32, cap: u64, mut out_logits: [f32], mut out_ids: [u32], mut out_count: [u32]) -> bool {
+        let res: Option<TopkResult> = std.sync.Shared.with_mutex(state) { mut st =>
+            if !ensure_ready(mut st) { return .None }
+            qwen3_decode_topk_locked(mut st, model, hidden_in, pos, delta, cap)
+        }
+        match res {
+            .Some(t) => {
+                let n: u64 = if t.count < out_logits.len() { t.count } else { out_logits.len() }
+                let n2: u64 = if n < out_ids.len() { n } else { out_ids.len() }
+                for i in 0..n {
+                    out_logits[i] = t.logits[i]
+                }
+                for i in 0..n2 {
+                    out_ids[i] = t.ids[i]
+                }
+                if out_count.len() > 0u64 {
+                    out_count[0] = t.count.to_u32()
+                }
+                true
+            },
+            .None => false,
+        }
+    }
+
+    fn qwen3_read_logits(model: u64, mut logits: [f32]) -> bool {
+        let h: u64 = std.sync.Shared.with_mutex(state) { mut st =>
+            if !ensure_ready(mut st) || model == 0u64 || model > st.models.len() { return 0u64 }
+            st.models[model - 1u64].logits.handle_raw()
+        }
+        if h == 0u64 { return false }
+        let n: u64 = logits.len()
+        metal.read_f32_raw(h, 0u64, mut logits[0..n])
     }
 
     fn upload_f16(kind: u32, in_dim: u64, out_dim: u64, bytes: [u8]) -> u64 {

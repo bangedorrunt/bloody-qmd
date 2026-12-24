@@ -884,11 +884,20 @@ pub fn generate_tokens_impl(
             }
         }
         let gpos: u64 = prompt_len
+        let cand_logits: Vec<f32> = qmd.embed_graph.zeros_f32(4096u64)
+        let cand_ids: Vec<u32> = Vec.with_capacity(4096u64)
+        for _ in 0..4096u64 {
+            cand_ids.push(0u32)
+        }
+        let cand_count: Vec<u32> = [0u32]
+        let have_cands: bool = false
         for _step in 0..max_tokens {
             if gpos >= ctx_limit {
                 break
             }
-            let token: u64 = if par {
+            let token: u64 = if have_cands {
+                qmd.sampler.sample_candidates(cand_logits, cand_ids, cand_count[0].to_u64(), cfg, mut rng)
+            } else if par {
                 qmd.sampler.sample_token_par(logits, cfg, mut rng)
             } else {
                 qmd.sampler.sample_token(logits, cfg, mut rng)
@@ -904,9 +913,23 @@ pub fn generate_tokens_impl(
             if !qmd.rerank_graph.lookup_row(all, model.token_embd, token, model.cfg.embd, mut ed) {
                 fail qmd.error.Error.Model("token embedding lookup failed")
             }
-            let ld: [f32] = logits.slice_mut(0u64, model.cfg.vocab_size)
-            if !qmd.gpu.Gpu.qwen3_decode(model.gpu_model, emb, gpos, mut ld) {
-                fail qmd.error.Error.Model("gpu decode failed at position ${gpos}")
+            if par {
+                let ok: bool = qmd.gpu.Gpu.qwen3_decode_topk(model.gpu_model, emb, gpos, 12.0f32, 4096u64, mut cand_logits, mut cand_ids, mut cand_count)
+                let cnt: u64 = cand_count[0].to_u64()
+                if ok && cnt >= 1u64 && cnt <= 4096u64 {
+                    have_cands = true
+                } else {
+                    let ld: [f32] = logits.slice_mut(0u64, model.cfg.vocab_size)
+                    if !qmd.gpu.Gpu.qwen3_read_logits(model.gpu_model, mut ld) {
+                        fail qmd.error.Error.Model("gpu decode failed at position ${gpos}")
+                    }
+                    have_cands = false
+                }
+            } else {
+                let ld: [f32] = logits.slice_mut(0u64, model.cfg.vocab_size)
+                if !qmd.gpu.Gpu.qwen3_decode(model.gpu_model, emb, gpos, mut ld) {
+                    fail qmd.error.Error.Model("gpu decode failed at position ${gpos}")
+                }
             }
             gpos += 1u64
         }
