@@ -338,7 +338,9 @@ pub fn load_header_with(path: str) -> Header needs { std.sys.Fs } fails { qmd.er
 
 /// Load a whole GGUF model into memory.
 pub fn load_with(path: str) -> ModelFile needs { std.sys.Fs } fails { qmd.error.Error } {
-    let data: Vec<u8> = try { std.sys.Fs.read(path)? } catch {
+    let data: Vec<u8> = try {
+        std.sys.Fs.read_regular_bounded(path, 1099511627776u64)?.into_vec()
+    } catch {
         std.sys.IoError { .. } => fail qmd.error.Error.Io("cannot read model: ${path}"),
     }
     let size: u64 = data.len()

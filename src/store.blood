@@ -848,6 +848,46 @@ priv fn migrate_rust_index(db_path: str, cfg: qmd.collections.Config) -> () need
 
 // ─── Open / close ───────────────────────────────────────────────────────────
 
+/// Create a fresh database file already in WAL mode (SQLite format 3 header,
+/// write/read version 2, one empty leaf page) so bsqlite adopts it without the
+/// multi-fsync DELETE-to-WAL switch. Falls back to a normal create on error.
+priv fn write_wal_template(path: str) -> bool needs { std.sys.Fs } {
+    let buf: Vec<u8> = Vec.with_capacity(4096u64)
+    for _ in 0..4096u64 {
+        buf.push(0u8)
+    }
+    let magic: Vec<u8> = std.bytes.of_str("SQLite format 3")
+    for i in 0..15u64 {
+        buf[i] = magic[i]
+    }
+    buf[16] = 0x10u8
+    buf[17] = 0x00u8
+    buf[18] = 2u8
+    buf[19] = 2u8
+    buf[21] = 64u8
+    buf[22] = 32u8
+    buf[23] = 32u8
+    buf[27] = 1u8
+    buf[31] = 1u8
+    buf[47] = 4u8
+    buf[59] = 1u8
+    buf[95] = 1u8
+    buf[97] = 0x2eu8
+    buf[98] = 0x99u8
+    buf[99] = 0xb0u8
+    buf[100] = 0x0du8
+    buf[105] = 0x10u8
+    buf[106] = 0x00u8
+    let ok: bool = try {
+        std.sys.Fs.write(path, buf)?
+        std.sys.Fs.write("${path}-wal", [])?
+        true
+    } catch {
+        std.sys.IoError { .. } => false
+    }
+    ok
+}
+
 pub fn Store.open_with_home(
     db_path: str,
     config: qmd.collections.ConfigManager,
@@ -862,6 +902,9 @@ pub fn Store.open_with_home(
         .None => (),
     }
     let existed: bool = std.sys.Fs.exists(db_path) ?? false
+    if !existed {
+        let _ = write_wal_template(db_path)
+    }
     let scratch: str = parent_dir(db_path) ?? "/"
     let opened: Result<bsqlite.Database, bsqlite.Error> = try { .Ok(bsqlite.Database.open_writer(db_path, scratch)?) } catch { e => .Err(e) }
     let db: bsqlite.Database = match opened {

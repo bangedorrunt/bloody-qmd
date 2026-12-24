@@ -441,7 +441,9 @@ pub fn load_vocab(buf: [u8], info: gguf.Info) -> Vocab fails { qmd.error.Error }
 
 /// Load a vocabulary from a GGUF file (tokenizer metadata only or full model).
 pub fn load_vocab_with(path: str) -> Vocab needs { std.sys.Fs } fails { qmd.error.Error } {
-    let data: Vec<u8> = try { std.sys.Fs.read(path)? } catch {
+    let data: Vec<u8> = try {
+        std.sys.Fs.read_regular_bounded(path, 1099511627776u64)?.into_vec()
+    } catch {
         std.sys.IoError { .. } => fail qmd.error.Error.Io("cannot read tokenizer file: ${path}"),
     }
     let info: gguf.Info = gguf.inspect(data, data.len())
