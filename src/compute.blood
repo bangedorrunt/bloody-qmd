@@ -86,17 +86,6 @@ pub fn matvec_quant(ggml_type: u32, w_bytes: [u8], in_dim: u64, out_dim: u64, x:
     if w_bytes.len() < out_dim * row_bytes {
         return false
     }
-    if ggml_type == qmd.dequant.GGML_TYPE_Q8_0 {
-        let xq: qmd.dequant.Q8Vec = qmd.dequant.quantize_q8_0(x, in_dim)
-        let quants: [i8] = xq.quants.view_of()
-        let scales: [f32] = xq.scales.view_of()
-        for r in 0..out_dim {
-            let row_at: u64 = r * row_bytes
-            let row: [u8] = w_bytes[row_at..row_at + row_bytes]
-            out[r] = qmd.dequant.dot_q8_0_q8_0(row, quants, scales, in_dim)
-        }
-        return true
-    }
     let scratch: Vec<f32> = Vec.with_capacity(in_dim)
     for _ in 0..in_dim {
         scratch.push(0.0f32)
@@ -139,8 +128,17 @@ pub fn rms_norm(x: [f32], weight: [f32], eps: f32, mut out: [f32]) -> bool {
     let sum_sq: f32 = dot_f32(x, x)
     let mean_sq: f32 = sum_sq / n.to_f32()
     let scale: f32 = 1.0f32 / std.f32.sqrt(mean_sq + eps)
-    for i in 0..n {
+    let sv: simd<f32, 8> = std.simd.f32x8.splat(scale)
+    let i: u64 = 0u64
+    while i + 8u64 <= n {
+        let xv: simd<f32, 8> = std.simd.f32x8.load_slice(x, i)
+        let wv: simd<f32, 8> = std.simd.f32x8.load_slice(weight, i)
+        std.simd.f32x8.store_slice((xv * sv) * wv, mut out, i)
+        i += 8u64
+    }
+    while i < n {
         out[i] = x[i] * scale * weight[i]
+        i += 1u64
     }
     true
 }
@@ -172,6 +170,20 @@ pub fn layer_norm(x: [f32], weight: [f32], bias: [f32], eps: f32, mut out: [f32]
 /// Logistic sigmoid.
 pub fn sigmoid(x: f32) -> f32 {
     1.0f32 / (1.0f32 + std.f32.exp(-x))
+}
+
+/// Fast `tanh` for GELU: `f32` exp, exact special cases, ~1 ulp.
+pub fn fast_tanh(x: f32) -> f32 {
+    let ax: f32 = std.f32.abs(x)
+    if ax >= 9.010914f32 {
+        return std.f32.copysign(1.0f32, x)
+    }
+    if ax < 0.000244140625f32 {
+        return x
+    }
+    let e2: f32 = std.f32.exp(2.0f32 * ax)
+    let t: f32 = (e2 - 1.0f32) / (e2 + 1.0f32)
+    std.f32.copysign(t, x)
 }
 
 /// GELU with the tanh approximation used by llama.cpp (`LLM_FFN_GELU`).
@@ -397,6 +409,191 @@ pub fn attention(
             }
         }
     }
+    true
+}
+
+/// Token-parallel GQA attention: same contract as [[attention]], parallel over tokens.
+pub fn attention_par(
+    q: [f32],
+    k: [f32],
+    v: [f32],
+    seq_len: u64,
+    n_heads: u64,
+    n_kv_heads: u64,
+    head_dim: u64,
+    scale: f32,
+    mask: AttentionMask,
+    mut out: [f32],
+) -> bool needs { std.tasks.Tasks } {
+    if seq_len == 0u64 || n_heads == 0u64 || n_kv_heads == 0u64 || head_dim == 0u64 {
+        return false
+    }
+    if n_heads % n_kv_heads != 0u64 {
+        return false
+    }
+    let q_len: u64 = seq_len * n_heads * head_dim
+    let kv_len: u64 = seq_len * n_kv_heads * head_dim
+    if q.len() < q_len || k.len() < kv_len || v.len() < kv_len || out.len() < q_len {
+        return false
+    }
+    let group: u64 = n_heads / n_kv_heads
+    let token_stride: u64 = n_heads * head_dim
+    std.tasks.par_for_chunks_mut(mut out[0..q_len], token_stride, |chunk_idx, mut rows| {
+        let i: u64 = chunk_idx
+        let scores: Vec<f32> = Vec.with_capacity(seq_len)
+        for _ in 0..seq_len {
+            scores.push(0.0f32)
+        }
+        for h in 0..n_heads {
+            let kv_h: u64 = h / group
+            let q_off: u64 = (i * n_heads + h) * head_dim
+            let qv: [f32] = q[q_off..q_off + head_dim]
+            let max_score: f32 = -std.f32.INFINITY
+            let any: bool = false
+            for j in 0..seq_len {
+                if !mask_allows(mask, j, i) {
+                    scores[j] = -std.f32.INFINITY
+                    continue
+                }
+                let k_off: u64 = (j * n_kv_heads + kv_h) * head_dim
+                let kv: [f32] = k[k_off..k_off + head_dim]
+                let s: f32 = dot_f32(qv, kv) * scale
+                scores[j] = s
+                if s > max_score {
+                    max_score = s
+                }
+                any = true
+            }
+            let o_off: u64 = h * head_dim
+            for d in 0..head_dim {
+                rows[o_off + d] = 0.0f32
+            }
+            if !any {
+                continue
+            }
+            let sum: f32 = 0.0f32
+            for j in 0..seq_len {
+                if scores[j] == -std.f32.INFINITY {
+                    scores[j] = 0.0f32
+                } else {
+                    let e: f32 = std.f32.exp(scores[j] - max_score)
+                    scores[j] = e
+                    sum += e
+                }
+            }
+            if sum == 0.0f32 {
+                continue
+            }
+            for j in 0..seq_len {
+                let w: f32 = scores[j] / sum
+                if w == 0.0f32 {
+                    continue
+                }
+                let v_off: u64 = (j * n_kv_heads + kv_h) * head_dim
+                for d in 0..head_dim {
+                    rows[o_off + d] += w * v[v_off + d]
+                }
+            }
+        }
+    })
+    true
+}
+
+/// Segmented token-parallel GQA attention: each token attends only within its segment
+/// `seg_start[i]..seg_end[i]`, with mask positions relative to the segment start.
+pub fn attention_segmented_par(
+    q: [f32],
+    k: [f32],
+    v: [f32],
+    seq_len: u64,
+    n_heads: u64,
+    n_kv_heads: u64,
+    head_dim: u64,
+    scale: f32,
+    mask: AttentionMask,
+    seg_start: [u64],
+    seg_end: [u64],
+    mut out: [f32],
+) -> bool needs { std.tasks.Tasks } {
+    if seq_len == 0u64 || n_heads == 0u64 || n_kv_heads == 0u64 || head_dim == 0u64 {
+        return false
+    }
+    if n_heads % n_kv_heads != 0u64 {
+        return false
+    }
+    let q_len: u64 = seq_len * n_heads * head_dim
+    let kv_len: u64 = seq_len * n_kv_heads * head_dim
+    if q.len() < q_len || k.len() < kv_len || v.len() < kv_len || out.len() < q_len {
+        return false
+    }
+    if seg_start.len() < seq_len || seg_end.len() < seq_len {
+        return false
+    }
+    let group: u64 = n_heads / n_kv_heads
+    let token_stride: u64 = n_heads * head_dim
+    std.tasks.par_for_chunks_mut(mut out[0..q_len], token_stride, |chunk_idx, mut rows| {
+        let i: u64 = chunk_idx
+        let s: u64 = seg_start[i]
+        let e: u64 = seg_end[i]
+        let len: u64 = if e > s { e - s } else { 0u64 }
+        let scores: Vec<f32> = Vec.with_capacity(len)
+        for _ in 0..len {
+            scores.push(0.0f32)
+        }
+        for h in 0..n_heads {
+            let kv_h: u64 = h / group
+            let q_off: u64 = (i * n_heads + h) * head_dim
+            let qv: [f32] = q[q_off..q_off + head_dim]
+            let max_score: f32 = -std.f32.INFINITY
+            let any: bool = false
+            for jj in 0..len {
+                let j: u64 = s + jj
+                if !mask_allows(mask, jj, i - s) {
+                    scores[jj] = -std.f32.INFINITY
+                    continue
+                }
+                let k_off: u64 = (j * n_kv_heads + kv_h) * head_dim
+                let kv: [f32] = k[k_off..k_off + head_dim]
+                let sc: f32 = dot_f32(qv, kv) * scale
+                scores[jj] = sc
+                if sc > max_score {
+                    max_score = sc
+                }
+                any = true
+            }
+            let o_off: u64 = h * head_dim
+            for d in 0..head_dim {
+                rows[o_off + d] = 0.0f32
+            }
+            if !any {
+                continue
+            }
+            let sum: f32 = 0.0f32
+            for jj in 0..len {
+                if scores[jj] == -std.f32.INFINITY {
+                    scores[jj] = 0.0f32
+                } else {
+                    let ex: f32 = std.f32.exp(scores[jj] - max_score)
+                    scores[jj] = ex
+                    sum += ex
+                }
+            }
+            if sum == 0.0f32 {
+                continue
+            }
+            for jj in 0..len {
+                let w: f32 = scores[jj] / sum
+                if w == 0.0f32 {
+                    continue
+                }
+                let j: u64 = s + jj
+                let v_off: u64 = (j * n_kv_heads + kv_h) * head_dim
+                for d in 0..head_dim {
+                    rows[o_off + d] += w * v[v_off + d]
+                }
+            }
+        }
+    })
     true
 }
 

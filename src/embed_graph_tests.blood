@@ -646,3 +646,4 @@ test "embed_graph: load_default_gguf honors cache path and env overrides" {
         std.sys.Fs.remove("${dir}/custom.gguf")?
     }
 }
+

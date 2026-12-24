@@ -483,17 +483,17 @@ pub fn quantize_q8_0(x: [f32], n_elems: u64) -> Q8Vec {
     }
     for b in 0..n_blocks {
         let base: u64 = b * 32u64
-        let max_abs: f32 = 0.0f32
-        for j in 0..32u64 {
-            let v: f32 = std.f32.abs(x[base + j])
-            if v > max_abs { max_abs = v }
-        }
+        let m0: simd<f32, 8> = std.simd.f32x8.abs(std.simd.f32x8.load_slice(x, base))
+        let m1: simd<f32, 8> = std.simd.f32x8.abs(std.simd.f32x8.load_slice(x, base + 8u64))
+        let m2: simd<f32, 8> = std.simd.f32x8.abs(std.simd.f32x8.load_slice(x, base + 16u64))
+        let m3: simd<f32, 8> = std.simd.f32x8.abs(std.simd.f32x8.load_slice(x, base + 24u64))
+        let max_abs: f32 = std.simd.f32x8.reduce_max(std.simd.f32x8.max(std.simd.f32x8.max(m0, m1), std.simd.f32x8.max(m2, m3)))
         let scale_raw: f32 = if max_abs == 0.0f32 { 0.0f32 } else { max_abs / 127.0f32 }
         let scale: f32 = std.f32.to_f16(scale_raw).to_f32()
         let inv: f32 = if scale_raw == 0.0f32 { 0.0f32 } else { 1.0f32 / scale_raw }
         scales.push(scale)
         for j in 0..32u64 {
-            let q: f32 = std.f32.round_ties_even(x[base + j] * inv)
+            let q: f32 = std.f32.round(x[base + j] * inv)
             let qi: i32 = if q > 127.0f32 { 127i32 } else if q < -127.0f32 { -127i32 } else { q.to_i32() }
             quants.push(qi.to_i8())
         }
@@ -510,21 +510,49 @@ pub fn dot_q8_0_q8_0(w_bytes: [u8], quants: [i8], scales: [f32], n_elems: u64) -
     if w_bytes.len() < n_blocks * 34u64 || quants.len() < n_elems || scales.len() < n_blocks {
         return 0.0f32
     }
-    let sumv: simd<f32, 4> = std.simd.f32x4.splat(0.0f32)
-    for b in 0..n_blocks {
-        let at: u64 = b * 34u64
-        let d_w: f32 = f16_to_f32(read_u16_le(w_bytes, at))
-        let base: u64 = b * 32u64
-        let w0: simd<i8, 16> = std.simd.i8x16.load(w_bytes, at + 2u64)
-        let w1: simd<i8, 16> = std.simd.i8x16.load(w_bytes, at + 18u64)
-        let x0: simd<i8, 16> = std.simd.i8x16.load_slice(quants, base)
-        let x1: simd<i8, 16> = std.simd.i8x16.load_slice(quants, base + 16u64)
-        let acc: simd<i32, 4> = std.simd.i32x4.splat(0)
-        let acc1: simd<i32, 4> = std.simd.i8x16.sdot(acc, w0, x0)
-        let acc2: simd<i32, 4> = std.simd.i8x16.sdot(acc1, w1, x1)
-        let f: simd<f32, 4> = std.simd.i32x4.to_f32(acc2)
-        let scale: f32 = d_w * scales[b]
-        sumv = std.simd.f32x4.fma(f, std.simd.f32x4.splat(scale), sumv)
+    let sum0: simd<f32, 4> = std.simd.f32x4.splat(0.0f32)
+    let sum1: simd<f32, 4> = std.simd.f32x4.splat(0.0f32)
+    let sum2: simd<f32, 4> = std.simd.f32x4.splat(0.0f32)
+    let sum3: simd<f32, 4> = std.simd.f32x4.splat(0.0f32)
+    let b: u64 = 0u64
+    while b + 4u64 <= n_blocks {
+        let at0: u64 = b * 34u64
+        let at1: u64 = at0 + 34u64
+        let at2: u64 = at0 + 68u64
+        let at3: u64 = at0 + 102u64
+        let base0: u64 = b * 32u64
+        let base1: u64 = base0 + 32u64
+        let base2: u64 = base0 + 64u64
+        let base3: u64 = base0 + 96u64
+        let z: simd<i32, 4> = std.simd.i32x4.splat(0)
+        let a0: simd<i32, 4> = std.simd.i8x16.sdot(z, std.simd.i8x16.load(w_bytes, at0 + 2u64), std.simd.i8x16.load_slice(quants, base0))
+        let a0b: simd<i32, 4> = std.simd.i8x16.sdot(a0, std.simd.i8x16.load(w_bytes, at0 + 18u64), std.simd.i8x16.load_slice(quants, base0 + 16u64))
+        let s0: f32 = f16_to_f32(read_u16_le(w_bytes, at0)) * scales[b]
+        sum0 = std.simd.f32x4.fma(std.simd.i32x4.to_f32(a0b), std.simd.f32x4.splat(s0), sum0)
+        let a1: simd<i32, 4> = std.simd.i8x16.sdot(z, std.simd.i8x16.load(w_bytes, at1 + 2u64), std.simd.i8x16.load_slice(quants, base1))
+        let a1b: simd<i32, 4> = std.simd.i8x16.sdot(a1, std.simd.i8x16.load(w_bytes, at1 + 18u64), std.simd.i8x16.load_slice(quants, base1 + 16u64))
+        let s1: f32 = f16_to_f32(read_u16_le(w_bytes, at1)) * scales[b + 1u64]
+        sum1 = std.simd.f32x4.fma(std.simd.i32x4.to_f32(a1b), std.simd.f32x4.splat(s1), sum1)
+        let a2: simd<i32, 4> = std.simd.i8x16.sdot(z, std.simd.i8x16.load(w_bytes, at2 + 2u64), std.simd.i8x16.load_slice(quants, base2))
+        let a2b: simd<i32, 4> = std.simd.i8x16.sdot(a2, std.simd.i8x16.load(w_bytes, at2 + 18u64), std.simd.i8x16.load_slice(quants, base2 + 16u64))
+        let s2: f32 = f16_to_f32(read_u16_le(w_bytes, at2)) * scales[b + 2u64]
+        sum2 = std.simd.f32x4.fma(std.simd.i32x4.to_f32(a2b), std.simd.f32x4.splat(s2), sum2)
+        let a3: simd<i32, 4> = std.simd.i8x16.sdot(z, std.simd.i8x16.load(w_bytes, at3 + 2u64), std.simd.i8x16.load_slice(quants, base3))
+        let a3b: simd<i32, 4> = std.simd.i8x16.sdot(a3, std.simd.i8x16.load(w_bytes, at3 + 18u64), std.simd.i8x16.load_slice(quants, base3 + 16u64))
+        let s3: f32 = f16_to_f32(read_u16_le(w_bytes, at3)) * scales[b + 3u64]
+        sum3 = std.simd.f32x4.fma(std.simd.i32x4.to_f32(a3b), std.simd.f32x4.splat(s3), sum3)
+        b += 4u64
     }
-    std.simd.f32x4.reduce_add(sumv)
+    while b < n_blocks {
+        let at: u64 = b * 34u64
+        let base: u64 = b * 32u64
+        let z: simd<i32, 4> = std.simd.i32x4.splat(0)
+        let a0: simd<i32, 4> = std.simd.i8x16.sdot(z, std.simd.i8x16.load(w_bytes, at + 2u64), std.simd.i8x16.load_slice(quants, base))
+        let a0b: simd<i32, 4> = std.simd.i8x16.sdot(a0, std.simd.i8x16.load(w_bytes, at + 18u64), std.simd.i8x16.load_slice(quants, base + 16u64))
+        let s0: f32 = f16_to_f32(read_u16_le(w_bytes, at)) * scales[b]
+        sum0 = std.simd.f32x4.fma(std.simd.i32x4.to_f32(a0b), std.simd.f32x4.splat(s0), sum0)
+        b += 1u64
+    }
+    let total: simd<f32, 4> = (sum0 + sum1) + (sum2 + sum3)
+    std.simd.f32x4.reduce_add(total)
 }
