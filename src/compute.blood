@@ -6,23 +6,61 @@ namespace qmd.compute
 // causal/SWA masks, mean pooling, and the BERT cls head. Layouts follow llama.cpp: a weight tensor
 // with GGUF dims `[in, out]` is row-major with `out` rows of `in` elements.
 
-/// Dot product of two f32 slices, using `f32x8` lanes with a scalar tail.
+/// Dot product of two f32 slices, using four `f32x8` accumulators with a
+/// scalar tail.
 pub fn dot_f32(a: [f32], b: [f32]) -> f32 {
     let n: u64 = if a.len() < b.len() { a.len() } else { b.len() }
-    let acc: simd<f32, 8> = std.simd.f32x8.splat(0.0f32)
+    let a0: simd<f32, 8> = std.simd.f32x8.splat(0.0f32)
+    let a1: simd<f32, 8> = std.simd.f32x8.splat(0.0f32)
+    let a2: simd<f32, 8> = std.simd.f32x8.splat(0.0f32)
+    let a3: simd<f32, 8> = std.simd.f32x8.splat(0.0f32)
     let i: u64 = 0u64
+    while i + 32u64 <= n {
+        let x0: simd<f32, 8> = std.simd.f32x8.load_slice(a, i)
+        let y0: simd<f32, 8> = std.simd.f32x8.load_slice(b, i)
+        let x1: simd<f32, 8> = std.simd.f32x8.load_slice(a, i + 8u64)
+        let y1: simd<f32, 8> = std.simd.f32x8.load_slice(b, i + 8u64)
+        let x2: simd<f32, 8> = std.simd.f32x8.load_slice(a, i + 16u64)
+        let y2: simd<f32, 8> = std.simd.f32x8.load_slice(b, i + 16u64)
+        let x3: simd<f32, 8> = std.simd.f32x8.load_slice(a, i + 24u64)
+        let y3: simd<f32, 8> = std.simd.f32x8.load_slice(b, i + 24u64)
+        a0 = std.simd.f32x8.fma(x0, y0, a0)
+        a1 = std.simd.f32x8.fma(x1, y1, a1)
+        a2 = std.simd.f32x8.fma(x2, y2, a2)
+        a3 = std.simd.f32x8.fma(x3, y3, a3)
+        i += 32u64
+    }
     while i + 8u64 <= n {
         let va: simd<f32, 8> = std.simd.f32x8.load_slice(a, i)
         let vb: simd<f32, 8> = std.simd.f32x8.load_slice(b, i)
-        acc = std.simd.f32x8.fma(va, vb, acc)
+        a0 = std.simd.f32x8.fma(va, vb, a0)
         i += 8u64
     }
-    let sum: f32 = std.simd.f32x8.reduce_add(acc)
+    let s0: simd<f32, 8> = std.simd.f32x8.add(a0, a1)
+    let s1: simd<f32, 8> = std.simd.f32x8.add(a2, a3)
+    let sum: f32 = std.simd.f32x8.reduce_add(std.simd.f32x8.add(s0, s1))
+    let total: f32 = sum
     while i < n {
-        sum += a[i] * b[i]
+        total += a[i] * b[i]
         i += 1u64
     }
-    sum
+    total
+}
+
+/// `dst[i] += w * src[i]` for `n` elements, vectorized with `f32x8`.
+pub fn axpy_f32(mut dst: [f32], src: [f32], w: f32, n: u64) {
+    let vw: simd<f32, 8> = std.simd.f32x8.splat(w)
+    let i: u64 = 0u64
+    while i + 8u64 <= n {
+        let d: simd<f32, 8> = std.simd.f32x8.load_slice(dst, i)
+        let s: simd<f32, 8> = std.simd.f32x8.load_slice(src, i)
+        std.simd.f32x8.store_slice(std.simd.f32x8.fma(s, vw, d), mut dst, i)
+        i += 8u64
+    }
+    while i < n {
+        dst[i] = dst[i] + w * src[i]
+        i += 1u64
+    }
 }
 
 /// Scalar dot product (reference for property tests).
@@ -128,8 +166,17 @@ pub fn rms_norm(x: [f32], weight: [f32], eps: f32, mut out: [f32]) -> bool {
     let sum_sq: f32 = dot_f32(x, x)
     let mean_sq: f32 = sum_sq / n.to_f32()
     let scale: f32 = 1.0f32 / std.f32.sqrt(mean_sq + eps)
-    for i in 0..n {
+    let vs: simd<f32, 8> = std.simd.f32x8.splat(scale)
+    let i: u64 = 0u64
+    while i + 8u64 <= n {
+        let vx: simd<f32, 8> = std.simd.f32x8.load_slice(x, i)
+        let vw: simd<f32, 8> = std.simd.f32x8.load_slice(weight, i)
+        std.simd.f32x8.store_slice(std.simd.f32x8.mul(std.simd.f32x8.mul(vx, vs), vw), mut out, i)
+        i += 8u64
+    }
+    while i < n {
         out[i] = x[i] * scale * weight[i]
+        i += 1u64
     }
     true
 }
@@ -152,8 +199,20 @@ pub fn layer_norm(x: [f32], weight: [f32], bias: [f32], eps: f32, mut out: [f32]
     }
     var = var / n.to_f32()
     let scale: f32 = 1.0f32 / std.f32.sqrt(var + eps)
-    for i in 0..n {
+    let vm: simd<f32, 8> = std.simd.f32x8.splat(mean)
+    let vs: simd<f32, 8> = std.simd.f32x8.splat(scale)
+    let i: u64 = 0u64
+    while i + 8u64 <= n {
+        let vx: simd<f32, 8> = std.simd.f32x8.load_slice(x, i)
+        let vw: simd<f32, 8> = std.simd.f32x8.load_slice(weight, i)
+        let vb: simd<f32, 8> = std.simd.f32x8.load_slice(bias, i)
+        let d: simd<f32, 8> = std.simd.f32x8.mul(std.simd.f32x8.sub(vx, vm), vs)
+        std.simd.f32x8.store_slice(std.simd.f32x8.fma(d, vw, vb), mut out, i)
+        i += 8u64
+    }
+    while i < n {
         out[i] = (x[i] - mean) * scale * weight[i] + bias[i]
+        i += 1u64
     }
     true
 }

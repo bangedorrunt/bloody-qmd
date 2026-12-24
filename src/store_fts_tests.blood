@@ -91,3 +91,79 @@ test "store_fts: decode_varints reads SQLite varint blobs" {
     let empty = qmd.store_fts.decode_varints([])
     assert empty.len() == 0u64
 }
+
+test "store_fts: streaming single-term counter matches tokenize and bm25" {
+    let texts: [str; 8] = [
+        "the quick brown fox quick brown",
+        "Hybrid RETRIEVAL combines BM25 keyword matching with dense vectors.",
+        "café résumé 日本語 naïve",
+        "a.md",
+        "running runs runner ran",
+        "123 abc123 0x1f",
+        "punctuation, commas; colons: dashes-and_underscores",
+        "x",
+    ]
+    let terms: Vec<Vec<u8>> = [
+        qmd.store_fts.tokenize("quick")[0].clone(),
+        qmd.store_fts.tokenize("retrieval")[0].clone(),
+        qmd.store_fts.tokenize("run")[0].clone(),
+        qmd.store_fts.tokenize("café")[0].clone(),
+    ]
+    let prefixes: Vec<bool> = [false, false, false, false]
+    for text in texts {
+        let toks = qmd.store_fts.tokenize(text)
+        let (hits, total, ok) = qmd.store_fts.count_single_terms(text, terms, prefixes)
+        assert ok
+        assert total == toks.len()
+        for ti in 0..terms.len() {
+            let ph = qmd.store_fts.Phrase { tokens: [terms[ti].clone()], prefix: false }
+            let want = qmd.store_fts.count_phrase_hits(toks, ph)
+            assert hits[ti] == want
+        }
+    }
+    let pre_terms: Vec<Vec<u8>> = [qmd.store_fts.tokenize("qu")[0].clone(), qmd.store_fts.tokenize("run")[0].clone()]
+    let pre_prefixes: Vec<bool> = [true, true]
+    let (ph_hits, _, pok) = qmd.store_fts.count_single_terms("quick queen running runs", pre_terms, pre_prefixes)
+    assert pok
+    assert ph_hits[0] == 2u64
+    assert ph_hits[1] == 2u64
+    let low_texts: [str; 4] = ["a.md", "title", "the fox", ""]
+    let high_texts: [str; 4] = ["a.md", "title", "fox fox fox", ""]
+    let fox: Vec<Vec<u8>> = [qmd.store_fts.tokenize("fox")[0].clone()]
+    let fox_pre: Vec<bool> = [false]
+    let low_hits: Vec<Vec<u64>> = []
+    let low_totals: Vec<u64> = []
+    let high_hits: Vec<Vec<u64>> = []
+    let high_totals: Vec<u64> = []
+    for t in low_texts {
+        let (h, n, ok) = qmd.store_fts.count_single_terms(t, fox, fox_pre)
+        assert ok
+        low_hits.push(h)
+        low_totals.push(n)
+    }
+    for t in high_texts {
+        let (h, n, ok) = qmd.store_fts.count_single_terms(t, fox, fox_pre)
+        assert ok
+        high_hits.push(h)
+        high_totals.push(n)
+    }
+    let s_low = qmd.store_fts.bm25_single_terms(low_hits, low_totals, [10.0, 2.0, 1.0, 1.5], 10u64, 5.0, [2u64])
+    let s_high = qmd.store_fts.bm25_single_terms(high_hits, high_totals, [10.0, 2.0, 1.0, 1.5], 10u64, 5.0, [2u64])
+    let ph = qmd.store_fts.Phrase { tokens: fox, prefix: false }
+    let low_cols: Vec<Vec<Vec<u8>>> = [
+        qmd.store_fts.tokenize("a.md"),
+        qmd.store_fts.tokenize("title"),
+        qmd.store_fts.tokenize("the fox"),
+        qmd.store_fts.tokenize(""),
+    ]
+    let high_cols: Vec<Vec<Vec<u8>>> = [
+        qmd.store_fts.tokenize("a.md"),
+        qmd.store_fts.tokenize("title"),
+        qmd.store_fts.tokenize("fox fox fox"),
+        qmd.store_fts.tokenize(""),
+    ]
+    let m_low = qmd.store_fts.bm25_magnitude([ph.clone()], low_cols, [10.0, 2.0, 1.0, 1.5], 10u64, 5.0, [2u64])
+    let m_high = qmd.store_fts.bm25_magnitude([ph], high_cols, [10.0, 2.0, 1.0, 1.5], 10u64, 5.0, [2u64])
+    assert s_low == m_low
+    assert s_high == m_high
+}

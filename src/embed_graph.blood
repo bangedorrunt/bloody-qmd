@@ -63,6 +63,13 @@ pub struct LayerSpans {
     pub ffn_up: TensorSpan
     pub ffn_down: TensorSpan
     pub post_ffw_norm: Vec<f32>
+    pub attn_q_fast: qmd.quant.FastWeight
+    pub attn_k_fast: qmd.quant.FastWeight
+    pub attn_v_fast: qmd.quant.FastWeight
+    pub attn_output_fast: qmd.quant.FastWeight
+    pub ffn_gate_fast: qmd.quant.FastWeight
+    pub ffn_up_fast: qmd.quant.FastWeight
+    pub ffn_down_fast: qmd.quant.FastWeight
 }
 
 /// Loaded EmbeddingGemma model: GGUF file, tokenizer, config, and tensor spans.
@@ -76,6 +83,8 @@ pub struct GemmaModel {
     pub output_norm: Vec<f32>
     pub dense_2: Option<TensorSpan>
     pub dense_3: Option<TensorSpan>
+    pub dense_2_fast: Option<qmd.quant.FastWeight>
+    pub dense_3_fast: Option<qmd.quant.FastWeight>
     pub layers: Vec<LayerSpans>
 }
 
@@ -283,6 +292,102 @@ pub fn matmul_quant_rows_par(
     true
 }
 
+priv fn matmul_layer_seq(
+    fast: qmd.quant.FastWeight,
+    ggml_type: u32,
+    w: [u8],
+    in_dim: u64,
+    out_dim: u64,
+    x: [f32],
+    mut out: [f32],
+    batch: u64,
+    two_pass: bool,
+) -> bool {
+    if qmd.quant.matmul_fast_seq(fast, w, in_dim, out_dim, x, mut out, batch, two_pass) {
+        return true
+    }
+    matmul_quant_rows(ggml_type, w, in_dim, out_dim, x, mut out, batch)
+}
+
+priv fn matmul_layer_par(
+    fast: qmd.quant.FastWeight,
+    ggml_type: u32,
+    w: [u8],
+    in_dim: u64,
+    out_dim: u64,
+    x: [f32],
+    mut out: [f32],
+    batch: u64,
+    two_pass: bool,
+) -> bool needs { std.tasks.Tasks } {
+    if qmd.quant.matmul_fast_par(fast, w, in_dim, out_dim, x, mut out, batch, two_pass) {
+        return true
+    }
+    matmul_quant_rows_par(ggml_type, w, in_dim, out_dim, x, mut out, batch)
+}
+
+priv fn rms_norm_rows_par(
+    x: [f32],
+    weight: [f32],
+    eps: f32,
+    batch: u64,
+    dim: u64,
+    mut out: [f32],
+) -> bool needs { std.tasks.Tasks } {
+    if dim == 0u64 || x.len() < batch * dim || out.len() < batch * dim {
+        return false
+    }
+    let width: u64 = std.tasks.Tasks.width()
+    let chunk: u64 = if batch >= width * 2u64 { batch / (width * 2u64) } else { 1u64 }
+    std.tasks.par_for_chunks_mut(mut out[0..batch * dim], chunk * dim, |ci, mut rows| {
+        let t0: u64 = ci * chunk
+        let nt: u64 = rows.len() / dim
+        for tt in 0..nt {
+            let src: [f32] = x[(t0 + tt) * dim..(t0 + tt) * dim + dim]
+            let _ok: bool = qmd.compute.rms_norm(src, weight, eps, mut rows[tt * dim..tt * dim + dim])
+        }
+    })
+    true
+}
+
+priv fn geglu_in_place_par(mut gate: [f32], up: [f32], n: u64) -> bool needs { std.tasks.Tasks } {
+    if gate.len() < n || up.len() < n {
+        return false
+    }
+    let width: u64 = std.tasks.Tasks.width()
+    let chunk: u64 = if n >= width * 8u64 { n / (width * 8u64) } else { 1u64 }
+    std.tasks.par_for_chunks_mut(mut gate[0..n], chunk, |ci, mut rows| {
+        let base: u64 = ci * chunk
+        for i in 0..rows.len() {
+            rows[i] = qmd.compute.gelu_tanh(rows[i]) * up[base + i]
+        }
+    })
+    true
+}
+
+priv fn add_residual_par(mut dst: [f32], a: [f32], b: [f32], n: u64) -> bool needs { std.tasks.Tasks } {
+    if dst.len() < n || a.len() < n || b.len() < n {
+        return false
+    }
+    let width: u64 = std.tasks.Tasks.width()
+    let chunk: u64 = if n >= width * 64u64 { n / (width * 64u64) } else { 1u64 }
+    std.tasks.par_for_chunks_mut(mut dst[0..n], chunk, |ci, mut rows| {
+        let base: u64 = ci * chunk
+        let i: u64 = 0u64
+        while i + 8u64 <= rows.len() {
+            let va: simd<f32, 8> = std.simd.f32x8.load_slice(a, base + i)
+            let vb: simd<f32, 8> = std.simd.f32x8.load_slice(b, base + i)
+            std.simd.f32x8.store_slice(std.simd.f32x8.add(va, vb), mut rows, i)
+            i += 8u64
+        }
+        while i < rows.len() {
+            rows[i] = a[base + i] + b[base + i]
+            i += 1u64
+        }
+    })
+    true
+}
+
 /// GEGLU: `out[i] = gelu_tanh(gate[i]) * up[i]`.
 pub fn geglu(gate: [f32], up: [f32], mut out: [f32]) -> bool {
     let n: u64 = gate.len()
@@ -365,6 +470,11 @@ priv fn load_f32_tensor(all: [u8], span: TensorSpan, name: str) -> Vec<f32> fail
     out
 }
 
+priv fn prepare_span(all: [u8], span: TensorSpan, in_dim: u64, out_dim: u64) -> qmd.quant.FastWeight {
+    let bytes: [u8] = all[span.offset..span.offset + span.len]
+    qmd.quant.prepare_weight(span.ggml_type, bytes, in_dim, out_dim)
+}
+
 /// Load an EmbeddingGemma GGUF model from `path`.
 pub fn load_gemma_with(path: str) -> GemmaModel needs { std.sys.Fs } fails { qmd.error.Error } {
     let file: qmd.gguf_loader.ModelFile = qmd.gguf_loader.load_with(path)?
@@ -419,23 +529,45 @@ pub fn load_gemma_with(path: str) -> GemmaModel needs { std.sys.Fs } fails { qmd
         let post_attention_norm_span: TensorSpan = require_span(file.header, "${p}post_attention_norm.weight")?
         let ffn_norm_span: TensorSpan = require_span(file.header, "${p}ffn_norm.weight")?
         let post_ffw_norm_span: TensorSpan = require_span(file.header, "${p}post_ffw_norm.weight")?
+        let attn_q_span: TensorSpan = require_span(file.header, "${p}attn_q.weight")?
+        let attn_k_span: TensorSpan = require_span(file.header, "${p}attn_k.weight")?
+        let attn_v_span: TensorSpan = require_span(file.header, "${p}attn_v.weight")?
+        let attn_output_span: TensorSpan = require_span(file.header, "${p}attn_output.weight")?
+        let ffn_gate_span: TensorSpan = require_span(file.header, "${p}ffn_gate.weight")?
+        let ffn_up_span: TensorSpan = require_span(file.header, "${p}ffn_up.weight")?
+        let ffn_down_span: TensorSpan = require_span(file.header, "${p}ffn_down.weight")?
         layers.push(LayerSpans {
             attn_norm: load_f32_tensor(all, attn_norm_span, "${p}attn_norm.weight")?,
-            attn_q: require_span(file.header, "${p}attn_q.weight")?,
-            attn_k: require_span(file.header, "${p}attn_k.weight")?,
-            attn_v: require_span(file.header, "${p}attn_v.weight")?,
-            attn_output: require_span(file.header, "${p}attn_output.weight")?,
+            attn_q: attn_q_span,
+            attn_k: attn_k_span,
+            attn_v: attn_v_span,
+            attn_output: attn_output_span,
             attn_q_norm: load_f32_tensor(all, attn_q_norm_span, "${p}attn_q_norm.weight")?,
             attn_k_norm: load_f32_tensor(all, attn_k_norm_span, "${p}attn_k_norm.weight")?,
             post_attention_norm: load_f32_tensor(all, post_attention_norm_span, "${p}post_attention_norm.weight")?,
             ffn_norm: load_f32_tensor(all, ffn_norm_span, "${p}ffn_norm.weight")?,
-            ffn_gate: require_span(file.header, "${p}ffn_gate.weight")?,
-            ffn_up: require_span(file.header, "${p}ffn_up.weight")?,
-            ffn_down: require_span(file.header, "${p}ffn_down.weight")?,
+            ffn_gate: ffn_gate_span,
+            ffn_up: ffn_up_span,
+            ffn_down: ffn_down_span,
             post_ffw_norm: load_f32_tensor(all, post_ffw_norm_span, "${p}post_ffw_norm.weight")?,
+            attn_q_fast: prepare_span(all, attn_q_span, embd, cfg.n_heads * cfg.head_dim),
+            attn_k_fast: prepare_span(all, attn_k_span, embd, cfg.n_kv_heads * cfg.head_dim),
+            attn_v_fast: prepare_span(all, attn_v_span, embd, cfg.n_kv_heads * cfg.head_dim),
+            attn_output_fast: prepare_span(all, attn_output_span, cfg.n_heads * cfg.head_dim, embd),
+            ffn_gate_fast: prepare_span(all, ffn_gate_span, embd, cfg.ffn),
+            ffn_up_fast: prepare_span(all, ffn_up_span, embd, cfg.ffn),
+            ffn_down_fast: prepare_span(all, ffn_down_span, cfg.ffn, embd),
         })
     }
     let max_tokens: u64 = if cfg.context_length > 0u64 { cfg.context_length } else { 2048u64 }
+    let dense_2_fast: Option<qmd.quant.FastWeight> = match dense_2 {
+        .Some(d2) => .Some(prepare_span(all, d2, cfg.dense_2_in, cfg.dense_2_out)),
+        .None => .None,
+    }
+    let dense_3_fast: Option<qmd.quant.FastWeight> = match dense_3 {
+        .Some(d3) => .Some(prepare_span(all, d3, cfg.dense_3_in, cfg.dense_3_out)),
+        .None => .None,
+    }
     GemmaModel {
         path: path.clone(),
         file,
@@ -446,6 +578,8 @@ pub fn load_gemma_with(path: str) -> GemmaModel needs { std.sys.Fs } fails { qmd
         output_norm,
         dense_2,
         dense_3,
+        dense_2_fast,
+        dense_3_fast,
         layers,
     }
 }
@@ -535,7 +669,7 @@ pub fn apply_dense_head(model: GemmaModel, pooled: [f32]) -> Vec<f32> fails { qm
 
 /// Run the EmbeddingGemma graph over token IDs. `par` selects row-parallel
 /// matmuls (requires `std.tasks.Tasks`).
-pub fn embed_tokens_impl(model: GemmaModel, tokens: [u64], par: bool) -> Vec<f32> needs { std.tasks.Tasks } fails { qmd.error.Error } {
+pub fn embed_tokens_impl(model: GemmaModel, tokens: [u64], par: bool, two_pass: bool) -> Vec<f32> needs { std.tasks.Tasks } fails { qmd.error.Error } {
     let seq_len: u64 = tokens.len()
     if seq_len == 0u64 {
         fail qmd.error.Error.Model("empty token sequence")
@@ -580,11 +714,19 @@ pub fn embed_tokens_impl(model: GemmaModel, tokens: [u64], par: bool) -> Vec<f32
 
     for il in 0..block_count {
         // attn_norm
-        for t in 0..seq_len {
-            let src: [f32] = hidden[t * embd..t * embd + embd]
-            let dst: [f32] = normed.slice_mut(t * embd, t * embd + embd)
-            if !qmd.compute.rms_norm(src, model.layers[il].attn_norm, rms_eps, mut dst) {
-                fail qmd.error.Error.Model("rms_norm failed")
+        {
+            let nd: [f32] = normed.slice_mut(0u64, seq_len * embd)
+            if par {
+                if !rms_norm_rows_par(hidden, model.layers[il].attn_norm, rms_eps, seq_len, embd, mut nd) {
+                    fail qmd.error.Error.Model("rms_norm failed")
+                }
+            } else {
+                for t in 0..seq_len {
+                    let src: [f32] = hidden[t * embd..t * embd + embd]
+                    if !qmd.compute.rms_norm(src, model.layers[il].attn_norm, rms_eps, mut nd[t * embd..t * embd + embd]) {
+                        fail qmd.error.Error.Model("rms_norm failed")
+                    }
+                }
             }
         }
         // QKV projections
@@ -597,38 +739,38 @@ pub fn embed_tokens_impl(model: GemmaModel, tokens: [u64], par: bool) -> Vec<f32
         if par {
             {
                 let qd: [f32] = q.slice_mut(0u64, seq_len * q_dim)
-                if !matmul_quant_rows_par(q_span.ggml_type, q_w, embd, q_dim, normed, mut qd, seq_len) {
+                if !matmul_layer_par(model.layers[il].attn_q_fast, q_span.ggml_type, q_w, embd, q_dim, normed, mut qd, seq_len, two_pass) {
                     fail qmd.error.Error.Model("attn_q matmul failed")
                 }
             }
             {
                 let kd: [f32] = k.slice_mut(0u64, seq_len * kv_dim)
-                if !matmul_quant_rows_par(k_span.ggml_type, k_w, embd, kv_dim, normed, mut kd, seq_len) {
+                if !matmul_layer_par(model.layers[il].attn_k_fast, k_span.ggml_type, k_w, embd, kv_dim, normed, mut kd, seq_len, two_pass) {
                     fail qmd.error.Error.Model("attn_k matmul failed")
                 }
             }
             {
                 let vd: [f32] = v.slice_mut(0u64, seq_len * kv_dim)
-                if !matmul_quant_rows_par(v_span.ggml_type, v_w, embd, kv_dim, normed, mut vd, seq_len) {
+                if !matmul_layer_par(model.layers[il].attn_v_fast, v_span.ggml_type, v_w, embd, kv_dim, normed, mut vd, seq_len, two_pass) {
                     fail qmd.error.Error.Model("attn_v matmul failed")
                 }
             }
         } else {
             {
                 let qd: [f32] = q.slice_mut(0u64, seq_len * q_dim)
-                if !matmul_quant_rows(q_span.ggml_type, q_w, embd, q_dim, normed, mut qd, seq_len) {
+                if !matmul_layer_seq(model.layers[il].attn_q_fast, q_span.ggml_type, q_w, embd, q_dim, normed, mut qd, seq_len, two_pass) {
                     fail qmd.error.Error.Model("attn_q matmul failed")
                 }
             }
             {
                 let kd: [f32] = k.slice_mut(0u64, seq_len * kv_dim)
-                if !matmul_quant_rows(k_span.ggml_type, k_w, embd, kv_dim, normed, mut kd, seq_len) {
+                if !matmul_layer_seq(model.layers[il].attn_k_fast, k_span.ggml_type, k_w, embd, kv_dim, normed, mut kd, seq_len, two_pass) {
                     fail qmd.error.Error.Model("attn_k matmul failed")
                 }
             }
             {
                 let vd: [f32] = v.slice_mut(0u64, seq_len * kv_dim)
-                if !matmul_quant_rows(v_span.ggml_type, v_w, embd, kv_dim, normed, mut vd, seq_len) {
+                if !matmul_layer_seq(model.layers[il].attn_v_fast, v_span.ggml_type, v_w, embd, kv_dim, normed, mut vd, seq_len, two_pass) {
                     fail qmd.error.Error.Model("attn_v matmul failed")
                 }
             }
@@ -668,7 +810,12 @@ pub fn embed_tokens_impl(model: GemmaModel, tokens: [u64], par: bool) -> Vec<f32
         let mask: qmd.compute.AttentionMask = layer_mask(model.cfg, il)
         {
             let ad: [f32] = attn_out.slice_mut(0u64, seq_len * q_dim)
-            if !qmd.compute.attention(q, k, v, seq_len, n_heads, n_kv_heads, head_dim, attn_scale, mask, mut ad) {
+            let ok_attn: bool = if par {
+                qmd.compute_par.attention_par(q, k, v, seq_len, n_heads, n_kv_heads, head_dim, attn_scale, mask, mut ad)
+            } else {
+                qmd.compute.attention(q, k, v, seq_len, n_heads, n_kv_heads, head_dim, attn_scale, mask, mut ad)
+            }
+            if !ok_attn {
                 fail qmd.error.Error.Model("attention failed")
             }
         }
@@ -677,32 +824,52 @@ pub fn embed_tokens_impl(model: GemmaModel, tokens: [u64], par: bool) -> Vec<f32
         let wo_w: [u8] = all[wo_span.offset..wo_span.offset + wo_span.len]
         if par {
             let pd: [f32] = proj.slice_mut(0u64, seq_len * embd)
-            if !matmul_quant_rows_par(wo_span.ggml_type, wo_w, q_dim, embd, attn_out, mut pd, seq_len) {
+            if !matmul_layer_par(model.layers[il].attn_output_fast, wo_span.ggml_type, wo_w, q_dim, embd, attn_out, mut pd, seq_len, two_pass) {
                 fail qmd.error.Error.Model("attn_output matmul failed")
             }
         } else {
             let pd: [f32] = proj.slice_mut(0u64, seq_len * embd)
-            if !matmul_quant_rows(wo_span.ggml_type, wo_w, q_dim, embd, attn_out, mut pd, seq_len) {
+            if !matmul_layer_seq(model.layers[il].attn_output_fast, wo_span.ggml_type, wo_w, q_dim, embd, attn_out, mut pd, seq_len, two_pass) {
                 fail qmd.error.Error.Model("attn_output matmul failed")
             }
         }
         // post_attention_norm + residual
-        for t in 0..seq_len {
-            let src: [f32] = proj[t * embd..t * embd + embd]
-            let dst: [f32] = normed.slice_mut(t * embd, t * embd + embd)
-            if !qmd.compute.rms_norm(src, model.layers[il].post_attention_norm, rms_eps, mut dst) {
-                fail qmd.error.Error.Model("post_attention_norm failed")
+        {
+            let nd: [f32] = normed.slice_mut(0u64, seq_len * embd)
+            if par {
+                if !rms_norm_rows_par(proj, model.layers[il].post_attention_norm, rms_eps, seq_len, embd, mut nd) {
+                    fail qmd.error.Error.Model("post_attention_norm failed")
+                }
+                let sad: [f32] = sa_out.slice_mut(0u64, seq_len * embd)
+                if !add_residual_par(mut sad, normed, hidden, seq_len * embd) {
+                    fail qmd.error.Error.Model("residual failed")
+                }
+            } else {
+                for t in 0..seq_len {
+                    let src: [f32] = proj[t * embd..t * embd + embd]
+                    if !qmd.compute.rms_norm(src, model.layers[il].post_attention_norm, rms_eps, mut nd[t * embd..t * embd + embd]) {
+                        fail qmd.error.Error.Model("post_attention_norm failed")
+                    }
+                }
+                for i in 0..seq_len * embd {
+                    sa_out[i] = normed[i] + hidden[i]
+                }
             }
         }
-        for i in 0..seq_len * embd {
-            sa_out[i] = normed[i] + hidden[i]
-        }
         // ffn_norm
-        for t in 0..seq_len {
-            let src: [f32] = sa_out[t * embd..t * embd + embd]
-            let dst: [f32] = normed.slice_mut(t * embd, t * embd + embd)
-            if !qmd.compute.rms_norm(src, model.layers[il].ffn_norm, rms_eps, mut dst) {
-                fail qmd.error.Error.Model("ffn_norm failed")
+        {
+            let nd: [f32] = normed.slice_mut(0u64, seq_len * embd)
+            if par {
+                if !rms_norm_rows_par(sa_out, model.layers[il].ffn_norm, rms_eps, seq_len, embd, mut nd) {
+                    fail qmd.error.Error.Model("ffn_norm failed")
+                }
+            } else {
+                for t in 0..seq_len {
+                    let src: [f32] = sa_out[t * embd..t * embd + embd]
+                    if !qmd.compute.rms_norm(src, model.layers[il].ffn_norm, rms_eps, mut nd[t * embd..t * embd + embd]) {
+                        fail qmd.error.Error.Model("ffn_norm failed")
+                    }
+                }
             }
         }
         // FFN gate/up
@@ -713,67 +880,94 @@ pub fn embed_tokens_impl(model: GemmaModel, tokens: [u64], par: bool) -> Vec<f32
         if par {
             {
                 let gd: [f32] = gate.slice_mut(0u64, seq_len * ffn)
-                if !matmul_quant_rows_par(gate_span.ggml_type, gate_w, embd, ffn, normed, mut gd, seq_len) {
+                if !matmul_layer_par(model.layers[il].ffn_gate_fast, gate_span.ggml_type, gate_w, embd, ffn, normed, mut gd, seq_len, two_pass) {
                     fail qmd.error.Error.Model("ffn_gate matmul failed")
                 }
             }
             {
                 let ud: [f32] = up.slice_mut(0u64, seq_len * ffn)
-                if !matmul_quant_rows_par(up_span.ggml_type, up_w, embd, ffn, normed, mut ud, seq_len) {
+                if !matmul_layer_par(model.layers[il].ffn_up_fast, up_span.ggml_type, up_w, embd, ffn, normed, mut ud, seq_len, two_pass) {
                     fail qmd.error.Error.Model("ffn_up matmul failed")
                 }
             }
         } else {
             {
                 let gd: [f32] = gate.slice_mut(0u64, seq_len * ffn)
-                if !matmul_quant_rows(gate_span.ggml_type, gate_w, embd, ffn, normed, mut gd, seq_len) {
+                if !matmul_layer_seq(model.layers[il].ffn_gate_fast, gate_span.ggml_type, gate_w, embd, ffn, normed, mut gd, seq_len, two_pass) {
                     fail qmd.error.Error.Model("ffn_gate matmul failed")
                 }
             }
             {
                 let ud: [f32] = up.slice_mut(0u64, seq_len * ffn)
-                if !matmul_quant_rows(up_span.ggml_type, up_w, embd, ffn, normed, mut ud, seq_len) {
+                if !matmul_layer_seq(model.layers[il].ffn_up_fast, up_span.ggml_type, up_w, embd, ffn, normed, mut ud, seq_len, two_pass) {
                     fail qmd.error.Error.Model("ffn_up matmul failed")
                 }
             }
         }
         // GEGLU in place on gate
-        for i in 0..seq_len * ffn {
-            gate[i] = qmd.compute.gelu_tanh(gate[i]) * up[i]
+        if par {
+            let gd: [f32] = gate.slice_mut(0u64, seq_len * ffn)
+            if !geglu_in_place_par(mut gd, up, seq_len * ffn) {
+                fail qmd.error.Error.Model("geglu failed")
+            }
+        } else {
+            for i in 0..seq_len * ffn {
+                gate[i] = qmd.compute.gelu_tanh(gate[i]) * up[i]
+            }
         }
         // down
         let down_span: TensorSpan = model.layers[il].ffn_down
         let down_w: [u8] = all[down_span.offset..down_span.offset + down_span.len]
         if par {
             let fd: [f32] = ffn_out.slice_mut(0u64, seq_len * embd)
-            if !matmul_quant_rows_par(down_span.ggml_type, down_w, ffn, embd, gate, mut fd, seq_len) {
+            if !matmul_layer_par(model.layers[il].ffn_down_fast, down_span.ggml_type, down_w, ffn, embd, gate, mut fd, seq_len, two_pass) {
                 fail qmd.error.Error.Model("ffn_down matmul failed")
             }
         } else {
             let fd: [f32] = ffn_out.slice_mut(0u64, seq_len * embd)
-            if !matmul_quant_rows(down_span.ggml_type, down_w, ffn, embd, gate, mut fd, seq_len) {
+            if !matmul_layer_seq(model.layers[il].ffn_down_fast, down_span.ggml_type, down_w, ffn, embd, gate, mut fd, seq_len, two_pass) {
                 fail qmd.error.Error.Model("ffn_down matmul failed")
             }
         }
         // post_ffw_norm + residual
-        for t in 0..seq_len {
-            let src: [f32] = ffn_out[t * embd..t * embd + embd]
-            let dst: [f32] = normed.slice_mut(t * embd, t * embd + embd)
-            if !qmd.compute.rms_norm(src, model.layers[il].post_ffw_norm, rms_eps, mut dst) {
-                fail qmd.error.Error.Model("post_ffw_norm failed")
+        {
+            let nd: [f32] = normed.slice_mut(0u64, seq_len * embd)
+            if par {
+                if !rms_norm_rows_par(ffn_out, model.layers[il].post_ffw_norm, rms_eps, seq_len, embd, mut nd) {
+                    fail qmd.error.Error.Model("post_ffw_norm failed")
+                }
+                let hd: [f32] = hidden.slice_mut(0u64, seq_len * embd)
+                if !add_residual_par(mut hd, normed, sa_out, seq_len * embd) {
+                    fail qmd.error.Error.Model("residual failed")
+                }
+            } else {
+                for t in 0..seq_len {
+                    let src: [f32] = ffn_out[t * embd..t * embd + embd]
+                    if !qmd.compute.rms_norm(src, model.layers[il].post_ffw_norm, rms_eps, mut nd[t * embd..t * embd + embd]) {
+                        fail qmd.error.Error.Model("post_ffw_norm failed")
+                    }
+                }
+                for i in 0..seq_len * embd {
+                    hidden[i] = normed[i] + sa_out[i]
+                }
             }
-        }
-        for i in 0..seq_len * embd {
-            hidden[i] = normed[i] + sa_out[i]
         }
     }
 
     // Final output_norm
-    for t in 0..seq_len {
-        let src: [f32] = hidden[t * embd..t * embd + embd]
-        let dst: [f32] = normed.slice_mut(t * embd, t * embd + embd)
-        if !qmd.compute.rms_norm(src, model.output_norm, rms_eps, mut dst) {
-            fail qmd.error.Error.Model("output_norm failed")
+    {
+        let nd: [f32] = normed.slice_mut(0u64, seq_len * embd)
+        if par {
+            if !rms_norm_rows_par(hidden, model.output_norm, rms_eps, seq_len, embd, mut nd) {
+                fail qmd.error.Error.Model("output_norm failed")
+            }
+        } else {
+            for t in 0..seq_len {
+                let src: [f32] = hidden[t * embd..t * embd + embd]
+                if !qmd.compute.rms_norm(src, model.output_norm, rms_eps, mut nd[t * embd..t * embd + embd]) {
+                    fail qmd.error.Error.Model("output_norm failed")
+                }
+            }
         }
     }
     // Mean pool over all tokens
@@ -791,13 +985,13 @@ pub fn embed_tokens_impl(model: GemmaModel, tokens: [u64], par: bool) -> Vec<f32
 /// Run the graph sequentially (no task pool).
 pub fn embed_tokens(model: GemmaModel, tokens: [u64]) -> Vec<f32> fails { qmd.error.Error } {
     provide { std.tasks.Tasks.Deterministic } {
-        embed_tokens_impl(model, tokens, false)?
+        embed_tokens_impl(model, tokens, false, true)?
     }
 }
 
 /// Run the graph with row-parallel matmuls.
 pub fn embed_tokens_par(model: GemmaModel, tokens: [u64]) -> Vec<f32> needs { std.tasks.Tasks } fails { qmd.error.Error } {
-    embed_tokens_impl(model, tokens, true)?
+    embed_tokens_impl(model, tokens, true, true)?
 }
 
 /// Embed pre-formatted text with an explicit token limit.
@@ -817,10 +1011,15 @@ pub fn embed_formatted_par(model: GemmaModel, text: str) -> Vec<f32> needs { std
     embed_tokens_par(model, tokens)?
 }
 
-/// Embed a document with the qmd document prefix.
+/// Embed a document with the qmd document prefix (single-pass Q8_0
+/// activations: document vectors only need cosine parity, not query-score
+/// parity, so the cheaper kernel is used).
 pub fn embed_document(model: GemmaModel, text: str, title: Option<str>) -> Vec<f32> fails { qmd.error.Error } {
     let formatted: str = qmd.embed.fmt_document(text, title)
-    embed_formatted(model, formatted)?
+    let tokens: Vec<u64> = tokenize_for_embed(model, formatted, model.max_tokens)?
+    provide { std.tasks.Tasks.Deterministic } {
+        embed_tokens_impl(model, tokens, false, false)?
+    }
 }
 
 /// Embed a query with the qmd query prefix.
@@ -829,10 +1028,12 @@ pub fn embed_query(model: GemmaModel, query: str) -> Vec<f32> fails { qmd.error.
     embed_formatted(model, formatted)?
 }
 
-/// Embed a document with row-parallel matmuls.
+/// Embed a document with row-parallel matmuls (single-pass Q8_0
+/// activations; see `embed_document`).
 pub fn embed_document_par(model: GemmaModel, text: str, title: Option<str>) -> Vec<f32> needs { std.tasks.Tasks } fails { qmd.error.Error } {
     let formatted: str = qmd.embed.fmt_document(text, title)
-    embed_formatted_par(model, formatted)?
+    let tokens: Vec<u64> = tokenize_for_embed(model, formatted, model.max_tokens)?
+    embed_tokens_impl(model, tokens, true, false)?
 }
 
 /// Embed a query with row-parallel matmuls.
