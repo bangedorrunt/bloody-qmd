@@ -172,7 +172,7 @@ test "rerank_graph: cls head matches manual f32 head and sigmoid" {
 }
 
 test "rerank_graph: row-parallel matmul matches sequential" {
-    provide { std.tasks.PoolTasks } {
+    provide { qmd.gpu.GpuHost,  std.tasks.PoolTasks } {
         let shapes: [(u64, u64, u64); 5] = [
             (32u64, 8u64, 1u64),
             (64u64, 16u64, 3u64),
@@ -203,7 +203,7 @@ test "rerank_graph: row-parallel matmul matches sequential" {
 }
 
 test "rerank_graph: tiny model matches reference logits and probabilities" {
-    provide { std.sys.SystemFs, std.tasks.PoolTasks } {
+    provide { qmd.gpu.GpuHost,  std.sys.SystemFs, std.tasks.PoolTasks } {
         let model = qmd.rerank_graph.load_bert_with("fixtures/rerank/tiny_bert.gguf")?
         assert model.cfg.block_count == 2u64
         assert model.cfg.embd == 16u64
@@ -257,7 +257,7 @@ test "rerank_graph: tiny model matches reference logits and probabilities" {
 }
 
 test "rerank_graph: tokenize_pair truncates to max tokens" {
-    provide { std.sys.SystemFs } {
+    provide { qmd.gpu.GpuHost,  std.sys.SystemFs } {
         let model = qmd.rerank_graph.load_bert_with("fixtures/rerank/tiny_bert.gguf")?
         let full: Vec<u64> = qmd.rerank_graph.tokenize_pair_with_max(model, "hello world test", "the quick brown fox", 0u64)?
         assert full.len() > 5u64
@@ -272,7 +272,7 @@ test "rerank_graph: tokenize_pair truncates to max tokens" {
 }
 
 test "rerank_graph: cls_head_logit matches manual quantized head" {
-    provide { std.sys.SystemFs } {
+    provide { qmd.gpu.GpuHost,  std.sys.SystemFs } {
         let model = qmd.rerank_graph.load_bert_with("fixtures/rerank/tiny_bert.gguf")?
         let hidden: Vec<f32> = []
         for i in 0..model.cfg.embd {
@@ -297,7 +297,7 @@ test "rerank_graph: cls_head_logit matches manual quantized head" {
 }
 
 test "rerank_graph: invalid inputs fail cleanly" {
-    provide { std.sys.SystemFs } {
+    provide { qmd.gpu.GpuHost,  std.sys.SystemFs } {
         let model = qmd.rerank_graph.load_bert_with("fixtures/rerank/tiny_bert.gguf")?
         let empty_ok: bool = try {
             let _v = qmd.rerank_graph.score_tokens(model, [])?
@@ -335,7 +335,7 @@ test "rerank_graph: invalid inputs fail cleanly" {
 }
 
 test "rerank_graph: GGUF rerank service layer matches direct calls" {
-    provide { std.sys.SystemFs, std.tasks.PoolTasks } {
+    provide { qmd.gpu.GpuHost,  std.sys.SystemFs, std.tasks.PoolTasks } {
         let model = qmd.rerank_graph.load_bert_with("fixtures/rerank/tiny_bert.gguf")?
         let cands: Vec<qmd.rerank.RerankCandidate> = [
             qmd.rerank.RerankCandidate { key: "a", text: "hello world", title: .None },
@@ -345,7 +345,7 @@ test "rerank_graph: GGUF rerank service layer matches direct calls" {
         let direct_a: f32 = qmd.rerank_graph.score_pair_prob(model, "hello world", "hello world")?
         let direct_b: f32 = qmd.rerank_graph.score_pair_prob(model, "hello world", "T\n\ntest doc")?
         let direct_c: f32 = qmd.rerank_graph.score_pair_prob(model, "hello world", "panda bear")?
-        provide { qmd.rerank.GgufRerankSeq(model) } {
+        provide { qmd.gpu.GpuHost,  qmd.rerank.GgufRerankSeq(model) } {
             let scored = qmd.rerank.RerankEngine.rerank("hello world", cands)?
             assert scored.len() == 3u64
             assert scored[0].score >= scored[1].score && scored[1].score >= scored[2].score
@@ -355,7 +355,7 @@ test "rerank_graph: GGUF rerank service layer matches direct calls" {
                 if s.key == "c" { assert std.f32.abs(s.score - direct_c) < 1e-4f32 && s.index == 2u64 }
             }
         }
-        provide { qmd.rerank.GgufRerank(model) } {
+        provide { qmd.gpu.GpuHost,  qmd.rerank.GgufRerank(model) } {
             let scored = qmd.rerank.RerankEngine.rerank("hello world", cands)?
             assert scored.len() == 3u64
             assert scored[0].score >= scored[1].score && scored[1].score >= scored[2].score
@@ -365,7 +365,7 @@ test "rerank_graph: GGUF rerank service layer matches direct calls" {
                 if s.key == "c" { assert std.f32.abs(s.score - direct_c) < 1e-4f32 }
             }
         }
-        provide { qmd.rerank.GgufRerankSeq(model) } {
+        provide { qmd.gpu.GpuHost,  qmd.rerank.GgufRerankSeq(model) } {
             let empty: Vec<qmd.rerank.RerankCandidate> = []
             assert qmd.rerank.RerankEngine.rerank("hello world", empty)?.len() == 0u64
         }
@@ -373,35 +373,35 @@ test "rerank_graph: GGUF rerank service layer matches direct calls" {
 }
 
 test "rerank_graph: load_default_gguf honors cache path and env overrides" {
-    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+    provide { qmd.gpu.GpuHost,  std.sys.SystemFs, std.sys.SystemEnv } {
         let dir: str = "/tmp/qmd_rerank_test_models"
         std.sys.Fs.make_dir_all(dir)?
         let data: Vec<u8> = std.sys.Fs.read("fixtures/rerank/tiny_bert.gguf")?
         std.sys.Fs.write("${dir}/bge-reranker-v2-m3-Q4_K_M.gguf", data)?
         std.sys.Fs.write("${dir}/custom.gguf", data)?
         let env = std.sys.EnvMap.empty().set("HOME", "/tmp")?.set("LLM_CACHE_DIR", dir)?
-        provide { std.sys.Env.Fixed(env) } {
+        provide { qmd.gpu.GpuHost,  std.sys.Env.Fixed(env) } {
             let model = qmd.rerank.load_default_gguf()?
             assert model.cfg.embd == 16u64
             assert model.max_tokens == 32u64
         }
         let env_override = std.sys.EnvMap.empty().set("HOME", "/tmp")?.set("LLM_CACHE_DIR", dir)?.set("QMD_RERANK_MODEL", "custom.gguf")?
-        provide { std.sys.Env.Fixed(env_override) } {
+        provide { qmd.gpu.GpuHost,  std.sys.Env.Fixed(env_override) } {
             let model = qmd.rerank.load_default_gguf()?
             assert model.path.ends_with("custom.gguf")
         }
         let env_max = std.sys.EnvMap.empty().set("HOME", "/tmp")?.set("LLM_CACHE_DIR", dir)?.set("QMD_MAX_TOKENS", "16")?
-        provide { std.sys.Env.Fixed(env_max) } {
+        provide { qmd.gpu.GpuHost,  std.sys.Env.Fixed(env_max) } {
             let model = qmd.rerank.load_default_gguf()?
             assert model.max_tokens == 16u64
         }
         let env_clamp = std.sys.EnvMap.empty().set("HOME", "/tmp")?.set("LLM_CACHE_DIR", dir)?.set("QMD_MAX_TOKENS", "9999")?
-        provide { std.sys.Env.Fixed(env_clamp) } {
+        provide { qmd.gpu.GpuHost,  std.sys.Env.Fixed(env_clamp) } {
             let model = qmd.rerank.load_default_gguf()?
             assert model.max_tokens == 32u64
         }
         let env_missing = std.sys.EnvMap.empty().set("HOME", "/tmp")?.set("LLM_CACHE_DIR", "/tmp/qmd_rerank_missing_models")?
-        provide { std.sys.Env.Fixed(env_missing) } {
+        provide { qmd.gpu.GpuHost,  std.sys.Env.Fixed(env_missing) } {
             let ok: bool = try {
                 let _m = qmd.rerank.load_default_gguf()?
                 true
@@ -460,7 +460,7 @@ priv fn parse_parity_cases(root: std.json.Cursor) -> Vec<ParityCase> fails { std
     cases
 }
 
-priv fn check_parity_cases(model: qmd.rerank_graph.BertModel, cases: Vec<ParityCase>, limit: u64) -> (u64, f32, f32, f32) needs { std.tasks.Tasks } fails { qmd.error.Error } {
+priv fn check_parity_cases(model: qmd.rerank_graph.BertModel, cases: Vec<ParityCase>, limit: u64) -> (u64, f32, f32, f32) needs { std.tasks.Tasks, qmd.gpu.Gpu } fails { qmd.error.Error } {
     let checked: u64 = 0u64
     let max_hf_diff: f32 = 0.0f32
     let max_prob_diff: f32 = 0.0f32
@@ -487,7 +487,7 @@ priv fn check_parity_cases(model: qmd.rerank_graph.BertModel, cases: Vec<ParityC
 }
 
 test "rerank_graph parity: real model vs HF (subset)" {
-    provide { std.sys.SystemFs, std.sys.SystemEnv, std.tasks.PoolTasks } {
+    provide { qmd.gpu.GpuHost,  std.sys.SystemFs, std.sys.SystemEnv, std.tasks.PoolTasks } {
         let text: str = std.sys.Fs.read_text("fixtures/rerank/parity.json")?
         let bytes: [u8] = text
         let root: std.json.Cursor = std.json.Cursor.new(bytes)
@@ -505,7 +505,7 @@ test "rerank_graph parity: real model vs HF (subset)" {
 }
 
 test "rerank_graph parity: full corpus (QMD_PARITY_FULL=1)" {
-    provide { std.sys.SystemFs, std.sys.SystemEnv, std.tasks.PoolTasks } {
+    provide { qmd.gpu.GpuHost,  std.sys.SystemFs, std.sys.SystemEnv, std.tasks.PoolTasks } {
         let text: str = std.sys.Fs.read_text("fixtures/rerank/parity.json")?
         let bytes: [u8] = text
         let root: std.json.Cursor = std.json.Cursor.new(bytes)

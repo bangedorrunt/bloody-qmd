@@ -405,7 +405,7 @@ pub shareable service McpEmbed {
     fn embed_query(query: str) -> Vec<f32> fails { qmd.error.Error };
 }
 
-pub layer LocalMcpEmbed(model: qmd.embed_graph.GemmaModel): McpEmbed {
+pub layer LocalMcpEmbed(model: qmd.embed_graph.GemmaModel): McpEmbed needs { qmd.gpu.Gpu } {
     fn embed_query(query: str) -> Vec<f32> fails { qmd.error.Error } {
         qmd.embed_graph.embed_query(model, query)?
     }

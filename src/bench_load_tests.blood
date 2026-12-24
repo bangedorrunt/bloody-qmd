@@ -1,0 +1,42 @@
+namespace qmd.bench_load_tests
+
+test "bench_load: model load times for embed, rerank, generate" {
+    provide { qmd.gpu.GpuHost, std.sys.SystemFs, std.sys.SystemEnv, std.tasks.PoolTasks } {
+        let gate: Option<str> = std.sys.Env.var("QMD_BENCH")
+        if gate != .Some("1") {
+            assert gate != .Some("1")
+            return
+        }
+        let home: str = std.sys.Env.var("HOME") ?? ""
+        let embed_path: str = "${home}/.cache/qmd/models/embeddinggemma-300M-Q8_0.gguf"
+        let rerank_path: str = "${home}/.cache/qmd/models/bge-reranker-v2-m3-Q4_K_M.gguf"
+        let gen_path: str = "${home}/.cache/qmd/models/qmd-query-expansion-1.7B-q4_k_m.gguf"
+        let embed_ms: f64 = 0.0f64
+        let rerank_ms: f64 = 0.0f64
+        let gen_ms: f64 = 0.0f64
+        if try { std.sys.Fs.exists(embed_path)? } catch { std.sys.IoError { .. } => false } {
+            let t0: u64 = std.perf.now_ns()
+            let m = qmd.embed_graph.load_gemma_with(embed_path)?
+            let t1: u64 = std.perf.now_ns()
+            embed_ms = (t1 - t0).to_f64() / 1_000_000.0
+            let _ = m.cfg.embd
+        }
+        if try { std.sys.Fs.exists(rerank_path)? } catch { std.sys.IoError { .. } => false } {
+            let t0: u64 = std.perf.now_ns()
+            let m = qmd.rerank_graph.load_bert_with(rerank_path)?
+            let t1: u64 = std.perf.now_ns()
+            rerank_ms = (t1 - t0).to_f64() / 1_000_000.0
+            let _ = m.cfg.embd
+        }
+        if try { std.sys.Fs.exists(gen_path)? } catch { std.sys.IoError { .. } => false } {
+            let t0: u64 = std.perf.now_ns()
+            let m = qmd.generate_graph.load_qwen3_with(gen_path)?
+            let t1: u64 = std.perf.now_ns()
+            gen_ms = (t1 - t0).to_f64() / 1_000_000.0
+            let _ = m.cfg.embd
+        }
+        let msg: str = "load ms: embed ${embed_ms}, rerank ${rerank_ms}, generate ${gen_ms}\n"
+        std.sys.write_text("/tmp/qmd_load_bench.txt", msg)?
+        let _x = dbg(msg)
+    }
+}

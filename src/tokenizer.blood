@@ -34,6 +34,8 @@ pub struct Vocab {
     pub token_to_id: Map<str, u64>
     pub bpe_ranks: Map<str, u64>
     pub special_ids: Vec<u64>
+    pub special_head_start: [u64; 257]
+    pub special_head_ids: Vec<u64>
     pub byte_ids: [u64; 256]
     pub max_token_len: u64
     pub min_score_normal: f32
@@ -308,7 +310,7 @@ pub fn load_vocab(buf: [u8], info: gguf.Info) -> Vocab fails { qmd.error.Error }
     }
     let merges: Vec<str> = qmd.gguf_loader.read_str_array(buf, "tokenizer.ggml.merges") ?? []
     let charsmap: Vec<u8> = qmd.gguf_loader.read_u8_array(buf, "tokenizer.ggml.precompiled_charsmap") ?? []
-    let token_to_id: Map<str, u64> = Map.new()
+    let token_to_id: Map<str, u64> = Map.with_capacity(n_tokens)
     let max_token_len: u64 = 0u64
     for i in 0..n_tokens {
         let t: str = tokens[i]
@@ -317,7 +319,7 @@ pub fn load_vocab(buf: [u8], info: gguf.Info) -> Vocab fails { qmd.error.Error }
             max_token_len = t.len()
         }
     }
-    let bpe_ranks: Map<str, u64> = Map.new()
+    let bpe_ranks: Map<str, u64> = Map.with_capacity(merges.len())
     for i in 0..merges.len() {
         let m: str = merges[i]
         let pos: u64 = try { m.find_from(" ", 1u64)? } catch { NotFound => continue }
@@ -348,6 +350,19 @@ pub fn load_vocab(buf: [u8], info: gguf.Info) -> Vocab fails { qmd.error.Error }
         let lb: u64 = tokens[b].len()
         lb.cmp(la)
     } })
+    let head_start: [u64; 257] = [0u64; 257]
+    let head_ids: Vec<u64> = Vec.with_capacity(special_ids.len())
+    for b in 0..256u64 {
+        head_start[b] = head_ids.len()
+        for si in 0..special_ids.len() {
+            let id: u64 = special_ids[si]
+            let tok: str = tokens[id]
+            if tok.len() > 0u64 && tok.byte(0u64).to_u64() == b {
+                head_ids.push(id)
+            }
+        }
+    }
+    head_start[256] = head_ids.len()
     let min_score_normal: f32 = std.f32.MAX
     let any_normal: bool = false
     for i in 0..n_tokens {
@@ -403,6 +418,8 @@ pub fn load_vocab(buf: [u8], info: gguf.Info) -> Vocab fails { qmd.error.Error }
         token_to_id,
         bpe_ranks,
         special_ids,
+        special_head_start: head_start,
+        special_head_ids: head_ids,
         byte_ids,
         max_token_len,
         min_score_normal,
@@ -441,8 +458,11 @@ pub fn partition_special(text: str, v: Vocab, parse_special: bool) -> Vec<Fragme
     let pos: u64 = 0u64
     let raw_start: u64 = 0u64
     while pos < n {
-        let matched: bool = for si in 0..v.special_ids.len() {
-            let id: u64 = v.special_ids[si]
+        let fb: u64 = text.byte(pos).to_u64()
+        let hs0: u64 = v.special_head_start[fb]
+        let hs1: u64 = v.special_head_start[fb + 1u64]
+        let matched: bool = for si in hs0..hs1 {
+            let id: u64 = v.special_head_ids[si]
             let attr: u32 = token_attr(v, id)
             if !parse_special && (attr & (ATTR_CONTROL | ATTR_UNKNOWN)) != 0u32 {
                 continue

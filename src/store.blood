@@ -368,6 +368,91 @@ priv fn init_db(mut db: bsqlite.Database, cfg: qmd.collections.Config) needs { s
     if user_ver >= 2i64 && has_schema {
         return
     }
+    if !has_schema {
+        exec_sql(mut db, "BEGIN IMMEDIATE")?
+        let fresh_committed: bool = false
+        defer {
+            if !fresh_committed {
+                let _ = try exec_sql(mut db, "ROLLBACK")
+            }
+        }
+        exec_sql(mut db, r"
+            CREATE TABLE content (
+                hash TEXT PRIMARY KEY,
+                doc TEXT NOT NULL,
+                abstract TEXT,
+                created_at TEXT NOT NULL
+            );
+            CREATE TABLE documents (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                collection TEXT NOT NULL,
+                path TEXT NOT NULL,
+                title TEXT NOT NULL,
+                hash TEXT NOT NULL,
+                created_at TEXT NOT NULL,
+                modified_at TEXT NOT NULL,
+                active INTEGER NOT NULL DEFAULT 1,
+                deactivated_at TEXT,
+                context TEXT,
+                FOREIGN KEY (hash) REFERENCES content(hash) ON DELETE RESTRICT,
+                UNIQUE(collection, path)
+            );
+            CREATE INDEX idx_documents_collection ON documents(collection, active);
+            CREATE INDEX idx_documents_hash ON documents(hash);
+            CREATE INDEX idx_documents_path ON documents(path, active);
+            CREATE VIRTUAL TABLE documents_fts USING fts5(
+                filepath, title, body, context,
+                tokenize='porter unicode61'
+            );
+            CREATE TABLE llm_cache (
+                hash TEXT PRIMARY KEY,
+                result TEXT NOT NULL,
+                created_at TEXT NOT NULL
+            );
+            CREATE TABLE content_vectors (
+                hash TEXT NOT NULL,
+                seq INTEGER NOT NULL DEFAULT 0,
+                pos INTEGER NOT NULL DEFAULT 0,
+                model TEXT NOT NULL,
+                embedded_at TEXT NOT NULL,
+                PRIMARY KEY (hash, seq)
+            );
+            CREATE TRIGGER documents_ai AFTER INSERT ON documents
+            WHEN new.active = 1
+            BEGIN
+                INSERT INTO documents_fts(rowid, filepath, title, body, context)
+                SELECT
+                    new.id,
+                    new.collection || '/' || new.path,
+                    new.title,
+                    c.doc,
+                    COALESCE(new.context, '')
+                FROM content c
+                WHERE c.hash = new.hash AND new.active = 1;
+            END;
+            CREATE TRIGGER documents_ad AFTER DELETE ON documents BEGIN
+                DELETE FROM documents_fts WHERE rowid = old.id;
+            END;
+            CREATE TRIGGER documents_au
+            AFTER UPDATE OF collection, path, title, hash, active, context ON documents
+            BEGIN
+                DELETE FROM documents_fts WHERE rowid = old.id;
+                INSERT INTO documents_fts(rowid, filepath, title, body, context)
+                SELECT
+                    new.id,
+                    new.collection || '/' || new.path,
+                    new.title,
+                    c.doc,
+                    COALESCE(new.context, '')
+                FROM content c
+                WHERE c.hash = new.hash AND new.active = 1;
+            END;
+            PRAGMA user_version = 2;
+        ")?
+        exec_sql(mut db, "COMMIT")?
+        fresh_committed = true
+        return
+    }
     exec_sql(mut db, r"
         CREATE TABLE IF NOT EXISTS content (
             hash TEXT PRIMARY KEY,
@@ -392,10 +477,6 @@ priv fn init_db(mut db: bsqlite.Database, cfg: qmd.collections.Config) needs { s
         CREATE INDEX IF NOT EXISTS idx_documents_collection ON documents(collection, active);
         CREATE INDEX IF NOT EXISTS idx_documents_hash ON documents(hash);
         CREATE INDEX IF NOT EXISTS idx_documents_path ON documents(path, active);
-        CREATE VIRTUAL TABLE IF NOT EXISTS documents_fts USING fts5(
-            filepath, title, body, context,
-            tokenize='porter unicode61'
-        );
         CREATE TABLE IF NOT EXISTS llm_cache (
             hash TEXT PRIMARY KEY,
             result TEXT NOT NULL,
@@ -1551,6 +1632,21 @@ pub fn Store.search_fts(
         }
         n_hits.push(if n < 0i64 { 0u64 } else { n.to_u64() })
     }
+    let all_single: bool = for ph in parsed.positive {
+        if ph.tokens.len() != 1u64 {
+            break false
+        }
+    } else {
+        true
+    }
+    let single_terms: Vec<Vec<u8>> = []
+    let single_prefixes: Vec<bool> = []
+    if all_single {
+        for ph in parsed.positive {
+            single_terms.push(ph.tokens[0].clone())
+            single_prefixes.push(ph.prefix)
+        }
+    }
     let candidates: Vec<FtsCandidate> = []
     for rows in rows {
         let r: u64 = 0
@@ -1577,9 +1673,25 @@ pub fn Store.search_fts(
             let context: Option<str> = owned_text(cell_owned(rows, r, 8u64) ?? bsqlite.OwnedVal.Null)
             let body: str = owned_text(cell_owned(rows, r, 9u64) ?? bsqlite.OwnedVal.Null) ?? ""
             let filepath: str = "${coll}/${path}"
-            let context_text: str = match context.clone() { .Some(c) => c.clone(), .None => "".clone() }
-            let columns: Vec<str> = [filepath.clone(), title.clone(), body.clone(), context_text.clone()]
-            let mag: f64 = qmd.store_fts.bm25_magnitude_streaming(parsed.positive.clone(), columns, [10.0, 2.0, 1.0, 1.5], n_rows, avgdl, n_hits.clone())
+            let mag: f64 = 0.0f64
+            let fast_ok: bool = false
+            if all_single {
+                let (h0, t0, ok0) = qmd.store_fts.count_single_terms(filepath, single_terms, single_prefixes)
+                let (h1, t1, ok1) = qmd.store_fts.count_single_terms(title, single_terms, single_prefixes)
+                let (h2, t2, ok2) = qmd.store_fts.count_single_terms(body, single_terms, single_prefixes)
+                let (h3, t3, ok3) = qmd.store_fts.count_single_terms(context ?? "", single_terms, single_prefixes)
+                if ok0 && ok1 && ok2 && ok3 {
+                    let col_hits: Vec<Vec<u64>> = [h0, h1, h2, h3]
+                    let totals: Vec<u64> = [t0, t1, t2, t3]
+                    mag = qmd.store_fts.bm25_single_terms(col_hits, totals, [10.0, 2.0, 1.0, 1.5], n_rows, avgdl, n_hits)
+                    fast_ok = true
+                }
+            }
+            if !fast_ok {
+                let context_text: str = match context.clone() { .Some(c) => c.clone(), .None => "".clone() }
+                let columns: Vec<str> = [filepath.clone(), title.clone(), body.clone(), context_text.clone()]
+                mag = qmd.store_fts.bm25_magnitude_streaming(parsed.positive.clone(), columns, [10.0, 2.0, 1.0, 1.5], n_rows, avgdl, n_hits.clone())
+            }
             let score: f64 = qmd.search.normalize_bm25(mag)
             let doc: qmd.document.Document = qmd.document.Document {
                 collection: coll,
@@ -2722,6 +2834,13 @@ pub fn Store.ingest_collection_note(
     let pre_active: u64 = active_paths.len()
     let added: u64 = 0
     let updated: u64 = 0
+    exec_sql(mut store.db, "BEGIN IMMEDIATE")?
+    let committed: bool = false
+    defer {
+        if !committed {
+            let _ = try exec_sql(mut store.db, "ROLLBACK")
+        }
+    }
     for file in scanned {
         let ok: bool = true
         let content: str = try { std.sys.Fs.read_text(file.abs_path)? } catch { std.sys.IoError { .. } => { ok = false; "" }, std.Malformed { .. } => { ok = false; "" } }
@@ -2792,6 +2911,8 @@ pub fn Store.ingest_collection_note(
         }
     }
     let _ = Store.refresh_contexts(mut store)?
+    exec_sql(mut store.db, "COMMIT")?
+    committed = true
     (added, updated, removed, guard_note)
 }
 

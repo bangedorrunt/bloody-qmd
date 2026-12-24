@@ -1,0 +1,96 @@
+namespace qmd.quant_tests
+
+test "quant: q8_0 fused matmul matches dequant matmul" {
+    provide { std.tasks.PoolTasks } {
+        let in_dim: u64 = 256u64
+        let out_dim: u64 = 64u64
+        let batch: u64 = 8u64
+        let w: Vec<u8> = qmd.bench.make_q8_0(out_dim, in_dim)
+        let x: Vec<f32> = qmd.bench.make_x(batch * in_dim)
+        let want: Vec<f32> = qmd.bench.make_zeros(batch * out_dim)
+        let got: Vec<f32> = qmd.bench.make_zeros(batch * out_dim)
+        let scales: Vec<f32> = qmd.embed_graph.zeros_f32(out_dim * (in_dim / 32u64))
+        let scd: [f32] = scales.slice_mut(0u64, out_dim * (in_dim / 32u64))
+        assert qmd.quant.unpack_q8_scales(w, out_dim, in_dim / 32u64, mut scd)
+        let wd: [f32] = want.slice_mut(0u64, batch * out_dim)
+        let gd: [f32] = got.slice_mut(0u64, batch * out_dim)
+        assert qmd.embed_graph.matmul_quant_rows(8u32, w, in_dim, out_dim, x, mut wd, batch)
+        assert qmd.quant.matmul_q8_0_q8_0_par(w, scales, in_dim, out_dim, x, mut gd, batch)
+        let max_rel: f32 = 0.0f32
+        for i in 0..batch * out_dim {
+            let d: f32 = std.f32.abs(wd[i] - gd[i])
+            let s: f32 = std.f32.abs(wd[i]) + 1.0f32
+            if d / s > max_rel { max_rel = d / s }
+        }
+        assert max_rel < 0.02f32
+    }
+}
+
+test "quant: q4_k and q6_k unpacked matmul match dequant matmul" {
+    provide { std.tasks.PoolTasks } {
+        let in_dim: u64 = 256u64
+        let out_dim: u64 = 32u64
+        let batch: u64 = 4u64
+        let x: Vec<f32> = qmd.bench.make_x(batch * in_dim)
+        let w4: Vec<u8> = qmd.bench.make_q4_k(out_dim, in_dim)
+        let w6: Vec<u8> = qmd.bench.make_q6_k(out_dim, in_dim)
+        let want4: Vec<f32> = qmd.bench.make_zeros(batch * out_dim)
+        let got4: Vec<f32> = qmd.bench.make_zeros(batch * out_dim)
+        let want6: Vec<f32> = qmd.bench.make_zeros(batch * out_dim)
+        let got6: Vec<f32> = qmd.bench.make_zeros(batch * out_dim)
+        let w4d: [f32] = want4.slice_mut(0u64, batch * out_dim)
+        let g4d: [f32] = got4.slice_mut(0u64, batch * out_dim)
+        let w6d: [f32] = want6.slice_mut(0u64, batch * out_dim)
+        let g6d: [f32] = got6.slice_mut(0u64, batch * out_dim)
+        assert qmd.compute.matmul_quant(12u32, w4, in_dim, out_dim, x, mut w4d, batch)
+        assert qmd.compute.matmul_quant(14u32, w6, in_dim, out_dim, x, mut w6d, batch)
+        let .Some(m4) = qmd.quant.unpack_q4_k(w4, in_dim, out_dim) else { assert false; return }
+        let .Some(m6) = qmd.quant.unpack_q6_k(w6, in_dim, out_dim) else { assert false; return }
+        assert qmd.quant.matmul_unpacked_par(m4, x, mut g4d, batch)
+        assert qmd.quant.matmul_unpacked_par(m6, x, mut g6d, batch)
+        let max_rel4: f32 = 0.0f32
+        let max_rel6: f32 = 0.0f32
+        for i in 0..batch * out_dim {
+            let d4: f32 = std.f32.abs(want4[i] - got4[i])
+            let s4: f32 = std.f32.abs(want4[i]) + 1.0f32
+            if d4 / s4 > max_rel4 { max_rel4 = d4 / s4 }
+            let d6: f32 = std.f32.abs(want6[i] - got6[i])
+            let s6: f32 = std.f32.abs(want6[i]) + 1.0f32
+            if d6 / s6 > max_rel6 { max_rel6 = d6 / s6 }
+        }
+        assert max_rel4 < 0.02f32
+        assert max_rel6 < 0.02f32
+    }
+}
+
+test "quant: q8_0 matmul benchmark" {
+    provide { std.tasks.PoolTasks, std.sys.SystemFs } {
+        let in_dim: u64 = 768u64
+        let out_dim: u64 = 768u64
+        let batch: u64 = 512u64
+        let w: Vec<u8> = qmd.bench.make_q8_0(out_dim, in_dim)
+        let scales: Vec<f32> = qmd.embed_graph.zeros_f32(out_dim * (in_dim / 32u64))
+        let scd: [f32] = scales.slice_mut(0u64, out_dim * (in_dim / 32u64))
+        assert qmd.quant.unpack_q8_scales(w, out_dim, in_dim / 32u64, mut scd)
+        let x: Vec<f32> = qmd.bench.make_x(batch * in_dim)
+        let out: Vec<f32> = qmd.bench.make_zeros(batch * out_dim)
+        let od: [f32] = out.slice_mut(0u64, batch * out_dim)
+        assert qmd.quant.matmul_q8_0_q8_0_par(w, scales, in_dim, out_dim, x, mut od, batch)
+        let t0: u64 = std.perf.now_ns()
+        for _ in 0..10u64 {
+            assert qmd.quant.matmul_q8_0_q8_0_par(w, scales, in_dim, out_dim, x, mut od, batch)
+        }
+        let t1: u64 = std.perf.now_ns()
+        let g: f64 = (2.0 * in_dim.to_f64() * out_dim.to_f64() * batch.to_f64() * 10.0) / (t1 - t0).to_f64()
+        assert qmd.quant.matmul_q8_0_q8_0_tok_par(w, scales, in_dim, out_dim, x, mut od, batch)
+        let t2: u64 = std.perf.now_ns()
+        for _ in 0..10u64 {
+            assert qmd.quant.matmul_q8_0_q8_0_tok_par(w, scales, in_dim, out_dim, x, mut od, batch)
+        }
+        let t3: u64 = std.perf.now_ns()
+        let tok_g: f64 = (2.0 * in_dim.to_f64() * out_dim.to_f64() * batch.to_f64() * 10.0) / (t3 - t2).to_f64()
+        let msg: str = "width=${std.tasks.Tasks.width()} row-split ${g} GFLOP/s (${(t1 - t0).to_f64() / 1_000_000.0 / 10.0} ms); tok-split ${tok_g} GFLOP/s (${(t3 - t2).to_f64() / 1_000_000.0 / 10.0} ms)\n"
+        std.sys.write_text("/tmp/quant_bench.txt", msg)?
+        assert g > 0.0f64
+    }
+}

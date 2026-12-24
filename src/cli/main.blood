@@ -113,7 +113,7 @@ priv fn embed_context_error(context: str, e: qmd.error.Error) -> qmd.error.Error
     qmd.error.Error.Context("${context}: ${qmd.error.Error.message(e)}")
 }
 
-pub fn build_semantic() -> EngineBuild needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { qmd.error.Error } {
+pub fn build_semantic() -> EngineBuild needs { std.sys.Env, std.sys.Fs, std.sys.Process, qmd.gpu.Gpu } fails { qmd.error.Error } {
     let llm_cfg: qmd.config.LlmConfig = qmd.config.load_llm_config()
     let plan: qmd.engine.EnginePlan = qmd.engine.plan(
         llm_cfg,
@@ -159,7 +159,7 @@ pub fn build_semantic() -> EngineBuild needs { std.sys.Env, std.sys.Fs, std.sys.
     EngineBuild { embed, generate, rerank, notes }
 }
 
-pub fn build_embed_only(context: str) -> EngineBuild needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { qmd.error.Error } {
+pub fn build_embed_only(context: str) -> EngineBuild needs { std.sys.Env, std.sys.Fs, std.sys.Process, qmd.gpu.Gpu } fails { qmd.error.Error } {
     let llm_cfg: qmd.config.LlmConfig = qmd.config.load_llm_config()
     let plan: qmd.engine.EnginePlan = qmd.engine.plan(
         llm_cfg,
@@ -186,7 +186,7 @@ pub fn build_embed_only(context: str) -> EngineBuild needs { std.sys.Env, std.sy
     }
 }
 
-pub fn build_mcp_http() -> EngineBuild needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { qmd.error.Error } {
+pub fn build_mcp_http() -> EngineBuild needs { std.sys.Env, std.sys.Fs, std.sys.Process, qmd.gpu.Gpu } fails { qmd.error.Error } {
     let llm_cfg: qmd.config.LlmConfig = qmd.config.load_llm_config()
     let plan: qmd.engine.EnginePlan = qmd.engine.plan(
         llm_cfg,

@@ -1,7 +1,7 @@
 namespace qmd.bench_embed_tests
 
 test "bench_embed: 512-token document and query latency" {
-    provide { std.sys.SystemFs, std.sys.SystemEnv, std.tasks.PoolTasks } {
+    provide { qmd.gpu.GpuHost,  std.sys.SystemFs, std.sys.SystemEnv, std.tasks.PoolTasks } {
         let gate: Option<str> = std.sys.Env.var("QMD_BENCH")
         if gate != .Some("1") {
             assert gate != .Some("1")

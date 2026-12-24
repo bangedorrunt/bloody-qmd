@@ -151,7 +151,7 @@ pub layer NoopRerank: RerankEngine {
 /// Load the default GGUF rerank model from the model cache.
 /// Honors `QMD_RERANK_MODEL` (filename override), `QMD_MAX_TOKENS`, and the
 /// model cache path helpers in `qmd.model`.
-pub fn load_default_gguf() -> qmd.rerank_graph.BertModel needs { std.sys.Env, std.sys.Fs } fails { qmd.error.Error } {
+pub fn load_default_gguf() -> qmd.rerank_graph.BertModel needs { std.sys.Env, std.sys.Fs, qmd.gpu.Gpu } fails { qmd.error.Error } {
     let model_name: str = match std.sys.Env.var("QMD_RERANK_MODEL") {
         .Some(v) => v,
         .None => qmd.model.RERANK.filename.clone(),
@@ -171,19 +171,32 @@ pub fn rerank_with_model_impl(
     query: str,
     candidates: Vec<RerankCandidate>,
     par: bool,
-) -> Vec<Scored> needs { std.tasks.Tasks } fails { qmd.error.Error } {
-    let out: Vec<Scored> = Vec.with_capacity(candidates.len())
-    let idx: u64 = 0u64
+) -> Vec<Scored> needs { std.tasks.Tasks, qmd.gpu.Gpu } fails { qmd.error.Error } {
+    let n: u64 = candidates.len()
+    let keys: Vec<str> = Vec.with_capacity(n)
+    let docs: Vec<str> = Vec.with_capacity(n)
     for c in candidates {
-        let key: str = c.key.clone()
-        let doc: str = candidate_document(c)
-        let logit: f32 = if par {
-            qmd.rerank_graph.score_pair_par(model, query, doc)?
-        } else {
-            qmd.rerank_graph.score_pair(model, query, doc)?
+        keys.push(c.key.clone())
+        docs.push(candidate_document(c))
+    }
+    let logits: Vec<f32> = if model.gpu_model > 0u64 && n > 1u64 {
+        match qmd.rerank_graph.score_pairs_batch(model, query, docs)? {
+            .Some(l) => l,
+            .None => Vec.with_capacity(0u64),
         }
-        out.push(Scored { key, score: qmd.rerank_graph.score_prob(logit), index: idx })
-        idx += 1u64
+    } else {
+        Vec.with_capacity(0u64)
+    }
+    let out: Vec<Scored> = Vec.with_capacity(n)
+    for idx in 0..n {
+        let logit: f32 = if idx < logits.len() {
+            logits[idx]
+        } else if par {
+            qmd.rerank_graph.score_pair_par(model, query, docs[idx])?
+        } else {
+            qmd.rerank_graph.score_pair(model, query, docs[idx])?
+        }
+        out.push(Scored { key: keys[idx].clone(), score: qmd.rerank_graph.score_prob(logit), index: idx })
     }
     sort_scored(move out)
 }
@@ -193,7 +206,7 @@ pub fn rerank_with_model(
     model: qmd.rerank_graph.BertModel,
     query: str,
     candidates: Vec<RerankCandidate>,
-) -> Vec<Scored> fails { qmd.error.Error } {
+) -> Vec<Scored> needs { qmd.gpu.Gpu } fails { qmd.error.Error } {
     provide { std.tasks.Tasks.Deterministic } {
         rerank_with_model_impl(model, query, candidates, false)?
     }
@@ -204,19 +217,19 @@ pub fn rerank_with_model_par(
     model: qmd.rerank_graph.BertModel,
     query: str,
     candidates: Vec<RerankCandidate>,
-) -> Vec<Scored> needs { std.tasks.Tasks } fails { qmd.error.Error } {
+) -> Vec<Scored> needs { std.tasks.Tasks, qmd.gpu.Gpu } fails { qmd.error.Error } {
     rerank_with_model_impl(model, query, candidates, true)?
 }
 
 /// GGUF-backed rerank engine using the sequential BERT graph.
-pub layer GgufRerankSeq(engine: qmd.rerank_graph.BertModel): RerankEngine {
+pub layer GgufRerankSeq(engine: qmd.rerank_graph.BertModel): RerankEngine needs { qmd.gpu.Gpu } {
     fn rerank(query: str, candidates: Vec<RerankCandidate>) -> Vec<Scored> fails { qmd.error.Error } {
         qmd.rerank.rerank_with_model(engine, query, candidates)?
     }
 }
 
 /// GGUF-backed rerank engine using row-parallel matmuls.
-pub layer GgufRerank(engine: qmd.rerank_graph.BertModel): RerankEngine needs { std.tasks.Tasks } {
+pub layer GgufRerank(engine: qmd.rerank_graph.BertModel): RerankEngine needs { std.tasks.Tasks, qmd.gpu.Gpu } {
     fn rerank(query: str, candidates: Vec<RerankCandidate>) -> Vec<Scored> fails { qmd.error.Error } {
         qmd.rerank.rerank_with_model_par(engine, query, candidates)?
     }

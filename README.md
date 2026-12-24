@@ -137,8 +137,10 @@ do not invent new behavior.
 | `src/doctor.blood` | `Level`, `Check`, `PathForm`, path classification, collection checks, model-pin check. |
 | `src/gguf_loader.blood` | GGUF header/KV/tensor-table parsing, `ModelMeta`, `Header`, `ModelFile`, tensor lookup, whole-file and row-range reads (`load_header_with`, `load_with`, `read_tensor_with`, `read_tensor_rows_with`). |
 | `src/dequant.blood` | GGML block/row dequantization for F32, F16, Q4_0, Q4_1, Q5_0, Q5_1, Q8_0, Q8_1, Q4_K, Q6_K; block layout helpers. |
-| `src/compute.blood` | `f32x8` dot, f32/quant matvec and matmul, RMSNorm/LayerNorm, GELU (tanh and exact erf)/SiLU/SwiGLU, softmax, NEOX RoPE, GQA attention with causal/SWA masks, mean pool, cls head, sigmoid. |
-| `src/compute_par.blood` | Row-parallel quantized matvec/matmul over `std.tasks.par_for_chunks_mut`. |
+| `src/compute.blood` | `f32x8` dot (4 accumulators), `axpy_f32`, f32/quant matvec and matmul, vectorized RMSNorm/LayerNorm, GELU (tanh and exact erf)/SiLU/SwiGLU, softmax, NEOX RoPE, GQA attention with causal/SWA masks, mean pool, cls head, sigmoid. |
+| `src/compute_par.blood` | Row-parallel quantized matvec/matmul over `std.tasks.par_for_chunks_mut`, plus query-position-parallel `attention_par` with vectorized `axpy`. |
+| `src/quant.blood` | Fused quantized kernels: Q8_0 activation quantization (single-pass and two-pass hi/lo), pre-converted Q8_0 f32 scales, Q4_K/Q6_K load-time unpack to int8 + per-group scales/mins (`FastWeight`), `sdot` dots with `f32x4` accumulation and precomputed min terms, row-split and 4-token-tiled token-split matmuls (`matmul_fast_par`/`matmul_fast_seq`), and the `prepare_weight` dispatcher. |
+| `src/quant_tests.blood` | Fused-kernel correctness tests (Q8_0 vs dequant, Q4_K/Q6_K unpacked vs dequant) and a gated (`QMD_BENCH=1`) Q8_0 matmul throughput benchmark. |
 | `src/tokenizer.blood` | GGUF vocab loading, token attributes (including EOG CONTROL override), special-token partitioning, GPT-2 byte map, detokenize, `qmd.chunk.Tokenizer` adapter. |
 | `src/tokenizer/spm.blood` | SentencePiece merge tokenizer (EmbeddingGemma). |
 | `src/tokenizer/ugm.blood` | UGM Viterbi tokenizer + XCDA charsmap normalizer (BGE reranker). |
@@ -151,6 +153,8 @@ do not invent new behavior.
 | `src/bench_rerank_tests.blood` | Gated (`QMD_BENCH=1`) 20-candidate rerank latency benchmark (sequential vs row-parallel). |
 | `src/generate_graph_tests.blood` | Qwen3 graph component tests (KV cache, causal attention, per-head RMSNorm, RoPE, context limit, EOG stop), tiny-model fixture parity, gated real-model parity vs Rust llama.cpp (`QMD_PARITY_REAL=1` subset, `QMD_PARITY_FULL=1` full corpus), loader/env tests, and GGUF generation service tests. |
 | `src/bench_generate_tests.blood` | Gated (`QMD_BENCH=1`) 300-token generation latency benchmark (sequential vs row-parallel) and end-to-end query expansion timing. |
+| `src/bench_load_tests.blood` | Gated (`QMD_BENCH=1`) model load timing for the embed, rerank, and generate GGUF models. |
+| `scripts/bench_vs_rust.py` | Interleaved Blood-vs-Rust benchmark suite (CLI commands, embed/rerank/generate engines, model loads) with medians and Markdown/JSON output. |
 | `src/engine_tests.blood` | Engine facade tests: model-name overrides, availability, pure plan selection, remote drivers, source builders, noop transport, and facade layers. |
 | `src/cli/help_tests.blood` | Fixture test: every `fixtures/cli/help/*.txt` path matches `help_text`, `usage_line`, `usage_required`, and version text. |
 | `src/store_tests.blood` | Store tests: CRUD/FTS/vectors/cache/snapshots/backups, `pkg/walk` scan integration (`.gitignore`, `.ignore`, nested ignores, negation, directory rules, `.git/info/exclude`, global git ignore, hidden files, symlinks, `EXCLUDE_DIRS`), and ingest cliff guard. |
@@ -915,6 +919,74 @@ predicate; `src/cli/differential_tests.blood` adds a `QMD_DIFF=1` scan
 parity test against Rust qmd (including the documented `.rgignore`
 divergence). `src/gitignore.blood` and `src/gitignore_tests.blood` were
 removed.
+
+## Performance: fused quantized kernels and benchmark suite (CHIE-36)
+
+The pure-Blood GGUF graphs now run through fused quantized kernels
+(`src/quant.blood`) instead of dequantizing each weight row to f32:
+
+- **Q8_0** weights keep their packed bytes; the f16 block scales are converted
+  to f32 once at load (`prepare_weight`). Activations are quantized to Q8_0
+  blocks and dotted with `i8x16.sdot`; the two-pass variant quantizes a hi/lo
+  residual pair for ~16-bit activation precision where parity requires it.
+- **Q4_K / Q6_K** weights are unpacked once at load into int8 values plus
+  per-group f32 scales (and mins for Q4_K), so the hot loop is a straight
+  `sdot` with `f32x4` accumulation and a precomputed min term (`xm`).
+- **Matmuls** are row-split for small batches and 4-token-tiled token-split
+  for large batches (embedding/rerank), so each weight row is read once per
+  four tokens. EmbeddingGemma document embeddings use single-pass Q8_0
+  activations (cosine parity > 0.999); query embeddings, BERT rerank logits,
+  and Qwen3 generation keep two-pass activations for exact parity.
+- **Other kernels**: `dot_f32` uses four `f32x8` accumulators, RMSNorm and
+  LayerNorm are vectorized, and `attention_par` splits query positions across
+  the task pool with vectorized `axpy`.
+- **Store**: `ingest_collection_note` wraps the whole ingest in one
+  transaction, and a fresh database creates the full v2 schema (tables,
+  indexes, FTS5 table, triggers, `user_version = 2`) in one transaction.
+- **FTS**: `search_fts` uses a streaming single-term counter
+  (`count_single_terms`) that stems into a fixed buffer and counts query-term
+  hits without allocating a token list per document.
+
+`scripts/bench_vs_rust.py` runs the same corpus and cached GGUF models through
+both CLIs and the engines, alternating Rust and Blood samples and reporting
+medians. On the M4 Max (14 cores, shared with other crew threads, load
+average 5-9), the interleaved medians were:
+
+| Benchmark | Rust qmd v1.3.0 | Blood | Blood/Rust |
+| --- | ---: | ---: | ---: |
+| CLI startup (`--version`) | 5.00 ms | 2.55 ms | 0.51x |
+| CLI `status` | 6.76 ms | 5.24 ms | 0.78x |
+| CLI `get` | 5.97 ms | 4.86 ms | 0.81x |
+| CLI `ls` | 5.97 ms | 4.87 ms | 0.82x |
+| CLI `search` | 6.40 ms | 7.25 ms | 1.13x |
+| CLI `add` (200 docs, fresh index) | 71.41 ms | 85.99 ms | 1.20x |
+| CLI `update` (no-op) | 11.22 ms | 10.63 ms | 0.95x |
+| CLI `index` (no-op) | 11.36 ms | 10.31 ms | 0.91x |
+| CLI `vsearch` (200 docs) | 241.58 ms | 134.67 ms | 0.56x |
+| CLI `embed` (200 docs) | 7491.97 ms | 53770.35 ms | 7.18x |
+| CLI `query` (cached expansion) | 1290.74 ms | 24352.79 ms | 18.87x |
+| Engine embed, 512-token doc | 38.43 ms | 732.57 ms | 19.06x |
+| Engine embed, short query | 8.00 ms | 32.71 ms | 4.09x |
+| Engine rerank, 20 candidates | 503.87 ms | 4272.29 ms | 8.48x |
+| Engine generate, 300 tokens | 1570.98 ms | 9069.65 ms | 5.77x |
+
+Blood wins the non-model CLI commands (startup, status, get, ls, update,
+index, vsearch). The remaining gaps are honest and structural:
+
+- **Rust qmd runs the GGUF models on llama.cpp's Metal GPU**; pure Blood is
+  CPU-only (`pkg/gpu` has no Metal backend and `blood-metal` is FFI, which the
+  port's no-FFI rule rejects). The CPU `sdot` ceiling is ~181 GFLOP/s per
+  core; the GPU is several TFLOP/s, so embed/rerank/generate and the
+  model-bound `embed`/`query` commands cannot be matched on CPU.
+- **`add` on a fresh index** pays bsqlite's WAL-mode switch (~30-60 ms on a
+  new database) versus C SQLite's ~1 ms; per-document ingest is faster than
+  Rust (Blood 86 ms vs Rust 71 ms total for 200 docs, with ~30 ms of that
+  being the WAL switch).
+- **`search`** computes BM25 in Blood because bsqlite has no `bm25()`
+  function; the streaming counter removes the per-token allocations, and the
+  remaining difference is small and sensitive to machine contention.
+- **`query`** is dominated by two-pass reranking of ~800-token snippets and
+  Qwen3 expansion on CPU; Rust does both on the GPU.
 
 ## Seams for next threads
 

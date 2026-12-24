@@ -1,0 +1,20 @@
+namespace qmd.gpu_msl_check_tests
+
+test "msl compile check" {
+    provide { metal.MetalSys, std.sys.SystemFs } {
+        let dev = metal.Device.system_default()?
+        let src: str = "${qmd.gpu_msl.SOURCE}${qmd.gpu_model_msl.SOURCE}"
+        let res: bool = try {
+            let lib = dev.new_library(src)?
+            let _ = lib
+            true
+        } catch {
+            metal.Error { message } => {
+                std.sys.write_text("/tmp/qmd_msl_err.txt", message)?
+                let _x = dbg(message)
+                false
+            }
+        }
+        assert res
+    }
+}

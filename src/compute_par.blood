@@ -68,3 +68,94 @@ pub fn matmul_quant_par(
     }
     true
 }
+
+/// Parallel GQA attention: same contract as `qmd.compute.attention`, with
+/// query positions split across the task pool and vectorized value
+/// accumulation.
+pub fn attention_par(
+    q: [f32],
+    k: [f32],
+    v: [f32],
+    seq_len: u64,
+    n_heads: u64,
+    n_kv_heads: u64,
+    head_dim: u64,
+    scale: f32,
+    mask: qmd.compute.AttentionMask,
+    mut out: [f32],
+) -> bool needs { std.tasks.Tasks } {
+    if seq_len == 0u64 || n_heads == 0u64 || n_kv_heads == 0u64 || head_dim == 0u64 {
+        return false
+    }
+    if n_heads % n_kv_heads != 0u64 {
+        return false
+    }
+    let q_len: u64 = seq_len * n_heads * head_dim
+    let kv_len: u64 = seq_len * n_kv_heads * head_dim
+    if q.len() < q_len || k.len() < kv_len || v.len() < kv_len || out.len() < q_len {
+        return false
+    }
+    let group: u64 = n_heads / n_kv_heads
+    let width: u64 = std.tasks.Tasks.width()
+    let chunk: u64 = if seq_len >= width * 2u64 { seq_len / (width * 2u64) } else { 1u64 }
+    let chunk_elems: u64 = chunk * n_heads * head_dim
+    std.tasks.par_for_chunks_mut(mut out[0..q_len], chunk_elems, |ci, mut rows| {
+        let i0: u64 = ci * chunk
+        let ni: u64 = rows.len() / (n_heads * head_dim)
+        let scores: Vec<f32> = qmd.embed_graph.zeros_f32(seq_len)
+        for ii in 0..ni {
+            let i: u64 = i0 + ii
+            for h in 0..n_heads {
+                let kv_h: u64 = h / group
+                let q_off: u64 = (i * n_heads + h) * head_dim
+                let qv: [f32] = q[q_off..q_off + head_dim]
+                let o_base: u64 = ii * n_heads * head_dim + h * head_dim
+                let max_score: f32 = -std.f32.INFINITY
+                let any: bool = false
+                for j in 0..seq_len {
+                    if !qmd.compute.mask_allows(mask, j, i) {
+                        scores[j] = -std.f32.INFINITY
+                        continue
+                    }
+                    let k_off: u64 = (j * n_kv_heads + kv_h) * head_dim
+                    let kv: [f32] = k[k_off..k_off + head_dim]
+                    let s: f32 = qmd.compute.dot_f32(qv, kv) * scale
+                    scores[j] = s
+                    if s > max_score {
+                        max_score = s
+                    }
+                    any = true
+                }
+                for d in 0..head_dim {
+                    rows[o_base + d] = 0.0f32
+                }
+                if !any {
+                    continue
+                }
+                let sum: f32 = 0.0f32
+                for j in 0..seq_len {
+                    if scores[j] == -std.f32.INFINITY {
+                        scores[j] = 0.0f32
+                    } else {
+                        let e: f32 = std.f32.exp(scores[j] - max_score)
+                        scores[j] = e
+                        sum += e
+                    }
+                }
+                if sum == 0.0f32 {
+                    continue
+                }
+                let inv: f32 = 1.0f32 / sum
+                for j in 0..seq_len {
+                    let w: f32 = scores[j] * inv
+                    if w == 0.0f32 {
+                        continue
+                    }
+                    let v_off: u64 = (j * n_kv_heads + kv_h) * head_dim
+                    qmd.compute.axpy_f32(mut rows[o_base..o_base + head_dim], v[v_off..v_off + head_dim], w, head_dim)
+                }
+            }
+        }
+    })
+    true
+}

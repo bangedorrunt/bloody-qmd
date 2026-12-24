@@ -127,15 +127,20 @@ pub fn sample_token(logits: [f32], cfg: SamplerConfig, mut rng: Mt19937) -> u64 
     if cfg.greedy || cfg.temp <= 0.0f32 {
         return argmax_token(logits)
     }
-    let cands: Vec<Cand> = Vec.with_capacity(logits.len())
-    for i in 0..logits.len() {
-        cands.push(Cand { id: i, logit: logits[i] / cfg.temp })
+    let k_req: u64 = if cfg.top_k > 0u64 && cfg.top_k < logits.len() { cfg.top_k } else { logits.len() }
+    let cands: Vec<Cand> = Vec.with_capacity(k_req)
+    if k_req < logits.len() {
+        for i in 0..logits.len() {
+            cands.insert_top_k(Cand { id: i, logit: logits[i] / cfg.temp }, k_req, { (a: Cand, b: Cand) -> bool => if a.logit > b.logit { true } else if a.logit < b.logit { false } else { a.id < b.id } })
+        }
+    } else {
+        for i in 0..logits.len() {
+            cands.push(Cand { id: i, logit: logits[i] / cfg.temp })
+        }
     }
     cands.sort_by({ (a: Cand, b: Cand) -> Ordering => {
         if a.logit > b.logit { .Less } else if a.logit < b.logit { .Greater } else { a.id.cmp(b.id) }
     } })
-    let k: u64 = if cfg.top_k > 0u64 && cfg.top_k < cands.len() { cfg.top_k } else { cands.len() }
-    cands.truncate(k)
     let probs: Vec<f32> = qmd.embed_graph.zeros_f32(cands.len())
     if cfg.top_p < 1.0f32 && cfg.top_p > 0.0f32 {
         let sum: f32 = softmax_cands(cands, mut probs)
