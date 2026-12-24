@@ -878,9 +878,14 @@ priv fn write_wal_template(path: str) -> bool needs { std.sys.Fs } {
     buf[100] = 0x0du8
     buf[105] = 0x10u8
     buf[106] = 0x00u8
+    let tmp: str = "${path}.tmp"
     let ok: bool = try {
-        std.sys.Fs.write(path, buf)?
-        std.sys.Fs.write("${path}-wal", [])?
+        let fd: std.os.Fd = std.sys.Fs.open(tmp, std.sys.OpenHow.Truncate)?
+        defer std.sys.Fs.close_quiet(move fd)
+        std.sys.Fs.write_all(fd, buf)?
+        std.sys.Fs.rename(tmp, path)?
+        let wfd: std.os.Fd = std.sys.Fs.open("${path}-wal", std.sys.OpenHow.Truncate)?
+        defer std.sys.Fs.close_quiet(move wfd)
         true
     } catch {
         std.sys.IoError { .. } => false
