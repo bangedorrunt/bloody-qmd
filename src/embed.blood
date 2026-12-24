@@ -86,7 +86,7 @@ pub fn load_default_gguf() -> qmd.embed_graph.GemmaModel needs { std.sys.Env, st
     }
     let override: Option<str> = std.sys.Env.var("QMD_MAX_TOKENS")
     let cache_dir: str = qmd.config.model_cache_dir()?
-    load_default_gguf_with(model_name, override, cache_dir)
+    load_default_gguf_with(model_name, override, cache_dir)?
 }
 
 /// GGUF-backed embedding engine using the sequential graph.

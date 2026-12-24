@@ -91,7 +91,7 @@ pub fn get_path_in(cache_dir: str, name: str) -> str needs { std.sys.Fs } fails 
 /// Local path of a cached model. Fails if not found.
 pub fn get_path(name: str) -> str needs { std.sys.Env, std.sys.Fs } fails { qmd.error.Error } {
     let dir: str = qmd.config.model_cache_dir()?
-    get_path_in(dir, name)
+    get_path_in(dir, name)?
 }
 
 /// Whether a model is cached locally.
