@@ -786,48 +786,53 @@ pub struct ColumnScan {
     pub hits: Vec<u64>
 }
 
-priv fn tok_matches_single(tok: Vec<u8>, ph: Phrase) -> bool {
-    let want: Vec<u8> = ph.tokens[0].clone()
-    if ph.prefix {
-        if tok_starts_with(tok, want) { return true }
-    } else {
-        if tok_eq(tok, want) { return true }
+priv fn bytes_eq(a: [u8], b: [u8]) -> bool {
+    if a.len() != b.len() { return false }
+    let i: u64 = 0
+    while i < a.len() {
+        if a[i] != b[i] { return false }
+        i += 1u64
     }
-    false
+    true
 }
 
-priv fn scan_emit_single(move tok: Vec<u8>, phrases: Vec<Phrase>, mut hits: Vec<u64>) {
-    let n: u64 = phrases.len()
-    let raw_matched: Vec<bool> = []
+priv fn bytes_starts_with(a: [u8], b: [u8]) -> bool {
+    if a.len() < b.len() { return false }
+    let i: u64 = 0
+    while i < b.len() {
+        if a[i] != b[i] { return false }
+        i += 1u64
+    }
+    true
+}
+
+priv fn scan_token(move tok: Vec<u8>, wants: Vec<Vec<u8>>, prefixes: Vec<bool>, mut hits: Vec<u64>) {
+    let n: u64 = wants.len()
     let need_stem: bool = false
     let pi: u64 = 0
     while pi < n {
-        let ph: Phrase = phrases[pi].clone()
-        let want: Vec<u8> = ph.tokens[0].clone()
-        let matched: bool = tok_matches_single(tok.clone(), ph.clone())
-        raw_matched.push(matched)
-        if !matched && tok.len() >= want.len() && tok.len() <= want.len() + 8u64 && tok.len() > 1u64 && want.len() > 1u64 && tok[1] == want[1] {
+        let want: Vec<u8> = wants[pi].clone()
+        let exact: bool = if prefixes[pi] { bytes_starts_with(tok.view_of(), want.view_of()) } else { bytes_eq(tok.view_of(), want.view_of()) }
+        if exact {
+            hits[pi] += 1u64
+        } else if tok.len() >= want.len() && tok.len() <= want.len() + 8u64 && tok.len() > 1u64 && want.len() > 1u64 && tok[1] == want[1] {
             need_stem = true
         }
         pi += 1u64
     }
-    let stemmed: Vec<u8> = if need_stem {
-        let s: Vec<u8> = tok.clone()
-        fts_porter_stem(mut s)
-        s
-    } else {
-        tok.clone()
-    }
-    pi = 0u64
-    while pi < n {
-        if raw_matched[pi] {
-            hits[pi] += 1u64
-        } else if need_stem {
-            if tok_matches_single(stemmed.clone(), phrases[pi].clone()) {
-                hits[pi] += 1u64
+    if need_stem {
+        let stemmed: Vec<u8> = tok.clone()
+        fts_porter_stem(mut stemmed)
+        pi = 0u64
+        while pi < n {
+            let want: Vec<u8> = wants[pi].clone()
+            let exact: bool = if prefixes[pi] { bytes_starts_with(tok.view_of(), want.view_of()) } else { bytes_eq(tok.view_of(), want.view_of()) }
+            if !exact {
+                let sm: bool = if prefixes[pi] { bytes_starts_with(stemmed.view_of(), want.view_of()) } else { bytes_eq(stemmed.view_of(), want.view_of()) }
+                if sm { hits[pi] += 1u64 }
             }
+            pi += 1u64
         }
-        pi += 1u64
     }
 }
 
@@ -861,6 +866,12 @@ pub fn scan_column(text: str, phrases: Vec<Phrase>) -> ColumnScan {
         }
         return ColumnScan { tokens: n, hits }
     }
+    let wants: Vec<Vec<u8>> = []
+    let prefixes: Vec<bool> = []
+    for ph in phrases.clone() {
+        wants.push(ph.tokens[0].clone())
+        prefixes.push(ph.prefix)
+    }
     let cur: Vec<u8> = [TOKEN_PREFIX]
     let total: u64 = 0
     let i: u64 = 0
@@ -872,14 +883,14 @@ pub fn scan_column(text: str, phrases: Vec<Phrase>) -> ColumnScan {
             if cur.len() <= 32_768u64 { cur.push(b0 + 32u8) }
         } else if cur.len() > 1u64 {
             total += 1u64
-            scan_emit_single(move cur, phrases.clone(), mut hits)
+            scan_token(move cur, wants, prefixes, mut hits)
             cur = [TOKEN_PREFIX]
         }
         i += 1u64
     }
     if cur.len() > 1u64 {
         total += 1u64
-        scan_emit_single(move cur, phrases.clone(), mut hits)
+        scan_token(move cur, wants, prefixes, mut hits)
     }
     ColumnScan { tokens: total, hits }
 }
