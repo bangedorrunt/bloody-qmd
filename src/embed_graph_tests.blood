@@ -191,6 +191,8 @@ test "embed_graph: token limit resolution" {
     assert qmd.embed_graph.default_max_tokens(2048u64, 512u64) == 512u64
     assert qmd.embed_graph.resolve_max_tokens(2048u64, 30000u64, .Some("1024")) == 1024u64
     assert qmd.embed_graph.resolve_max_tokens(2048u64, 30000u64, .Some("bad")) == 2048u64
+    assert qmd.embed_graph.resolve_max_tokens(2048u64, 30000u64, .Some("0")) == 0u64
+    assert qmd.embed_graph.resolve_max_tokens(2048u64, 30000u64, .Some(" 8")) == 2048u64
     assert qmd.embed_graph.resolve_max_tokens(2048u64, 30000u64, .None) == 2048u64
 }
 
@@ -224,7 +226,7 @@ test "embed_graph: tiny model matches reference vectors" {
                     let input: str = c.field("text")?.as_str()?
                     let want_tokens: Vec<u64> = read_u64_array(c.field("tokens")?)?
                     let want_vec: Vec<f32> = read_f32_array(c.field("vector")?)?
-                    let got_tokens: Vec<u64> = qmd.embed_graph.tokenize_for_embed(model, input, 0u64)?
+                    let got_tokens: Vec<u64> = qmd.embed_graph.tokenize_for_embed(model, input, model.max_tokens)?
                     assert got_tokens == want_tokens
                     let got: Vec<f32> = qmd.embed_graph.embed_tokens(model, got_tokens)?
                     assert got.len() == 32u64
@@ -244,7 +246,7 @@ test "embed_graph: tiny model matches reference vectors" {
 test "embed_graph: tiny model parallel matches sequential" {
     provide { qmd.gpu.GpuHost,  std.sys.SystemFs, std.tasks.PoolTasks } {
         let model = qmd.embed_graph.load_gemma_with("fixtures/embed/tiny_embed.gguf")?
-        let tokens: Vec<u64> = qmd.embed_graph.tokenize_for_embed(model, "hello world test hello", 0u64)?
+        let tokens: Vec<u64> = qmd.embed_graph.tokenize_for_embed(model, "hello world test hello", model.max_tokens)?
         let seq: Vec<f32> = qmd.embed_graph.embed_tokens(model, tokens)?
         let par: Vec<f32> = qmd.embed_graph.embed_tokens_par(model, tokens)?
         assert seq.len() == 32u64 && par.len() == 32u64

@@ -1425,3 +1425,228 @@ done < "$OUT/server.err"
         }
     }
 }
+
+test "cli differential: MCP Rust-compatible mode matches Rust qmd (QMD_DIFF=1)" {
+    provide { std.sys.Host } {
+        let gate: Option<str> = std.sys.Env.var("QMD_DIFF")
+        if gate == .Some("1") {
+            let ref_bin: str = std.sys.Env.var("QMD_REF_BIN") ?? "qmd"
+            let blood_bin: str = std.sys.Env.var("QMD_BLOOD_BIN") ?? "./qmd"
+            let tmp = std.r#test.TempDir.with_prefix("qmd-mcp-compat-diff")?
+            defer std.r#test.TempDir.close_quiet(move tmp)
+            let base: str = tmp.path()
+            let notes: str = "${base}/notes"
+            std.sys.Fs.make_dir_all("${notes}/sub")?
+            std.sys.write_text("${notes}/a.md", "# Alpha\n\nalpha beta gamma\n")?
+            std.sys.write_text("${notes}/sub/b.md", "# Beta\n\nbeta delta\n")?
+            let home: str = "${base}/home"
+            std.sys.Fs.make_dir_all(home)?
+            let ref_xdg: str = "${base}/rust"
+            let blood_xdg: str = "${base}/blood"
+            let models: str = "${base}/models"
+            std.sys.Fs.make_dir_all("${ref_xdg}/config")?
+            std.sys.Fs.make_dir_all("${ref_xdg}/cache")?
+            std.sys.Fs.make_dir_all("${blood_xdg}/config")?
+            std.sys.Fs.make_dir_all("${blood_xdg}/cache")?
+            std.sys.Fs.make_dir_all(models)?
+            let path_env: str = std.sys.Env.var("PATH") ?? "/usr/bin:/bin"
+            let tmpdir: str = std.sys.Env.var("TMPDIR") ?? "/tmp"
+            let ref_env: Vec<str> = [
+                "HOME=${home}",
+                "XDG_CONFIG_HOME=${ref_xdg}/config",
+                "XDG_CACHE_HOME=${ref_xdg}/cache",
+                "LLM_CACHE_DIR=${models}",
+                "NO_COLOR=1",
+                "PATH=${path_env}",
+                "TMPDIR=${tmpdir}",
+            ]
+            let blood_env: Vec<str> = [
+                "HOME=${home}",
+                "XDG_CONFIG_HOME=${blood_xdg}/config",
+                "XDG_CACHE_HOME=${blood_xdg}/cache",
+                "LLM_CACHE_DIR=${models}",
+                "NO_COLOR=1",
+                "PATH=${path_env}",
+                "TMPDIR=${tmpdir}",
+                "QMD_MCP_MODE=rust",
+            ]
+            let add_args: Vec<str> = ["collection", "add", notes, "--name", "c", "--mask", "**/*.md"]
+            let _ = run_bin(ref_bin, add_args.clone(), ref_env.clone())?
+            let _ = run_bin(blood_bin, add_args.clone(), blood_env.clone())?
+
+            // ── stdio: every line byte-identical except search scores ──
+            let exact_input: str = r##"{"jsonrpc":"2.0","id":1,"method":"initialize"}
+{"jsonrpc":"2.0","id":"abc","method":"initialize"}
+{"jsonrpc":"2.0","id":null,"method":"initialize"}
+{"jsonrpc":"2.0","id":1.5,"method":"initialize"}
+{"jsonrpc":"2.0","id":{"b":1,"a":2},"method":"initialize"}
+{"jsonrpc":"2.0","id":[1,"x"],"method":"initialize"}
+{"jsonrpc":"2.0","method":"notifications/initialized"}
+{"jsonrpc":"2.0","id":7,"method":"notifications/initialized"}
+{"jsonrpc":"2.0","id":2,"method":"tools/list"}
+{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"qmd_search","arguments":{"query":"zzzz"}}}
+{"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"qmd_search","arguments":{"query":""}}}
+{"jsonrpc":"2.0","id":5,"method":"tools/call","params":{"name":"qmd_get_file","arguments":{"docid":"#e17b32"}}}
+{"jsonrpc":"2.0","id":6,"method":"tools/call","params":{"name":"qmd_collections","arguments":{}}}
+{"jsonrpc":"2.0","id":7,"method":"tools/call","params":{"name":"qmd_status","arguments":{}}}
+{"jsonrpc":"2.0","id":8,"method":"tools/call","params":{"name":"qmd_vsearch","arguments":{"query":"x"}}}
+{"jsonrpc":"2.0","id":9,"method":"tools/call","params":{"name":"qmd_get_file","arguments":{"docid":"nope"}}}
+{"jsonrpc":"2.0","id":10,"method":"tools/call","params":{"name":"qmd_get_file","arguments":{"docid":"c/a.md"}}}
+{"jsonrpc":"2.0","id":11,"method":"tools/call","params":{"name":"qmd_search","arguments":{"query":"alpha","collection":"missing"}}}
+{"jsonrpc":"2.0","id":12,"method":"tools/call","params":{"name":"qmd_search"}}
+{"jsonrpc":"2.0","id":13,"method":"tools/call","params":{"name":"nope","arguments":{}}}
+{"jsonrpc":"2.0","id":14,"method":"tools/call","params":{"name":"qmd_search","arguments":{"query":"!!!"}}}
+{"jsonrpc":"2.0","id":15,"method":"tools/call","params":{"name":"qmd_search","arguments":{"query":"-foo"}}}
+{"jsonrpc":"2.0","id":16,"method":"tools/call","params":{"name":"qmd_search","arguments":{"query":"("}}}
+{"jsonrpc":"2.0","id":17,"method":"tools/call","params":{"name":"qmd_search","arguments":{"query":"*"}}}
+{"jsonrpc":"2.0","id":18,"method":"tools/call","params":{"name":"qmd_search","arguments":{"query":"\"\""}}}
+{"jsonrpc":"2.0","id":19,"method":"tools/call","params":{"name":"qmd_search","arguments":{"query":"\""}}}
+{"jsonrpc":"2.0","id":20,"method":"tools/call","params":{"name":"qmd_search","arguments":{"query":"-foo.bar"}}}
+{"jsonrpc":"2.0","id":21,"method":"tools/call","params":{"name":"qmd_search","arguments":{"query":"--"}}}
+{"jsonrpc":"2.0","id":22,"method":"tools/call"}
+{"jsonrpc":"2.0","id":23,"method":"tools/call","params":null}
+{"jsonrpc":"2.0","id":24,"method":"tools/call","params":[]}
+{"jsonrpc":"2.0","id":25,"method":"tools/call","params":{"name":"qmd_search","arguments":"x"}}
+{"jsonrpc":"2.0","id":26,"method":"bogus"}
+{bad}
+{"jsonrpc":"2.0","id":1}
+{"id":1,"method":"initialize"}
+{"jsonrpc":2,"id":1,"method":"initialize"}
+{"jsonrpc":"2.0","id":1,"method":5}
+{"jsonrpc":"2.0","id":1,"method":"initialize"} trailing
+{"jsonrpc":"2.0","id":13,"method":"tools/list","method":"tools/list"}
+["2.0",12,"tools/list"]
+[]
+null
+"##
+            let exact_path: str = "${base}/mcp-compat-exact.jsonl"
+            std.sys.write_text(exact_path.clone(), exact_input)?
+            let re: std.sys.Output = run_stdin_script(ref_bin, [], ref_env.clone(), exact_path.clone())?
+            let be: std.sys.Output = run_stdin_script(blood_bin, [], blood_env.clone(), exact_path)?
+            let rel: Vec<str> = re.stdout.lines()
+            let bel: Vec<str> = be.stdout.lines()
+            assert rel.len() == 43u64
+            assert bel.len() == 43u64
+            for i in 0..rel.len() {
+                if rel[i] != bel[i] {
+                    dbg("stdio compat line ${i} differs:\nR: ${rel[i]}\nB: ${bel[i]}")
+                    assert false
+                }
+            }
+
+            let score_input: str = r##"{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"qmd_search","arguments":{"query":"alpha"}}}
+{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"qmd_search","arguments":{"query":"alpha","collection":"c","limit":5}}}
+"##
+            let score_path: str = "${base}/mcp-compat-score.jsonl"
+            std.sys.write_text(score_path.clone(), score_input)?
+            let rs: std.sys.Output = run_stdin_script(ref_bin, [], ref_env.clone(), score_path.clone())?
+            let bs: std.sys.Output = run_stdin_script(blood_bin, [], blood_env.clone(), score_path)?
+            let rsl: Vec<str> = rs.stdout.lines()
+            let bsl: Vec<str> = bs.stdout.lines()
+            assert rsl.len() == 2u64
+            assert bsl.len() == 2u64
+            for i in 0..rsl.len() {
+                let rv: std.json.Value = std.json.Value.parse(rsl[i].clone()) ?? std.json.Value.Null
+                let bv: std.json.Value = std.json.Value.parse(bsl[i].clone()) ?? std.json.Value.Null
+                check_ok(compare_search_items(
+                    content_text(json_field(rv, "result")),
+                    content_text(json_field(bv, "result")),
+                    true,
+                ))
+            }
+
+            // ── HTTP: statuses, headers and bodies match Rust axum ──
+            let script: str = r##"#!/bin/sh
+BIN="$1"
+PORT="$2"
+OUT="$3"
+mkdir -p "$OUT"
+"$BIN" mcp --http --port "$PORT" >"$OUT/server.out" 2>"$OUT/server.err" &
+PID=$!
+i=0
+while [ $i -lt 100 ]; do
+  code=$(curl -s -o /dev/null -w '%{http_code}' "http://127.0.0.1:$PORT/health" 2>/dev/null)
+  [ "$code" = "200" ] && break
+  sleep 0.05
+  i=$((i+1))
+done
+emit() {
+  name="$1"; hdr="$2"; body="$3"; status="$4"
+  ct=$(tr -d '\r' < "$hdr" | awk -F': ' 'tolower($1)=="content-type"{print $2; exit}')
+  allow=$(tr -d '\r' < "$hdr" | awk -F': ' 'tolower($1)=="allow"{print $2; exit}')
+  raw=$(cat "$body")
+  printf '%s|%s|%s|%s|%s\n' "$name" "$status" "$ct" "$allow" "$raw"
+}
+status=$(curl -s -D "$OUT/h" -o "$OUT/b" -w '%{http_code}' "http://127.0.0.1:$PORT/health"); emit get_health "$OUT/h" "$OUT/b" "$status"
+curl -s -I "http://127.0.0.1:$PORT/health" > "$OUT/h"; : > "$OUT/b"; status=$(head -n1 "$OUT/h" | awk '{print $2}'); emit head_health "$OUT/h" "$OUT/b" "$status"
+status=$(curl -s -X POST -H 'Content-Type: application/json' --data '{}' -D "$OUT/h" -o "$OUT/b" -w '%{http_code}' "http://127.0.0.1:$PORT/health"); emit post_health "$OUT/h" "$OUT/b" "$status"
+status=$(curl -s -X DELETE -D "$OUT/h" -o "$OUT/b" -w '%{http_code}' "http://127.0.0.1:$PORT/health"); emit delete_health "$OUT/h" "$OUT/b" "$status"
+status=$(curl -s -D "$OUT/h" -o "$OUT/b" -w '%{http_code}' "http://127.0.0.1:$PORT/"); emit get_root "$OUT/h" "$OUT/b" "$status"
+status=$(curl -s -D "$OUT/h" -o "$OUT/b" -w '%{http_code}' "http://127.0.0.1:$PORT/nope"); emit get_nope "$OUT/h" "$OUT/b" "$status"
+status=$(curl -s -X PUT -H 'Content-Type: application/json' --data '{}' -D "$OUT/h" -o "$OUT/b" -w '%{http_code}' "http://127.0.0.1:$PORT/"); emit put_root "$OUT/h" "$OUT/b" "$status"
+status=$(curl -s -X POST -H 'Content-Type:' --data '{"jsonrpc":"2.0","id":1,"method":"initialize"}' -D "$OUT/h" -o "$OUT/b" -w '%{http_code}' "http://127.0.0.1:$PORT/"); emit no_ct "$OUT/h" "$OUT/b" "$status"
+status=$(curl -s -X POST -H 'Content-Type: text/plain' --data '{}' -D "$OUT/h" -o "$OUT/b" -w '%{http_code}' "http://127.0.0.1:$PORT/"); emit text_ct "$OUT/h" "$OUT/b" "$status"
+status=$(curl -s -X POST -H 'Content-Type: application/json' --data '' -D "$OUT/h" -o "$OUT/b" -w '%{http_code}' "http://127.0.0.1:$PORT/"); emit empty_body "$OUT/h" "$OUT/b" "$status"
+status=$(curl -s -X POST -H 'Content-Type: application/json' --data '{bad}' -D "$OUT/h" -o "$OUT/b" -w '%{http_code}' "http://127.0.0.1:$PORT/"); emit bad_json "$OUT/h" "$OUT/b" "$status"
+status=$(curl -s -X POST -H 'Content-Type: application/json' --data '{"jsonrpc":"2.0","id":9,"method":"initialize"} x' -D "$OUT/h" -o "$OUT/b" -w '%{http_code}' "http://127.0.0.1:$PORT/"); emit trailing "$OUT/h" "$OUT/b" "$status"
+post() {
+  name="$1"; data="$2"
+  status=$(curl -s -X POST -H 'Content-Type: application/json' --data "$data" -D "$OUT/h" -o "$OUT/b" -w '%{http_code}' "http://127.0.0.1:$PORT/")
+  emit "$name" "$OUT/h" "$OUT/b" "$status"
+}
+post init '{"jsonrpc":"2.0","id":1,"method":"initialize"}'
+post notif '{"jsonrpc":"2.0","id":3,"method":"notifications/initialized"}'
+post list '{"jsonrpc":"2.0","id":2,"method":"tools/list"}'
+post search_empty '{"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"qmd_search","arguments":{"query":""}}}'
+post search_none '{"jsonrpc":"2.0","id":5,"method":"tools/call","params":{"name":"qmd_search","arguments":{"query":"zzzz"}}}'
+post search_hit '{"jsonrpc":"2.0","id":6,"method":"tools/call","params":{"name":"qmd_search","arguments":{"query":"alpha"}}}'
+post get_file '{"jsonrpc":"2.0","id":7,"method":"tools/call","params":{"name":"qmd_get_file","arguments":{"docid":"#e17b32"}}}'
+post collections '{"jsonrpc":"2.0","id":8,"method":"tools/call","params":{"name":"qmd_collections","arguments":{}}}'
+post status '{"jsonrpc":"2.0","id":9,"method":"tools/call","params":{"name":"qmd_status","arguments":{}}}'
+post vsearch '{"jsonrpc":"2.0","id":10,"method":"tools/call","params":{"name":"qmd_vsearch","arguments":{"query":"alpha"}}}'
+post query '{"jsonrpc":"2.0","id":11,"method":"tools/call","params":{"name":"qmd_query","arguments":{"query":"alpha"}}}'
+post multi_get '{"jsonrpc":"2.0","id":12,"method":"tools/call","params":{"name":"qmd_multi_get","arguments":{"pattern":"*.md","max_bytes":1024}}}'
+post params_null '{"jsonrpc":"2.0","id":13,"method":"tools/call","params":null}'
+post params_missing '{"jsonrpc":"2.0","id":14,"method":"tools/call"}'
+post unknown_tool '{"jsonrpc":"2.0","id":15,"method":"tools/call","params":{"name":"nope","arguments":{}}}'
+post unknown_method '{"jsonrpc":"2.0","id":16,"method":"nope"}'
+status=$(curl -s -X POST -H 'Content-Type: application/json' --data '{}' -D "$OUT/h" -o "$OUT/b" -w '%{http_code}' "http://127.0.0.1:$PORT/nope"); emit post_nope "$OUT/h" "$OUT/b" "$status"
+kill "$PID" 2>/dev/null
+wait "$PID" 2>/dev/null
+"##
+            let script_path: str = "${base}/http_compat_probe.sh"
+            std.sys.write_text(script_path.clone(), script)?
+            let port: str = "39124"
+            let r_res: std.sys.Output = run_shell_file(script_path.clone(), [ref_bin, port.clone(), base.clone()], ref_env)?
+            let b_res: std.sys.Output = run_shell_file(script_path.clone(), [blood_bin, port.clone(), base.clone()], blood_env)?
+            let r_lines: Vec<str> = r_res.stdout.lines()
+            let b_lines: Vec<str> = b_res.stdout.lines()
+            assert r_lines.len() == b_lines.len()
+            let names: Vec<str> = ["get_health", "head_health", "post_health", "delete_health", "get_root", "get_nope", "put_root", "no_ct", "text_ct", "empty_body", "bad_json", "trailing", "init", "notif", "list", "search_empty", "search_none", "search_hit", "get_file", "collections", "status", "vsearch", "query", "multi_get", "params_null", "params_missing", "unknown_tool", "unknown_method", "post_nope"]
+            for name in names {
+                assert http_status(r_lines.clone(), name.clone()) == http_status(b_lines.clone(), name.clone())
+                assert http_ct(r_lines.clone(), name.clone()) == http_ct(b_lines.clone(), name.clone())
+                assert http_allow(r_lines.clone(), name.clone()) == http_allow(b_lines.clone(), name.clone())
+                if name == "search_hit" {
+                    check_ok(compare_search_items(
+                        content_text(http_result(r_lines.clone(), name.clone())),
+                        content_text(http_result(b_lines.clone(), name.clone())),
+                        false,
+                    ))
+                } else if name == "multi_get" {
+                    check_ok(compare_multi_get_items(
+                        content_text(http_result(r_lines.clone(), name.clone())),
+                        content_text(http_result(b_lines.clone(), name.clone())),
+                    ))
+                } else {
+                    if http_body(r_lines.clone(), name.clone()) != http_body(b_lines.clone(), name.clone()) {
+                        dbg("http compat ${name} differs:\nR: ${http_body(r_lines.clone(), name.clone())}\nB: ${http_body(b_lines.clone(), name.clone())}")
+                        assert false
+                    }
+                }
+            }
+        } else {
+            assert gate != .Some("1")
+        }
+    }
+}

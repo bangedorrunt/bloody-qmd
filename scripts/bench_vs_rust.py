@@ -168,18 +168,17 @@ def engine_bench(samples, root):
     results["rerank_20"] = {"rust": statistics.median(rust_r), "blood": statistics.median(blood_r),
                             "rust_samples": rust_r, "blood_samples": blood_r}
 
-    # generate: 300 tokens
-    rust_g, blood_g, blood_e2e = [], [], []
+    # generate: 300 tokens, end-to-end on both sides (tokenize + prefill +
+    # sample/decode loop; Blood also detokenizes).
+    rust_g, blood_e2e = [], []
     for _ in range(samples):
         _, err = run_rust_harness("generate", gen_model, 1, 300)
         rust_g.append(parse_generate_rust(err))
         _, text = run_blood_bench("src/bench_generate_tests.blood", "/tmp/qmd_generate_bench.txt")
-        g, e = parse_generate_blood(text)
-        blood_g.append(g); blood_e2e.append(e)
-    results["generate_300"] = {"rust": statistics.median(rust_g), "blood": statistics.median(blood_g),
-                               "rust_samples": rust_g, "blood_samples": blood_g}
-    results["generate_300_e2e"] = {"rust": None, "blood": statistics.median(blood_e2e),
-                                   "blood_samples": blood_e2e}
+        _g, e = parse_generate_blood(text)
+        blood_e2e.append(e)
+    results["generate_300"] = {"rust": statistics.median(rust_g), "blood": statistics.median(blood_e2e),
+                               "rust_samples": rust_g, "blood_samples": blood_e2e}
     return results
 
 

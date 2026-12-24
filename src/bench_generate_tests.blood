@@ -54,6 +54,7 @@ test "bench_generate: 300 tokens sequential vs row-parallel" {
             let hd: [f32] = hidden.slice_mut(0u64, model.cfg.embd)
             assert qmd.generate_graph.forward_prefill_impl(model, toks, 0u64, mut hd)
         }
+        let t2b: u64 = std.perf.now_ns()
         for step in 0..n_gen {
             let ld: [f32] = logits.slice_mut(0u64, model.cfg.vocab_size)
             assert qmd.generate_graph.forward_token_impl(model, mut cache_par, tok_fixed, n_prompt + step, rope, true, mut ld)
@@ -74,14 +75,47 @@ test "bench_generate: 300 tokens sequential vs row-parallel" {
             qmd.sampler.SamplerConfig.default(),
         )?
         let t5: u64 = std.perf.now_ns()
+        let srng: qmd.sampler.Mt19937 = qmd.sampler.mt19937_new(42u32)
+        let ts0: u64 = std.perf.now_ns()
+        for _ in 0..n_gen {
+            let _ = qmd.sampler.sample_token(logits, qmd.sampler.SamplerConfig.default(), mut srng)
+        }
+        let ts1: u64 = std.perf.now_ns()
+        let sample_ms: f64 = (ts1 - ts0).to_f64() / 1_000_000.0
+        let all: [u8] = model.file.data.view_of()
+        let emb2: Vec<f32> = qmd.embed_graph.zeros_f32(model.cfg.embd)
+        let tl0: u64 = std.perf.now_ns()
+        for i in 0..n_gen {
+            let ed2: [f32] = emb2.slice_mut(0u64, model.cfg.embd)
+            let _ = qmd.rerank_graph.lookup_row(all, model.token_embd, toks[i % n_prompt], model.cfg.embd, mut ed2)
+        }
+        let tl1: u64 = std.perf.now_ns()
+        let lookup_ms: f64 = (tl1 - tl0).to_f64() / 1_000_000.0
+        let tt0: u64 = std.perf.now_ns()
+        let pcs: str = ""
+        for i in 0..n_gen {
+            pcs = qmd.tokenizer.token_to_piece(model.vocab, toks[i % n_prompt], true)
+        }
+        let tt1: u64 = std.perf.now_ns()
+        let piece_ms: f64 = (tt1 - tt0).to_f64() / 1_000_000.0
+        let gl2: Vec<f32> = qmd.embed_graph.zeros_f32(model.cfg.vocab_size)
+        let td0: u64 = std.perf.now_ns()
+        for i in 0..n_gen {
+            let lds: [f32] = gl2.slice_mut(0u64, model.cfg.vocab_size)
+            let _ = qmd.gpu.Gpu.qwen3_decode(model.gpu_model, emb2, n_prompt + i, mut lds)
+        }
+        let td1: u64 = std.perf.now_ns()
+        let dec300_ms: f64 = (td1 - td0).to_f64() / 1_000_000.0
 
         let seq_ms: f64 = (t1 - t0).to_f64() / 1_000_000.0
         let par_ms: f64 = (t3 - t2).to_f64() / 1_000_000.0
+        let prefill_ms: f64 = (t2b - t2).to_f64() / 1_000_000.0
+        let decode_ms: f64 = (t3 - t2b).to_f64() / 1_000_000.0
         let e2e_ms: f64 = (t5 - t4).to_f64() / 1_000_000.0
         let speedup: f64 = seq_ms / par_ms
         let seq_tps: f64 = n_gen.to_f64() / (seq_ms / 1000.0)
         let par_tps: f64 = n_gen.to_f64() / (par_ms / 1000.0)
-        let msg: str = "threads=${width}\n300 tokens (prompt ${n_prompt} tokens, decode incl. logits): sequential ${seq_ms} ms (${seq_tps} tok/s), row-parallel ${par_ms} ms (${par_tps} tok/s), speedup ${speedup}x, max logit diff ${max_diff}\nend-to-end generate_text_par (default sampler, ${res.tokens.len()} tokens): ${e2e_ms} ms\n"
+        let msg: str = "threads=${width}\n300 tokens (prompt ${n_prompt} tokens, decode incl. logits): sequential ${seq_ms} ms (${seq_tps} tok/s), row-parallel ${par_ms} ms (${par_tps} tok/s), prefill ${prefill_ms} ms, decode ${decode_ms} ms, speedup ${speedup}x, max logit diff ${max_diff}\nend-to-end generate_text_par (default sampler, ${res.tokens.len()} tokens): ${e2e_ms} ms (sample ${sample_ms} ms, lookup ${lookup_ms} ms, piece ${piece_ms} ms, dec300 ${dec300_ms} ms, ${pcs.len()} chars)\n"
         std.sys.write_text("/tmp/qmd_generate_bench.txt", msg)?
         let _x = dbg(msg)
     }

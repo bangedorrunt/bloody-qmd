@@ -61,6 +61,27 @@ test "config: parse_llm_toml defaults and unknown keys" {
     assert cfg.embed_mode == .None
 }
 
+test "config: parse_llm_toml matches toml crate fallback and escape rules" {
+    let invalid = qmd.config.parse_llm_toml("mode = \"remote\"\nnot toml at all\n")
+    assert invalid.mode == qmd.config.LlmMode.Local
+    assert invalid.base_url == .None
+    let table = qmd.config.parse_llm_toml("[llm]\nmode = \"remote\"\nbase_url = \"http://x\"\n")
+    assert table.mode == qmd.config.LlmMode.Local
+    assert table.base_url == .None
+    let upper = qmd.config.parse_llm_toml("mode = \"REMOTE\"\nbase_url = \"http://x\"\n")
+    assert upper.mode == qmd.config.LlmMode.Local
+    assert upper.base_url == .None
+    let wrong_type = qmd.config.parse_llm_toml("mode = \"remote\"\nbase_url = 123\n")
+    assert wrong_type.mode == qmd.config.LlmMode.Local
+    assert wrong_type.base_url == .None
+    let escaped = qmd.config.parse_llm_toml("mode = \"remote\"\napi_key = \"a\\tb\"\nmodel = \"a\\u0041b\"\n")
+    assert escaped.mode == qmd.config.LlmMode.Remote
+    assert escaped.api_key == .Some("a\tb")
+    assert escaped.model == "aAb"
+    let top_and_table = qmd.config.parse_llm_toml("mode = \"remote\"\n[llm]\nmode = \"local\"\n")
+    assert top_and_table.mode == qmd.config.LlmMode.Remote
+}
+
 test "config: apply_env_with overlays environment" {
     let base = qmd.config.LlmConfig { model: "file-model", base_url: .Some("http://file") }
     let cfg = qmd.config.apply_env_with(mut base, { name: str => match name {

@@ -119,6 +119,91 @@ priv fn softmax_cands(cands: [Cand], mut probs: [f32]) -> f32 {
     sum
 }
 
+priv fn heap_insert(mut cands: Vec<Cand>, c: Cand, k_req: u64) {
+    let n: u64 = cands.len()
+    if n < k_req {
+        cands.push(c)
+        let j: u64 = n
+        while j > 0u64 {
+            let p: u64 = (j - 1u64) / 2u64
+            let pv: Cand = cands[p]
+            if pv.logit > c.logit || (pv.logit == c.logit && pv.id < c.id) {
+                cands[j] = pv
+                cands[p] = c
+                j = p
+            } else {
+                break
+            }
+        }
+    } else {
+        let root: Cand = cands[0]
+        if c.logit > root.logit || (c.logit == root.logit && c.id < root.id) {
+            cands[0] = c
+            let j: u64 = 0u64
+            while true {
+                let l: u64 = j * 2u64 + 1u64
+                if l >= k_req {
+                    break
+                }
+                let r: u64 = l + 1u64
+                let lv: Cand = cands[l]
+                let child: u64 = if r < k_req {
+                    let rv: Cand = cands[r]
+                    if lv.logit > rv.logit || (lv.logit == rv.logit && lv.id < rv.id) { r } else { l }
+                } else {
+                    l
+                }
+                let cv: Cand = cands[child]
+                if c.logit > cv.logit || (c.logit == cv.logit && c.id < cv.id) {
+                    cands[j] = cv
+                    cands[child] = c
+                    j = child
+                } else {
+                    break
+                }
+            }
+        }
+    }
+}
+
+priv fn finish_sample(mut cands: Vec<Cand>, cfg: SamplerConfig, mut rng: Mt19937) -> u64 {
+    cands.sort_by({ (a: Cand, b: Cand) -> Ordering => {
+        if a.logit > b.logit { .Less } else if a.logit < b.logit { .Greater } else { a.id.cmp(b.id) }
+    } })
+    let probs: Vec<f32> = qmd.embed_graph.zeros_f32(cands.len())
+    if cfg.top_p < 1.0f32 && cfg.top_p > 0.0f32 {
+        let sum: f32 = softmax_cands(cands, mut probs)
+        if sum > 0.0f32 {
+            let cum: f32 = 0.0f32
+            let last_idx: u64 = cands.len()
+            for i in 0..cands.len() {
+                cum += probs[i] / sum
+                if cum >= cfg.top_p {
+                    last_idx = i + 1u64
+                    break
+                }
+            }
+            cands.truncate(last_idx)
+        }
+    }
+    let sum: f32 = softmax_cands(cands, mut probs)
+    if sum <= 0.0f32 {
+        return cands[0].id
+    }
+    let rnd: f64 = uniform_double(mut rng)
+    let target: f64 = sum.to_f64() * rnd
+    let run: f64 = 0.0f64
+    let selected: u64 = cands.len() - 1u64
+    for i in 0..cands.len() {
+        run += probs[i].to_f64()
+        if run >= target {
+            selected = i
+            break
+        }
+    }
+    cands[selected].id
+}
+
 /// Sample one token from `logits` with the configured chain.
 pub fn sample_token(logits: [f32], cfg: SamplerConfig, mut rng: Mt19937) -> u64 {
     if logits.len() == 0u64 {
@@ -182,39 +267,106 @@ pub fn sample_token(logits: [f32], cfg: SamplerConfig, mut rng: Mt19937) -> u64 
             cands.push(Cand { id: i, logit: logits[i] / cfg.temp })
         }
     }
-    cands.sort_by({ (a: Cand, b: Cand) -> Ordering => {
-        if a.logit > b.logit { .Less } else if a.logit < b.logit { .Greater } else { a.id.cmp(b.id) }
-    } })
-    let probs: Vec<f32> = qmd.embed_graph.zeros_f32(cands.len())
-    if cfg.top_p < 1.0f32 && cfg.top_p > 0.0f32 {
-        let sum: f32 = softmax_cands(cands, mut probs)
-        if sum > 0.0f32 {
-            let cum: f32 = 0.0f32
-            let last_idx: u64 = cands.len()
-            for i in 0..cands.len() {
-                cum += probs[i] / sum
-                if cum >= cfg.top_p {
-                    last_idx = i + 1u64
-                    break
+    finish_sample(mut cands, cfg, mut rng)
+}
+
+/// Parallel top-k scan: each worker keeps a local min-heap over its chunk and
+/// the main thread merges the per-chunk heaps with the same total order, so
+/// the candidate set and sampled token match `sample_token` exactly.
+pub fn sample_token_par(logits: [f32], cfg: SamplerConfig, mut rng: Mt19937) -> u64 needs { std.tasks.Tasks } {
+    if logits.len() == 0u64 {
+        return 0u64
+    }
+    if cfg.greedy || cfg.temp <= 0.0f32 {
+        return argmax_token(logits)
+    }
+    let k_req: u64 = if cfg.top_k > 0u64 && cfg.top_k < logits.len() { cfg.top_k } else { logits.len() }
+    if k_req >= logits.len() {
+        let cands: Vec<Cand> = Vec.with_capacity(k_req)
+        for i in 0..logits.len() {
+            cands.push(Cand { id: i, logit: logits[i] / cfg.temp })
+        }
+        return finish_sample(mut cands, cfg, mut rng)
+    }
+    let n: u64 = logits.len()
+    let width: u64 = std.tasks.Tasks.width()
+    let w: u64 = if width < 1u64 { 1u64 } else { width }
+    let chunk: u64 = (n + w - 1u64) / w
+    let scratch: Vec<f32> = qmd.embed_graph.zeros_f32(w * k_req * 2u64)
+    std.tasks.par_for_chunks_mut(mut scratch[0..w * k_req * 2u64], k_req * 2u64, |ci, mut rows| {
+        let i0: u64 = ci * chunk
+        let i1: u64 = std.num.min(n, i0 + chunk)
+        let local: Vec<Cand> = Vec.with_capacity(k_req)
+        if i0 < i1 {
+            for i in i0..i1 {
+                let c: Cand = Cand { id: i, logit: logits[i] / cfg.temp }
+                let n: u64 = local.len()
+                if n < k_req {
+                    local.push(c)
+                    let j: u64 = n
+                    while j > 0u64 {
+                        let p: u64 = (j - 1u64) / 2u64
+                        let pv: Cand = local[p]
+                        if pv.logit > c.logit || (pv.logit == c.logit && pv.id < c.id) {
+                            local[j] = pv
+                            local[p] = c
+                            j = p
+                        } else {
+                            break
+                        }
+                    }
+                } else {
+                    let root: Cand = local[0]
+                    if c.logit > root.logit || (c.logit == root.logit && c.id < root.id) {
+                        local[0] = c
+                        let j: u64 = 0u64
+                        while true {
+                            let l: u64 = j * 2u64 + 1u64
+                            if l >= k_req {
+                                break
+                            }
+                            let r: u64 = l + 1u64
+                            let lv: Cand = local[l]
+                            let child: u64 = if r < k_req {
+                                let rv: Cand = local[r]
+                                if lv.logit > rv.logit || (lv.logit == rv.logit && lv.id < rv.id) { r } else { l }
+                            } else {
+                                l
+                            }
+                            let cv: Cand = local[child]
+                            if c.logit > cv.logit || (c.logit == cv.logit && c.id < cv.id) {
+                                local[j] = cv
+                                local[child] = c
+                                j = child
+                            } else {
+                                break
+                            }
+                        }
+                    }
                 }
             }
-            cands.truncate(last_idx)
+        }
+        let m: u64 = local.len()
+        for j in 0..k_req {
+            if j < m {
+                rows[j * 2u64] = local[j].logit
+                rows[j * 2u64 + 1u64] = local[j].id.to_f32()
+            } else {
+                rows[j * 2u64] = -std.f32.INFINITY
+                rows[j * 2u64 + 1u64] = 0.0f32
+            }
+        }
+    })
+    let cands: Vec<Cand> = Vec.with_capacity(k_req)
+    for ci in 0..w {
+        for j in 0..k_req {
+            let l: f32 = scratch[(ci * k_req + j) * 2u64]
+            if l == -std.f32.INFINITY {
+                continue
+            }
+            let id: u64 = scratch[(ci * k_req + j) * 2u64 + 1u64].to_u64()
+            heap_insert(mut cands, Cand { id, logit: l }, k_req)
         }
     }
-    let sum: f32 = softmax_cands(cands, mut probs)
-    if sum <= 0.0f32 {
-        return cands[0].id
-    }
-    let rnd: f64 = uniform_double(mut rng)
-    let target: f64 = sum.to_f64() * rnd
-    let run: f64 = 0.0f64
-    let selected: u64 = cands.len() - 1u64
-    for i in 0..cands.len() {
-        run += probs[i].to_f64()
-        if run >= target {
-            selected = i
-            break
-        }
-    }
-    cands[selected].id
+    finish_sample(mut cands, cfg, mut rng)
 }

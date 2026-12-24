@@ -111,6 +111,36 @@ test "search_flows: valid FTS query with no hits falls back to semantic" {
     }
 }
 
+test "search_flows: fallback note escapes like Rust Debug and empty query returns no results" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, qmd.search_flows_tests.FlowEmbedding([1.0f32, 0.0f32]), qmd.generate.NoopGeneration, qmd.rerank.NoopRerank } {
+        let store = open_mem()?
+        defer qmd.store.Store.close(move store)
+        insert_doc(mut store, "c", "a.md", "Alpha", "alpha beta gamma", .Some([1.0f32, 0.0f32]))?
+        let out = qmd.search_flows.search_flow(mut store, qmd.search_flows.SearchRequest {
+            query: "\"unclosed",
+            collections: ["c"],
+            limit: 10u64,
+        })?
+        assert out.notes.len() == 1u64
+        assert out.notes[0] == "note: FTS returned no results for \"\\\"unclosed\"; falling back to semantic search"
+        assert qmd.search_flows.debug_quote("a\\b\tc\nd\u{1}e") == "\"a\\\\b\\tc\\nd\\u{1}e\""
+    }
+}
+
+test "search_flows: empty query returns no results instead of failing" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, qmd.search_flows_tests.FailingEmbedding, qmd.generate.NoopGeneration, qmd.rerank.NoopRerank } {
+        let store = open_mem()?
+        defer qmd.store.Store.close(move store)
+        insert_doc(mut store, "c", "a.md", "Alpha", "alpha beta gamma", .Some([1.0f32, 0.0f32]))?
+        let empty = qmd.search_flows.query_flow(mut store, qmd.search_flows.SearchRequest {
+            query: "   ",
+            collections: ["c"],
+            limit: 10u64,
+        })?
+        assert empty.results.len() == 0u64
+    }
+}
+
 test "search_flows: deep search and multi-collection dedupe/sort/truncate" {
     provide { std.sys.MemFs, std.sys.Clock.Fixed, qmd.search_flows_tests.FlowEmbedding([1.0f32, 0.0f32]), qmd.generate.NoopGeneration, qmd.search_flows_tests.FlowRerank } {
         let store = open_mem()?
@@ -182,6 +212,19 @@ test "search_flows: full loads bodies and embed_flow embeds unembedded docs" {
         let forced = qmd.search_flows.embed_flow(mut store, qmd.search_flows.EmbedOptions { force: true })?
         assert forced.cleared == 1u64
         assert forced.embedded == 1u64
+    }
+}
+
+test "search_flows: embed_flow honors a precomputed deadline and prints Rust timeout message" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Env.Empty, qmd.search_flows_tests.FlowEmbedding([0.5f32, 0.5f32]) } {
+        let store = open_mem()?
+        defer qmd.store.Store.close(move store)
+        insert_doc(mut store, "c", "a.md", "Alpha", "alpha beta gamma", .None)?
+        let report = qmd.search_flows.embed_flow(mut store, qmd.search_flows.EmbedOptions { timeout_minutes: 0u64, deadline: .Some(0u64) })?
+        assert report.total == 1u64
+        assert report.embedded == 0u64
+        assert report.skipped == 1u64
+        assert report.messages.contains("\nEmbed timeout (0m) reached — 0 documents skipped. Re-run `qmd embed` to continue.")
     }
 }
 

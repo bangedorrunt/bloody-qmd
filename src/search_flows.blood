@@ -27,6 +27,7 @@ pub struct SearchFlowResult {
 pub struct EmbedOptions {
     pub force: bool = false
     pub timeout_minutes: u64 = 30u64
+    pub deadline: Option<u64> = .None
 }
 
 /// Summary of an embed run.
@@ -167,7 +168,7 @@ pub fn search_fts_phase(
     if fts_valid {
         let fts_results: Vec<qmd.document.SearchResult> = run_fts_plain(mut store, req.query, req.collections, req.limit)?
         if fts_results.len() == 0u64 {
-            let notes: Vec<str> = ["note: FTS returned no results for \"${req.query}\"; falling back to semantic search"]
+            let notes: Vec<str> = ["note: FTS returned no results for ${debug_quote(req.query)}; falling back to semantic search"]
             let next: SearchRequest = SearchRequest {
                 query: req.query.clone(),
                 collections: req.collections.clone(),
@@ -200,9 +201,6 @@ pub fn search_semantic_flow(
 ) -> SearchFlowResult
 needs { std.sys.Fs, std.sys.Clock, qmd.embed.EmbeddingEngine, qmd.generate.GenerationEngine, qmd.rerank.RerankEngine }
 fails { qmd.error.Error } {
-    if req.query.trim().is_empty() {
-        fail qmd.error.Error.Context("query is empty")
-    }
     let opts: qmd.store.SearchOptions = qmd.store.SearchOptions {}
     let results: Vec<qmd.document.SearchResult> = run_fts(
         mut store,
@@ -314,7 +312,7 @@ fails { qmd.error.Error } {
     search_semantic_flow(mut store, req)?
 }
 
-priv fn embed_deadline(timeout_minutes: u64) -> Option<u64> needs { std.sys.Clock, std.sys.Env } {
+pub fn embed_deadline(timeout_minutes: u64) -> Option<u64> needs { std.sys.Clock, std.sys.Env } {
     let max_ms: Option<u64> = if timeout_minutes > 0u64 {
         .Some(timeout_minutes * 60u64 * 1000u64)
     } else {
@@ -333,6 +331,45 @@ priv fn embed_deadline(timeout_minutes: u64) -> Option<u64> needs { std.sys.Cloc
         .Some(ms) => .Some(std.u64.saturating_add(std.sys.Clock.now(), std.u64.saturating_mul(ms, 1_000_000u64))),
         .None => .None,
     }
+}
+
+
+/// Format a string like Rust's `{:?}` (str Debug).
+pub fn debug_quote(s: str) -> str {
+    let out: str = "\""
+    for c in s.chars() {
+        if c == 0x00u32 { out.push("\\0") }
+        else if c == 0x09u32 { out.push("\\t") }
+        else if c == 0x0au32 { out.push("\\n") }
+        else if c == 0x0du32 { out.push("\\r") }
+        else if c == 0x22u32 { out.push("\\\"") }
+        else if c == 0x5cu32 { out.push("\\\\") }
+        else if c < 0x20u32 || c == 0x7fu32 {
+            out.push("\\u{")
+            let hex: str = "0123456789abcdef"
+            let digits: Vec<u32> = []
+            let v: u32 = c
+            if v == 0u32 {
+                digits.push(0u32)
+            } else {
+                let x: u32 = v
+                while x > 0u32 {
+                    digits.push(x & 0x0fu32)
+                    x = x >> 4u32
+                }
+            }
+            let i: u64 = digits.len()
+            while i > 0u64 {
+                i -= 1u64
+                let d: u64 = digits[i].to_u64()
+                out.push(hex[d..d + 1u64].clone())
+            }
+            out.push("}")
+        }
+        else { out.push(std.text.from_scalar(c)) }
+    }
+    out.push("\"")
+    out
 }
 
 /// `qmd embed`: embed unembedded documents, optionally clearing first.
@@ -357,7 +394,7 @@ fails { qmd.error.Error } {
     report.messages.push("Loading embedding model…")
     let model_name: str = qmd.model.EMBED.filename
     let now: str = qmd.store.now_rfc3339()
-    let deadline: Option<u64> = embed_deadline(opts.timeout_minutes)
+    let deadline: Option<u64> = opts.deadline
     let chunker: qmd.chunk.Chunker = qmd.chunk.Chunker.default()
     let cfg: qmd.collections.Config = qmd.store.Store.config_snapshot(store)
     let processed: u64 = 0
@@ -366,7 +403,7 @@ fails { qmd.error.Error } {
             let now_ns: u64 = std.sys.Clock.now()
             if now_ns >= dl {
                 report.skipped = report.total - processed
-                report.messages.push("Timeout reached; remaining documents skipped.")
+                report.messages.push("\nEmbed timeout (${opts.timeout_minutes}m) reached — 0 documents skipped. Re-run `qmd embed` to continue.")
                 break
             }
         }

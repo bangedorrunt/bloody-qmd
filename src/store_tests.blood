@@ -113,6 +113,25 @@ test "store: snapshot, verify and overwrite" {
     }
 }
 
+test "store: snapshot and verify on a large index" {
+    provide { std.sys.MemFs } {
+        let store = open_mem()?
+        defer qmd.store.Store.close(move store)
+        for i in 0..2000u64 {
+            let body = "alpha beta gamma delta epsilon zeta eta theta iota kappa lambda mu nu xi omicron pi rho sigma tau upsilon phi chi psi omega doc ${i} ${i * 7u64}"
+            let hash = qmd.ingest.hash_content(body.clone())
+            qmd.store.Store.insert_content(mut store, hash.clone(), body, .None, "2026-01-01T00:00:00Z")?
+            qmd.store.Store.insert_document(mut store, qmd.store.NewDocument { collection: "c", path: "d${i}.md", title: "D${i}", hash: hash.clone(), created_at: "2026-01-01T00:00:00Z", modified_at: "2026-01-01T00:00:00Z" })?
+        }
+        qmd.store.Store.snapshot(mut store, "/big.sqlite")?
+        assert qmd.store.Store.verify_snapshot("/big.sqlite")? == "ok"
+        let entries = std.sys.Fs.list("/")?
+        for e in entries {
+            assert !e.name.starts_with("big.sqlite-")
+        }
+    }
+}
+
 test "store: backup creates .bak file and prunes to five" {
     provide { std.sys.MemFs } {
         std.sys.write_text("/index.sqlite", "hello")?
@@ -450,6 +469,50 @@ test "store: FTS context refresh and direct context update" {
         assert cleared == 1u64
         let gone = qmd.store.Store.search_fts(mut store, "xanaducontexttoken", 10u64, .None)?
         assert gone.len() == 0u64
+    }
+}
+
+test "store: reads resolve context from live config without a write" {
+    provide { std.sys.MemFs } {
+        let ctx: Map<str, str> = Map.new<str, str>()
+        ctx.insert("/docs", "Old context")
+        let colls: Map<str, qmd.collections.Collection> = Map.new<str, qmd.collections.Collection>()
+        colls.insert("docs", qmd.collections.Collection { path: "/docs", pattern: "**/*.md", context: .Some(ctx) })
+        let store = qmd.store.Store.open_path_with("/t.sqlite", qmd.collections.Config { collections: colls }, 0u64)?
+        defer qmd.store.Store.close(move store)
+        let body = "alpha beta gamma"
+        let hash = qmd.ingest.hash_content(body)
+        qmd.store.Store.insert_content(mut store, hash, body, .None, "2026-01-01T00:00:00Z")?
+        qmd.store.Store.insert_document(mut store, qmd.store.NewDocument { collection: "docs", path: "docs/a.md", title: "A", hash: hash.clone(), created_at: "2026-01-01T00:00:00Z", modified_at: "2026-01-01T00:00:00Z" })?
+        let chunks: Vec<qmd.store.ChunkEmbedding> = [qmd.store.ChunkEmbedding.new(0u64, [1.0f32, 0.0f32])]
+        qmd.store.Store.replace_embeddings_for_hash(mut store, hash, chunks, "m", "2026-01-01T00:00:00Z")?
+        match qmd.store.Store.get_document(mut store, "docs", "docs/a.md")? {
+            .Some(d) => assert d.context == .Some("Old context"),
+            .None => assert false,
+        }
+        let ctx2: Map<str, str> = Map.new<str, str>()
+        ctx2.insert("/docs", "New context")
+        let colls2: Map<str, qmd.collections.Collection> = Map.new<str, qmd.collections.Collection>()
+        colls2.insert("docs", qmd.collections.Collection { path: "/docs", pattern: "**/*.md", context: .Some(ctx2) })
+        qmd.store.Store.set_config(mut store, qmd.collections.Config { collections: colls2 })
+        match qmd.store.Store.get_document(mut store, "docs", "docs/a.md")? {
+            .Some(d) => assert d.context == .Some("New context"),
+            .None => assert false,
+        }
+        let fts = qmd.store.Store.search_fts(mut store, "alpha", 10u64, .None)?
+        assert fts.len() == 1u64
+        assert fts[0].doc.context == .Some("New context")
+        let vec = qmd.store.Store.search_vec(mut store, [1.0f32, 0.0f32], 10u64, .None)?
+        assert vec.len() == 1u64
+        assert vec[0].doc.context == .Some("New context")
+        let glob = qmd.store.Store.match_files_by_glob(mut store, "**/*.md")?
+        assert glob.len() == 1u64
+        assert glob[0].context == .Some("New context")
+        qmd.store.Store.set_config(mut store, qmd.collections.Config {})
+        match qmd.store.Store.get_document(mut store, "docs", "docs/a.md")? {
+            .Some(d) => assert d.context == .None,
+            .None => assert false,
+        }
     }
 }
 

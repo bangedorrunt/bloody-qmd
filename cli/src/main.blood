@@ -50,7 +50,10 @@ pub fn main() -> u8 {
                                 },
                                 .Ok(build) => {
                                     let notes: Vec<str> = build.notes.clone()
-                                    let _ = qmd.cli.main.print_notes(notes) ?? ()
+                                    let note_repeat: u64 = if req.collections.len() > 1u64 { req.collections.len() } else { 1u64 }
+                                    for _ in 0..note_repeat {
+                                        let _ = qmd.cli.main.print_notes(notes.clone()) ?? ()
+                                    }
                                     let store_res: Result<qmd.store.Store, qmd.error.Error> = try {
                                         .Ok(qmd.store.Store.with_index(index)?)
                                     } catch {
@@ -127,7 +130,10 @@ pub fn main() -> u8 {
                                 .Err(e) => qmd.cli.main.report_error(e),
                                 .Ok(build) => {
                                     let notes: Vec<str> = build.notes.clone()
-                                    let _ = qmd.cli.main.print_notes(notes) ?? ()
+                                    let note_repeat: u64 = if req.collections.len() > 1u64 { req.collections.len() } else { 1u64 }
+                                    for _ in 0..note_repeat {
+                                        let _ = qmd.cli.main.print_notes(notes.clone()) ?? ()
+                                    }
                                     let store_res: Result<qmd.store.Store, qmd.error.Error> = try {
                                         .Ok(qmd.store.Store.with_index(index)?)
                                     } catch {
@@ -153,7 +159,7 @@ pub fn main() -> u8 {
                                 },
                             }
                         },
-                        .Embed { index, timeout } => {
+                        .Embed { index, timeout, deadline } => {
                             let build_res: Result<qmd.cli.main.EngineBuild, qmd.error.Error> = try {
                                 .Ok(qmd.cli.main.build_embed_only("embedding model not found.\nRun `qmd pull` to download the required models, then retry.")?)
                             } catch {
@@ -173,7 +179,7 @@ pub fn main() -> u8 {
                                             defer qmd.store.Store.close(move store)
                                             provide { qmd.engine.FacadeEmbedding(build.embed), qmd.engine.FacadeGeneration(qmd.engine.GenerateSource.None), qmd.engine.FacadeRerank(qmd.engine.RerankSource.None), qmd.models.engine.HttpTransport } {
                                                 let run_res: Result<(), qmd.error.Error> = try {
-                                                    .Ok(qmd.cli.main.run_embed(mut store, timeout)?)
+                                                    .Ok(qmd.cli.main.run_embed(mut store, timeout, deadline)?)
                                                 } catch {
                                                     e => .Err(e),
                                                 }
@@ -188,22 +194,47 @@ pub fn main() -> u8 {
                             }
                         },
                         .McpStdio { db_path, index, cfg, home, busy_ms } => {
-                            provide {
-                                mcp.Sessions.Memory,
-                                qmd.cli.mcp.McpGate = qmd.cli.mcp.SerialMcpGate,
-                                qmd.cli.mcp.NoopMcpEmbed,
-                                qmd.cli.mcp.StdioTools(db_path, index, cfg, home, busy_ms),
-                                mcp.Resources.None,
-                                mcp.Prompts.None,
-                                mcp.Completions.None,
-                                mcp.Events.None,
-                                mcp.Webhooks.None,
-                            } {
-                                mcp.serve_stdio(qmd.cli.mcp.server(), 4u64)
+                            if qmd.cli.mcp_compat.mode_is_rust() {
+                                let compat_res: Result<(), qmd.error.Error> = try {
+                                    provide { qmd.cli.mcp.NoopMcpEmbed } {
+                                        .Ok(qmd.cli.mcp_compat.serve_stdio(db_path, index, cfg, home, busy_ms)?)
+                                    }
+                                } catch {
+                                    e => .Err(e),
+                                }
+                                match compat_res {
+                                    .Ok(_) => (),
+                                    .Err(e) => qmd.cli.main.report_error(e),
+                                }
+                            } else {
+                                provide {
+                                    mcp.Sessions.Memory,
+                                    qmd.cli.mcp.McpGate = qmd.cli.mcp.SerialMcpGate,
+                                    qmd.cli.mcp.NoopMcpEmbed,
+                                    qmd.cli.mcp.StdioTools(db_path, index, cfg, home, busy_ms),
+                                    mcp.Resources.None,
+                                    mcp.Prompts.None,
+                                    mcp.Completions.None,
+                                    mcp.Events.None,
+                                    mcp.Webhooks.None,
+                                } {
+                                    mcp.serve_stdio(qmd.cli.mcp.server(), 4u64)
+                                }
                             }
                             0u8
                         },
                         .McpHttp { port, daemon, db_path, index, cfg, home, busy_ms } => {
+                            if qmd.cli.mcp_compat.mode_is_rust() {
+                                let compat_res: Result<(), qmd.error.Error> = try {
+                                    .Ok(qmd.cli.main.run_mcp_http_compat(port, daemon, db_path, index, cfg, home, busy_ms)?)
+                                } catch {
+                                    e => .Err(e),
+                                }
+                                match compat_res {
+                                    .Ok(_) => 0u8,
+                                    .Err(e) => qmd.cli.main.report_error(e),
+                                }
+                            } else {
                             let build_res: Result<qmd.cli.main.EngineBuild, qmd.error.Error> = try {
                                 .Ok(qmd.cli.main.build_mcp_http()?)
                             } catch {
@@ -283,6 +314,7 @@ pub fn main() -> u8 {
                                         },
                                     }
                                 },
+                            }
                             }
                         },
                     },

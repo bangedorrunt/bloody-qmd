@@ -294,7 +294,7 @@ test "search_cmds: embed_precheck and embed_run with fake embedding" {
         let err: str = std.sys.Stdio.Capture.stderr_text()?
         assert err == "Loading embedding model…\n"
         std.sys.Stdio.Capture.clear_stderr()
-        qmd.cli.search_cmds.embed_run(mut store, 0u64)?
+        qmd.cli.search_cmds.embed_run(mut store, 0u64, .None)?
         let run_err: str = std.sys.Stdio.Capture.stderr_text()?
         assert run_err == "\nEmbedded 2 documents.\n"
         std.sys.Stdio.Capture.clear_stderr()
@@ -315,7 +315,7 @@ test "search_cmds: embed_run reports warnings when embedding fails" {
         let store = open_mem()?
         defer qmd.store.Store.close(move store)
         insert_doc(mut store, "c", "a.md", "Alpha", "alpha beta gamma", .None)?
-        qmd.cli.search_cmds.embed_run(mut store, 0u64)?
+        qmd.cli.search_cmds.embed_run(mut store, 0u64, .None)?
         let err: str = std.sys.Stdio.Capture.stderr_text()?
         assert err.contains("warning: embed failed for a.md: model: embed failed")
         assert err.contains("Embedded 1 documents.")

@@ -236,10 +236,10 @@ kernel void gemv_q4k(device const uchar* w [[buffer(0)]],
                 for (int i = 0; i < 8; ++i) {
                     uint word = words[i];
                     float4 xw = xv[i];
-                    float v0 = float((word >> shift) & 15u);
-                    float v1 = float((word >> (shift + 8u)) & 15u);
-                    float v2 = float((word >> (shift + 16u)) & 15u);
-                    float v3 = float((word >> (shift + 24u)) & 15u);
+                    float v0 = (as_type<float>(0x4B000000u | ((word >> shift) & 15u)) - 8388608.0f);
+                    float v1 = (as_type<float>(0x4B000000u | ((word >> (shift + 8u)) & 15u)) - 8388608.0f);
+                    float v2 = (as_type<float>(0x4B000000u | ((word >> (shift + 16u)) & 15u)) - 8388608.0f);
+                    float v3 = (as_type<float>(0x4B000000u | ((word >> (shift + 24u)) & 15u)) - 8388608.0f);
                     dot += v0 * xw.x + v1 * xw.y + v2 * xw.z + v3 * xw.w;
                 }
                 acc[j] += (d * sc) * dot - (dmin * mn) * xs;
@@ -327,10 +327,10 @@ kernel void gemv_q4k_pair(device const uchar* w0 [[buffer(0)]],
                 for (int i = 0; i < 8; ++i) {
                     uint word = words[i];
                     float4 xw = xv[i];
-                    float v0 = float((word >> shift) & 15u);
-                    float v1 = float((word >> (shift + 8u)) & 15u);
-                    float v2 = float((word >> (shift + 16u)) & 15u);
-                    float v3 = float((word >> (shift + 24u)) & 15u);
+                    float v0 = (as_type<float>(0x4B000000u | ((word >> shift) & 15u)) - 8388608.0f);
+                    float v1 = (as_type<float>(0x4B000000u | ((word >> (shift + 8u)) & 15u)) - 8388608.0f);
+                    float v2 = (as_type<float>(0x4B000000u | ((word >> (shift + 16u)) & 15u)) - 8388608.0f);
+                    float v3 = (as_type<float>(0x4B000000u | ((word >> (shift + 24u)) & 15u)) - 8388608.0f);
                     dot += v0 * xw.x + v1 * xw.y + v2 * xw.z + v3 * xw.w;
                 }
                 acc[j] += (d * sc) * dot - (dmin * mn) * xs;
@@ -447,10 +447,10 @@ kernel void gemv_q6k(device const uchar* w [[buffer(0)]],
                     uint qword = qw[wi];
                     uint hword = hw[wi];
                     uint packed = ((qword >> qshift) & 0x0F0F0F0Fu) | (((hword >> hshift) & 0x03030303u) << 4u);
-                    dot += float(packed & 255u) * xv[wi * 4 + 0];
-                    dot += float((packed >> 8u) & 255u) * xv[wi * 4 + 1];
-                    dot += float((packed >> 16u) & 255u) * xv[wi * 4 + 2];
-                    dot += float(packed >> 24u) * xv[wi * 4 + 3];
+                    dot += (as_type<float>(0x4B000000u | (packed & 255u)) - 8388608.0f) * xv[wi * 4 + 0];
+                    dot += (as_type<float>(0x4B000000u | ((packed >> 8u) & 255u)) - 8388608.0f) * xv[wi * 4 + 1];
+                    dot += (as_type<float>(0x4B000000u | ((packed >> 16u) & 255u)) - 8388608.0f) * xv[wi * 4 + 2];
+                    dot += (as_type<float>(0x4B000000u | (packed >> 24u)) - 8388608.0f) * xv[wi * 4 + 3];
                 }
                 acc[j] += d * sc * (dot - 32.0f * xs);
             }
@@ -458,6 +458,210 @@ kernel void gemv_q6k(device const uchar* w [[buffer(0)]],
     }
     #pragma unroll
     for (uint j = 0; j < 4u; ++j) {
+        uint row = row0 + j;
+        if (row < out_dim) {
+            float total = simd_sum(acc[j]);
+            if (lane == 0u) {
+                if (n_splits > 1u) {
+                    part[split * out_dim + row] = total;
+                } else {
+                    if (has_residual != 0u) total += y[row];
+                    y[row] = total;
+                }
+            }
+        }
+    }
+}
+
+kernel void gemv_q6k8(device const uchar* w [[buffer(0)]],
+                     device float* part [[buffer(1)]],
+                     device const float* x [[buffer(3)]],
+                     device float* y [[buffer(5)]],
+                     constant uint* p [[buffer(7)]],
+                     uint3 gid3 [[threadgroup_position_in_grid]],
+                     uint3 tid3 [[thread_position_in_threadgroup]]) {
+    uint in_dim = p[0];
+    uint out_dim = p[1];
+    uint has_residual = p[4];
+    uint tid = tid3.x;
+    uint lane = tid & 31u;
+    uint wid = tid >> 5u;
+    uint row0 = gid3.x * 32u + wid * 8u;
+    uint n_blocks = in_dim / 256u;
+    uint n_groups = n_blocks * 16u;
+    uint row_bytes = ((n_blocks * 210u + 15u) / 16u) * 16u;
+    uint qh_all = n_blocks * 128u;
+    uint sc_all = n_blocks * 192u;
+    uint d_all = n_blocks * 208u;
+    uint n_splits = p[7];
+    uint split = gid3.y;
+    uint g_per = n_groups / n_splits;
+    uint g_start = split * g_per;
+    uint g_end = g_start + g_per;
+    float acc[8];
+    #pragma unroll
+    for (uint j = 0; j < 8u; ++j) acc[j] = 0.0f;
+    for (uint g = g_start + lane; g < g_end; g += 32u) {
+        uint b = g >> 4u;
+        uint gg = g & 15u;
+        uint n = gg >> 3u;
+        uint g8 = gg & 7u;
+        uint qsel = g8 >> 1u;
+        uint h2 = g8 & 1u;
+        uint ql_off = b * 128u + n * 64u + ((qsel & 1u) != 0u ? 32u : 0u) + h2 * 16u;
+        uint qh_off = qh_all + b * 64u + n * 32u + h2 * 16u;
+        uint qshift = (qsel >> 1u) * 4u;
+        uint hshift = qsel * 2u;
+        float xv[16];
+        device const float4* x4 = (device const float4*)(x + g * 16u);
+        float xs = 0.0f;
+        #pragma unroll
+        for (int i = 0; i < 4; ++i) {
+            float4 v = x4[i];
+            xv[i * 4 + 0] = v.x;
+            xv[i * 4 + 1] = v.y;
+            xv[i * 4 + 2] = v.z;
+            xv[i * 4 + 3] = v.w;
+            xs += v.x + v.y + v.z + v.w;
+        }
+        #pragma unroll
+        for (uint j = 0; j < 8u; ++j) {
+            uint row = row0 + j;
+            if (row < out_dim) {
+                device const uchar* wrow = w + (uint64_t)row * row_bytes;
+                float d = float(*(device const half*)(wrow + d_all + b * 2u));
+                float sc = float((int8_t)wrow[sc_all + b * 16u + gg]);
+                uint4 ql4 = *(device const uint4*)(wrow + ql_off);
+                uint4 qh4 = *(device const uint4*)(wrow + qh_off);
+                uint qw[4];
+                qw[0] = ql4.x;
+                qw[1] = ql4.y;
+                qw[2] = ql4.z;
+                qw[3] = ql4.w;
+                uint hw[4];
+                hw[0] = qh4.x;
+                hw[1] = qh4.y;
+                hw[2] = qh4.z;
+                hw[3] = qh4.w;
+                float dot = 0.0f;
+                #pragma unroll
+                for (int wi = 0; wi < 4; ++wi) {
+                    uint qword = qw[wi];
+                    uint hword = hw[wi];
+                    uint packed = ((qword >> qshift) & 0x0F0F0F0Fu) | (((hword >> hshift) & 0x03030303u) << 4u);
+                    dot += (as_type<float>(0x4B000000u | (packed & 255u)) - 8388608.0f) * xv[wi * 4 + 0];
+                    dot += (as_type<float>(0x4B000000u | ((packed >> 8u) & 255u)) - 8388608.0f) * xv[wi * 4 + 1];
+                    dot += (as_type<float>(0x4B000000u | ((packed >> 16u) & 255u)) - 8388608.0f) * xv[wi * 4 + 2];
+                    dot += (as_type<float>(0x4B000000u | (packed >> 24u)) - 8388608.0f) * xv[wi * 4 + 3];
+                }
+                acc[j] += d * sc * (dot - 32.0f * xs);
+            }
+        }
+    }
+    #pragma unroll
+    for (uint j = 0; j < 8u; ++j) {
+        uint row = row0 + j;
+        if (row < out_dim) {
+            float total = simd_sum(acc[j]);
+            if (lane == 0u) {
+                if (n_splits > 1u) {
+                    part[split * out_dim + row] = total;
+                } else {
+                    if (has_residual != 0u) total += y[row];
+                    y[row] = total;
+                }
+            }
+        }
+    }
+}
+
+kernel void gemv_q6k16(device const uchar* w [[buffer(0)]],
+                     device float* part [[buffer(1)]],
+                     device const float* x [[buffer(3)]],
+                     device float* y [[buffer(5)]],
+                     constant uint* p [[buffer(7)]],
+                     uint3 gid3 [[threadgroup_position_in_grid]],
+                     uint3 tid3 [[thread_position_in_threadgroup]]) {
+    uint in_dim = p[0];
+    uint out_dim = p[1];
+    uint has_residual = p[4];
+    uint tid = tid3.x;
+    uint lane = tid & 31u;
+    uint wid = tid >> 5u;
+    uint row0 = gid3.x * 64u + wid * 16u;
+    uint n_blocks = in_dim / 256u;
+    uint n_groups = n_blocks * 16u;
+    uint row_bytes = ((n_blocks * 210u + 15u) / 16u) * 16u;
+    uint qh_all = n_blocks * 128u;
+    uint sc_all = n_blocks * 192u;
+    uint d_all = n_blocks * 208u;
+    uint n_splits = p[7];
+    uint split = gid3.y;
+    uint g_per = n_groups / n_splits;
+    uint g_start = split * g_per;
+    uint g_end = g_start + g_per;
+    float acc[16];
+    #pragma unroll
+    for (uint j = 0; j < 16u; ++j) acc[j] = 0.0f;
+    for (uint g = g_start + lane; g < g_end; g += 32u) {
+        uint b = g >> 4u;
+        uint gg = g & 15u;
+        uint n = gg >> 3u;
+        uint g8 = gg & 7u;
+        uint qsel = g8 >> 1u;
+        uint h2 = g8 & 1u;
+        uint ql_off = b * 128u + n * 64u + ((qsel & 1u) != 0u ? 32u : 0u) + h2 * 16u;
+        uint qh_off = qh_all + b * 64u + n * 32u + h2 * 16u;
+        uint qshift = (qsel >> 1u) * 4u;
+        uint hshift = qsel * 2u;
+        float xv[16];
+        device const float4* x4 = (device const float4*)(x + g * 16u);
+        float xs = 0.0f;
+        #pragma unroll
+        for (int i = 0; i < 4; ++i) {
+            float4 v = x4[i];
+            xv[i * 4 + 0] = v.x;
+            xv[i * 4 + 1] = v.y;
+            xv[i * 4 + 2] = v.z;
+            xv[i * 4 + 3] = v.w;
+            xs += v.x + v.y + v.z + v.w;
+        }
+        #pragma unroll
+        for (uint j = 0; j < 16u; ++j) {
+            uint row = row0 + j;
+            if (row < out_dim) {
+                device const uchar* wrow = w + (uint64_t)row * row_bytes;
+                float d = float(*(device const half*)(wrow + d_all + b * 2u));
+                float sc = float((int8_t)wrow[sc_all + b * 16u + gg]);
+                uint4 ql4 = *(device const uint4*)(wrow + ql_off);
+                uint4 qh4 = *(device const uint4*)(wrow + qh_off);
+                uint qw[4];
+                qw[0] = ql4.x;
+                qw[1] = ql4.y;
+                qw[2] = ql4.z;
+                qw[3] = ql4.w;
+                uint hw[4];
+                hw[0] = qh4.x;
+                hw[1] = qh4.y;
+                hw[2] = qh4.z;
+                hw[3] = qh4.w;
+                float dot = 0.0f;
+                #pragma unroll
+                for (int wi = 0; wi < 4; ++wi) {
+                    uint qword = qw[wi];
+                    uint hword = hw[wi];
+                    uint packed = ((qword >> qshift) & 0x0F0F0F0Fu) | (((hword >> hshift) & 0x03030303u) << 4u);
+                    dot += (as_type<float>(0x4B000000u | (packed & 255u)) - 8388608.0f) * xv[wi * 4 + 0];
+                    dot += (as_type<float>(0x4B000000u | ((packed >> 8u) & 255u)) - 8388608.0f) * xv[wi * 4 + 1];
+                    dot += (as_type<float>(0x4B000000u | ((packed >> 16u) & 255u)) - 8388608.0f) * xv[wi * 4 + 2];
+                    dot += (as_type<float>(0x4B000000u | (packed >> 24u)) - 8388608.0f) * xv[wi * 4 + 3];
+                }
+                acc[j] += d * sc * (dot - 32.0f * xs);
+            }
+        }
+    }
+    #pragma unroll
+    for (uint j = 0; j < 16u; ++j) {
         uint row = row0 + j;
         if (row < out_dim) {
             float total = simd_sum(acc[j]);
@@ -1177,10 +1381,10 @@ kernel void gemv_q4k_pair_norm(device const uchar* w0 [[buffer(0)]],
                 for (int i = 0; i < 8; ++i) {
                     uint word = words[i];
                     float4 xw = xv[i];
-                    float v0 = float((word >> shift) & 15u);
-                    float v1 = float((word >> (shift + 8u)) & 15u);
-                    float v2 = float((word >> (shift + 16u)) & 15u);
-                    float v3 = float((word >> (shift + 24u)) & 15u);
+                    float v0 = (as_type<float>(0x4B000000u | ((word >> shift) & 15u)) - 8388608.0f);
+                    float v1 = (as_type<float>(0x4B000000u | ((word >> (shift + 8u)) & 15u)) - 8388608.0f);
+                    float v2 = (as_type<float>(0x4B000000u | ((word >> (shift + 16u)) & 15u)) - 8388608.0f);
+                    float v3 = (as_type<float>(0x4B000000u | ((word >> (shift + 24u)) & 15u)) - 8388608.0f);
                     dot += v0 * xw.x + v1 * xw.y + v2 * xw.z + v3 * xw.w;
                 }
                 acc[j] += (d * sc) * dot - (dmin * mn) * xs;
@@ -1285,10 +1489,10 @@ kernel void gemv_q4k_pair_norm8(device const uchar* w0 [[buffer(0)]],
                 for (int i = 0; i < 8; ++i) {
                     uint word = words[i];
                     float4 xw = xv[i];
-                    float v0 = float((word >> shift) & 15u);
-                    float v1 = float((word >> (shift + 8u)) & 15u);
-                    float v2 = float((word >> (shift + 16u)) & 15u);
-                    float v3 = float((word >> (shift + 24u)) & 15u);
+                    float v0 = (as_type<float>(0x4B000000u | ((word >> shift) & 15u)) - 8388608.0f);
+                    float v1 = (as_type<float>(0x4B000000u | ((word >> (shift + 8u)) & 15u)) - 8388608.0f);
+                    float v2 = (as_type<float>(0x4B000000u | ((word >> (shift + 16u)) & 15u)) - 8388608.0f);
+                    float v3 = (as_type<float>(0x4B000000u | ((word >> (shift + 24u)) & 15u)) - 8388608.0f);
                     dot += v0 * xw.x + v1 * xw.y + v2 * xw.z + v3 * xw.w;
                 }
                 acc[j] += (d * sc) * dot - (dmin * mn) * xs;
@@ -1392,10 +1596,10 @@ kernel void gemv_q6k_norm(device const uchar* w [[buffer(0)]],
                     uint qword = qw[wi];
                     uint hword = hw[wi];
                     uint packed = ((qword >> qshift) & 0x0F0F0F0Fu) | (((hword >> hshift) & 0x03030303u) << 4u);
-                    dot += float(packed & 255u) * xv[wi * 4 + 0];
-                    dot += float((packed >> 8u) & 255u) * xv[wi * 4 + 1];
-                    dot += float((packed >> 16u) & 255u) * xv[wi * 4 + 2];
-                    dot += float(packed >> 24u) * xv[wi * 4 + 3];
+                    dot += (as_type<float>(0x4B000000u | (packed & 255u)) - 8388608.0f) * xv[wi * 4 + 0];
+                    dot += (as_type<float>(0x4B000000u | ((packed >> 8u) & 255u)) - 8388608.0f) * xv[wi * 4 + 1];
+                    dot += (as_type<float>(0x4B000000u | ((packed >> 16u) & 255u)) - 8388608.0f) * xv[wi * 4 + 2];
+                    dot += (as_type<float>(0x4B000000u | (packed >> 24u)) - 8388608.0f) * xv[wi * 4 + 3];
                 }
                 acc[j] += d * sc * (dot - 32.0f * xs);
             }
@@ -1478,10 +1682,10 @@ kernel void gemv_q4k8(device const uchar* w [[buffer(0)]],
                 for (int i = 0; i < 8; ++i) {
                     uint word = words[i];
                     float4 xw = xv[i];
-                    float v0 = float((word >> shift) & 15u);
-                    float v1 = float((word >> (shift + 8u)) & 15u);
-                    float v2 = float((word >> (shift + 16u)) & 15u);
-                    float v3 = float((word >> (shift + 24u)) & 15u);
+                    float v0 = (as_type<float>(0x4B000000u | ((word >> shift) & 15u)) - 8388608.0f);
+                    float v1 = (as_type<float>(0x4B000000u | ((word >> (shift + 8u)) & 15u)) - 8388608.0f);
+                    float v2 = (as_type<float>(0x4B000000u | ((word >> (shift + 16u)) & 15u)) - 8388608.0f);
+                    float v3 = (as_type<float>(0x4B000000u | ((word >> (shift + 24u)) & 15u)) - 8388608.0f);
                     dot += v0 * xw.x + v1 * xw.y + v2 * xw.z + v3 * xw.w;
                 }
                 acc[j] += (d * sc) * dot - (dmin * mn) * xs;
@@ -1584,10 +1788,10 @@ kernel void gemv_q4k_pair_norm16(device const uchar* w0 [[buffer(0)]],
                 for (int i = 0; i < 8; ++i) {
                     uint word = words[i];
                     float4 xw = xv[i];
-                    float v0 = float((word >> shift) & 15u);
-                    float v1 = float((word >> (shift + 8u)) & 15u);
-                    float v2 = float((word >> (shift + 16u)) & 15u);
-                    float v3 = float((word >> (shift + 24u)) & 15u);
+                    float v0 = (as_type<float>(0x4B000000u | ((word >> shift) & 15u)) - 8388608.0f);
+                    float v1 = (as_type<float>(0x4B000000u | ((word >> (shift + 8u)) & 15u)) - 8388608.0f);
+                    float v2 = (as_type<float>(0x4B000000u | ((word >> (shift + 16u)) & 15u)) - 8388608.0f);
+                    float v3 = (as_type<float>(0x4B000000u | ((word >> (shift + 24u)) & 15u)) - 8388608.0f);
                     dot += v0 * xw.x + v1 * xw.y + v2 * xw.z + v3 * xw.w;
                 }
                 acc[j] += (d * sc) * dot - (dmin * mn) * xs;
@@ -1610,4 +1814,137 @@ kernel void gemv_q4k_pair_norm16(device const uchar* w0 [[buffer(0)]],
         }
     }
 }
+
+kernel void gemv_q4k_pair_norm16_swiglu(device const uchar* w0 [[buffer(0)]],
+                                 device const uchar* w1 [[buffer(1)]],
+                                 device const float* x [[buffer(3)]],
+                                 device const float* nw [[buffer(4)]],
+                                 device float* y0 [[buffer(5)]],
+                                 device float* xsum [[buffer(6)]],
+                                 constant uint* p [[buffer(7)]],
+                                 uint3 gid3 [[threadgroup_position_in_grid]],
+                                 uint3 tid3 [[thread_position_in_threadgroup]]) {
+    uint in_dim = p[0];
+    uint n0 = p[1];
+    float eps = as_type<float>(p[3]);
+    uint tid = tid3.x;
+    uint lane = tid & 31u;
+    uint wid = tid >> 5u;
+    uint row0 = gid3.x * 32u + wid * 8u;
+    uint n_blocks = in_dim / 256u;
+    uint n_groups = n_blocks * 8u;
+    uint row_bytes = n_blocks * 144u;
+    threadgroup float sh[32];
+    if (tid < 32u) sh[tid] = 0.0f;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    float ss = 0.0f;
+    float acc[16];
+    #pragma unroll
+    for (uint j = 0; j < 16u; ++j) acc[j] = 0.0f;
+    for (uint g = lane; g < n_groups; g += 32u) {
+        uint b = g >> 3u;
+        uint sub = g & 7u;
+        uint qoff = 16u + (sub >> 1u) * 32u;
+        device const float4* x4 = (device const float4*)(x + g * 32u);
+        device const float4* w4 = (device const float4*)(nw + g * 32u);
+        float4 xv[8];
+        float xs = 0.0f;
+        #pragma unroll
+        for (int i = 0; i < 8; ++i) {
+            float4 v = x4[i];
+            float4 wv = w4[i];
+            ss += v.x * v.x + v.y * v.y + v.z * v.z + v.w * v.w;
+            v.x *= wv.x;
+            v.y *= wv.y;
+            v.z *= wv.z;
+            v.w *= wv.w;
+            xv[i] = v;
+            xs += v.x + v.y + v.z + v.w;
+        }
+        uint shift = (sub & 1u) * 4u;
+        #pragma unroll
+        for (uint j = 0; j < 8u; ++j) {
+            uint row = row0 + j;
+            if (row < n0) {
+                device const uchar* blk = w0 + (uint64_t)row * row_bytes + b * 144u;
+                float d = float(*(device const half*)blk);
+                float dmin = float(*(device const half*)(blk + 2u));
+                float sc;
+                float mn;
+                k4_scale_min(sub, blk + 4u, sc, mn);
+                device const uint4* qw4 = (device const uint4*)(blk + qoff);
+                uint4 wa = qw4[0];
+                uint4 wb = qw4[1];
+                uint words[8];
+                words[0] = wa.x; words[1] = wa.y; words[2] = wa.z; words[3] = wa.w;
+                words[4] = wb.x; words[5] = wb.y; words[6] = wb.z; words[7] = wb.w;
+                float dot = 0.0f;
+                #pragma unroll
+                for (int i = 0; i < 8; ++i) {
+                    uint word = words[i];
+                    float4 xw = xv[i];
+                    float v0 = (as_type<float>(0x4B000000u | ((word >> shift) & 15u)) - 8388608.0f);
+                    float v1 = (as_type<float>(0x4B000000u | ((word >> (shift + 8u)) & 15u)) - 8388608.0f);
+                    float v2 = (as_type<float>(0x4B000000u | ((word >> (shift + 16u)) & 15u)) - 8388608.0f);
+                    float v3 = (as_type<float>(0x4B000000u | ((word >> (shift + 24u)) & 15u)) - 8388608.0f);
+                    dot += v0 * xw.x + v1 * xw.y + v2 * xw.z + v3 * xw.w;
+                }
+                acc[j] += (d * sc) * dot - (dmin * mn) * xs;
+            }
+        }
+        #pragma unroll
+        for (uint j = 0; j < 8u; ++j) {
+            uint row = row0 + j;
+            if (row < n0) {
+                device const uchar* blk = w1 + (uint64_t)row * row_bytes + b * 144u;
+                float d = float(*(device const half*)blk);
+                float dmin = float(*(device const half*)(blk + 2u));
+                float sc;
+                float mn;
+                k4_scale_min(sub, blk + 4u, sc, mn);
+                device const uint4* qw4 = (device const uint4*)(blk + qoff);
+                uint4 wa = qw4[0];
+                uint4 wb = qw4[1];
+                uint words[8];
+                words[0] = wa.x; words[1] = wa.y; words[2] = wa.z; words[3] = wa.w;
+                words[4] = wb.x; words[5] = wb.y; words[6] = wb.z; words[7] = wb.w;
+                float dot = 0.0f;
+                #pragma unroll
+                for (int i = 0; i < 8; ++i) {
+                    uint word = words[i];
+                    float4 xw = xv[i];
+                    float v0 = (as_type<float>(0x4B000000u | ((word >> shift) & 15u)) - 8388608.0f);
+                    float v1 = (as_type<float>(0x4B000000u | ((word >> (shift + 8u)) & 15u)) - 8388608.0f);
+                    float v2 = (as_type<float>(0x4B000000u | ((word >> (shift + 16u)) & 15u)) - 8388608.0f);
+                    float v3 = (as_type<float>(0x4B000000u | ((word >> (shift + 24u)) & 15u)) - 8388608.0f);
+                    dot += v0 * xw.x + v1 * xw.y + v2 * xw.z + v3 * xw.w;
+                }
+                acc[8u + j] += (d * sc) * dot - (dmin * mn) * xs;
+            }
+        }
+    }
+    float scale = rsqrt(simd_sum(ss) / float(in_dim) + eps);
+    #pragma unroll
+    for (uint j = 0; j < 8u; ++j) {
+        uint row = row0 + j;
+        if (row < n0) {
+            float gv = simd_sum(acc[j]) * scale;
+            float uv = simd_sum(acc[8u + j]) * scale;
+            if (lane == 0u) {
+                float s = gv / (1.0f + exp(-gv));
+                float v = s * uv;
+                y0[row] = v;
+                sh[wid * 8u + j] = v;
+            }
+        }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (tid == 0u) {
+        float s = 0.0f;
+        for (uint j = 0; j < 32u; ++j) s += sh[j];
+        xsum[gid3.x] = s;
+    }
+}
+
+
 """
