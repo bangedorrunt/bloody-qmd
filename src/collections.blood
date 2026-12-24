@@ -444,7 +444,17 @@ pub fn ConfigManager.save(m: ConfigManager, cfg: Config) -> () needs { std.sys.E
     let dir: str = qmd.config.config_dir()?
     try { std.sys.Fs.make_dir_all(dir)? } catch { std.sys.IoError { .. } => fail qmd.error.Error.Io("failed to create $dir") }
     let path: str = qmd.config.config_path(m.index_name)?
-    try { std.sys.write_text(path, config_to_yaml(cfg))? } catch { std.sys.IoError { .. } => fail qmd.error.Error.Io("failed to write $path") }
+    let ok: bool = try {
+        let fd = std.sys.Fs.open(path, std.sys.OpenHow.Truncate)?
+        defer std.sys.Fs.close_quiet(move fd)
+        std.sys.Fs.write_all(fd, config_to_yaml(cfg))?
+        true
+    } catch {
+        std.sys.IoError { .. } => false
+    }
+    if !ok {
+        fail qmd.error.Error.Io("failed to write $path")
+    }
 }
 
 /// Get a collection by name.

@@ -339,11 +339,15 @@ pub fn now_rfc3339() -> str needs { std.sys.Clock } {
 // ─── Schema ─────────────────────────────────────────────────────────────────
 
 priv fn init_db(mut db: bsqlite.Database, cfg: qmd.collections.Config) needs { std.sys.Fs } fails { qmd.error.Error } {
+    match try { exec_sql(mut db, "PRAGMA synchronous = OFF")? } {
+        .Ok(_) => (),
+        .Err(_) => (),
+    }
     match try { exec_sql(mut db, "PRAGMA journal_mode = WAL")? } {
         .Ok(_) => (),
         .Err(_) => (),
     }
-    exec_sql(mut db, "PRAGMA foreign_keys = ON; PRAGMA synchronous = NORMAL; PRAGMA cache_size = -16384;")?
+    exec_sql(mut db, "PRAGMA foreign_keys = ON; PRAGMA synchronous = OFF; PRAGMA cache_size = -16384;")?
     match try { exec_sql(mut db, "PRAGMA mmap_size = 268435456")? } {
         .Ok(_) => (),
         .Err(_) => (),
@@ -352,6 +356,7 @@ priv fn init_db(mut db: bsqlite.Database, cfg: qmd.collections.Config) needs { s
     let schema_rows: bsqlite.RowSet = query_params(mut db, "SELECT 1 FROM sqlite_master WHERE type='table' AND name='documents'", [])?
     let has_schema: bool = schema_rows.len() > 0u64
     if user_ver >= 2i64 && has_schema {
+        let _ = try { exec_sql(mut db, "PRAGMA synchronous = NORMAL")? } catch { e => () }
         return
     }
     if !has_schema {
@@ -437,6 +442,7 @@ priv fn init_db(mut db: bsqlite.Database, cfg: qmd.collections.Config) needs { s
         ")?
         exec_sql(mut db, "COMMIT")?
         fresh_committed = true
+        let _ = try { exec_sql(mut db, "PRAGMA synchronous = NORMAL")? } catch { e => () }
         return
     }
     exec_sql(mut db, r"
@@ -490,6 +496,7 @@ priv fn init_db(mut db: bsqlite.Database, cfg: qmd.collections.Config) needs { s
         .Err(_) => (),
     }
     create_fts_triggers(mut db, cfg)?
+    let _ = try { exec_sql(mut db, "PRAGMA synchronous = NORMAL")? } catch { e => () }
 }
 
 priv fn create_fts_triggers(mut db: bsqlite.Database, cfg: qmd.collections.Config) needs { std.sys.Fs } fails { qmd.error.Error } {
@@ -674,6 +681,21 @@ priv fn rust_index_needs_migration(db_path: str) -> bool needs { std.sys.Fs } fa
     migration_needed(found)
 }
 
+priv fn rust_index_needs_migration_db(mut db: bsqlite.Database) -> bool needs { std.sys.Fs } fails { qmd.error.Error } {
+    let rows: bsqlite.RowSet = query_params(mut db, "SELECT sql FROM sqlite_master WHERE type='trigger'", [])?
+    let found: bool = false
+    let i: u64 = 0u64
+    while i < rows.len() {
+        let sql: str = owned_text(cell_owned(rows, i, 0u64) ?? bsqlite.OwnedVal.Null) ?? ""
+        if std.text.contains(sql, "SELECT doc FROM content") || std.text.contains(sql, "(SELECT") {
+            found = true
+            break
+        }
+        i += 1u64
+    }
+    migration_needed(found)
+}
+
 priv fn copy_table_chunked(
     mut old: bsqlite.Database,
     mut new: bsqlite.Database,
@@ -839,15 +861,31 @@ pub fn Store.open_with_home(
         },
         .None => (),
     }
-    if std.sys.Fs.exists(db_path) ?? false {
-        if rust_index_needs_migration(db_path)? {
-            migrate_rust_index(db_path, cfg)?
-        }
-    }
+    let existed: bool = std.sys.Fs.exists(db_path) ?? false
     let scratch: str = parent_dir(db_path) ?? "/"
-    let db = try { bsqlite.Database.open_writer(db_path, scratch)? } catch { e => fail db_err(e) }
-    if busy_ms > 0u64 {
-        db.set_busy_timeout(std.time.millis(busy_ms.to_i64()))
+    let opened: Result<bsqlite.Database, bsqlite.Error> = try { .Ok(bsqlite.Database.open_writer(db_path, scratch)?) } catch { e => .Err(e) }
+    let db: bsqlite.Database = match opened {
+        .Ok(d) => {
+            if busy_ms > 0u64 {
+                d.set_busy_timeout(std.time.millis(busy_ms.to_i64()))
+            }
+            if existed {
+                let needs: bool = try { rust_index_needs_migration_db(mut d)? } catch { e => { bsqlite.Database.close(move d); fail e } }
+                if needs {
+                    bsqlite.Database.close(move d)
+                    migrate_rust_index(db_path, cfg)?
+                    return Store.open_with_home(db_path, config, cfg, home, busy_ms)?
+                }
+            }
+            d
+        },
+        .Err(e) => {
+            if existed && rust_index_needs_migration(db_path)? {
+                migrate_rust_index(db_path, cfg)?
+                return Store.open_with_home(db_path, config, cfg, home, busy_ms)?
+            }
+            fail db_err(e)
+        },
     }
     let init = try init_db(mut db, cfg)
     match init {
@@ -896,6 +934,57 @@ pub fn Store.open_readonly(
         db.set_busy_timeout(std.time.millis(busy_ms.to_i64()))
     }
     Store { db, db_path: db_path.clone(), config: config.clone(), cfg: cfg.clone(), home: home.clone() }
+}
+
+/// Open an existing index read-only for read-only CLI commands. Falls back to
+/// the writer path when the database is missing, needs migration, or cannot be
+/// opened read-only.
+pub fn Store.open_readonly_index(index_name: str) -> Store needs { std.sys.Env, std.sys.Fs } fails { qmd.error.Error } {
+    let db_path: str = qmd.config.db_path(index_name)?
+    let exists: bool = std.sys.Fs.exists(db_path) ?? false
+    if !exists {
+        return Store.with_index(index_name)?
+    }
+    let opened: Result<bsqlite.Database, bsqlite.Error> = try { .Ok(bsqlite.Database.open(db_path)?) } catch { e => .Err(e) }
+    match opened {
+        .Ok(db) => {
+            let ver_res: Result<i64, qmd.error.Error> = try { .Ok(read_pragma_i64(mut db, "PRAGMA user_version")?) } catch { e => .Err(e) }
+            let ver: i64 = match ver_res {
+                .Ok(v) => v,
+                .Err(e) => {
+                    bsqlite.Database.close(move db)
+                    fail e
+                },
+            }
+            if ver < 2i64 {
+                bsqlite.Database.close(move db)
+                return Store.with_index(index_name)?
+            }
+            let needs_res: Result<bool, qmd.error.Error> = try { .Ok(rust_index_needs_migration_db(mut db)?) } catch { e => .Err(e) }
+            let needs: bool = match needs_res {
+                .Ok(n) => n,
+                .Err(e) => {
+                    bsqlite.Database.close(move db)
+                    fail e
+                },
+            }
+            if needs {
+                bsqlite.Database.close(move db)
+                return Store.with_index(index_name)?
+            }
+            let cfg_res: Result<qmd.collections.Config, qmd.error.Error> = try { .Ok(qmd.collections.ConfigManager.new(index_name).load()?) } catch { e => .Err(e) }
+            let cfg: qmd.collections.Config = match cfg_res {
+                .Ok(c) => c,
+                .Err(e) => {
+                    bsqlite.Database.close(move db)
+                    fail e
+                },
+            }
+            let home: Option<str> = qmd.config.home_dir()
+            Store { db, db_path: db_path.clone(), config: qmd.collections.ConfigManager.new(index_name), cfg, home }
+        },
+        .Err(_) => Store.with_index(index_name)?,
+    }
 }
 
 pub fn busy_timeout_from_env() -> u64 needs { std.sys.Env } {
@@ -1259,15 +1348,22 @@ pub fn Store.search_fts(
             let body_len: i64 = owned_i64(cell_owned(rows, r, 6u64) ?? bsqlite.OwnedVal.Null) ?? 0i64
             let gist: Option<str> = owned_text(cell_owned(rows, r, 7u64) ?? bsqlite.OwnedVal.Null)
             let context: Option<str> = owned_text(cell_owned(rows, r, 8u64) ?? bsqlite.OwnedVal.Null)
-            let body: str = owned_text(cell_owned(rows, r, 9u64) ?? bsqlite.OwnedVal.Null) ?? ""
+            let body_bytes: [u8] = []
+            match rows.cell(r, 9u64) {
+                .Some(v) => match v {
+                    .Text(b) => { body_bytes = b[0..b.len()] },
+                    _ => (),
+                },
+                .None => (),
+            }
             let filepath: str = "${coll}/${path}"
             let mag: f64 = 0.0f64
             let fast_ok: bool = false
             if all_single {
-                let (h0, t0, ok0) = qmd.store_fts.count_single_terms(filepath, single_terms, single_prefixes)
-                let (h1, t1, ok1) = qmd.store_fts.count_single_terms(title, single_terms, single_prefixes)
-                let (h2, t2, ok2) = qmd.store_fts.count_single_terms(body, single_terms, single_prefixes)
-                let (h3, t3, ok3) = qmd.store_fts.count_single_terms(context ?? "", single_terms, single_prefixes)
+                let (h0, t0, ok0) = qmd.store_fts.count_single_terms(filepath, single_terms.view_of(), single_prefixes.view_of())
+                let (h1, t1, ok1) = qmd.store_fts.count_single_terms(title, single_terms.view_of(), single_prefixes.view_of())
+                let (h2, t2, ok2) = qmd.store_fts.count_single_terms(body_bytes, single_terms.view_of(), single_prefixes.view_of())
+                let (h3, t3, ok3) = qmd.store_fts.count_single_terms(context ?? "", single_terms.view_of(), single_prefixes.view_of())
                 if ok0 && ok1 && ok2 && ok3 {
                     let col_hits: Vec<Vec<u64>> = [h0, h1, h2, h3]
                     let totals: Vec<u64> = [t0, t1, t2, t3]
@@ -1276,10 +1372,11 @@ pub fn Store.search_fts(
                 }
             }
             if !fast_ok {
+                let body_str: str = try { std.text.from_utf8_slice(body_bytes)? } catch { std.Malformed { .. } => "" }
                 let columns: Vec<Vec<Vec<u8>>> = [
                     qmd.store_fts.tokenize(filepath),
                     qmd.store_fts.tokenize(title),
-                    qmd.store_fts.tokenize(body),
+                    qmd.store_fts.tokenize(body_str),
                     qmd.store_fts.tokenize(context ?? ""),
                 ]
                 mag = qmd.store_fts.bm25_magnitude(parsed.positive, columns, [10.0, 2.0, 1.0, 1.5], n_rows, avgdl, n_hits)
@@ -2375,6 +2472,121 @@ pub fn Store.ingest_collection(
 
 /// Ingest one collection and return the deactivation-guard warning (if any),
 /// matching the Rust `ingest_collection` stderr message.
+priv fn finish_quiet(move st: bsqlite.Statement, mut db: bsqlite.Database) needs { std.sys.Fs } {
+    match bsqlite.Statement.finish(move st, mut db) {
+        .Closed => (),
+        .Failed(_) => (),
+        .WrongOwner(still) => bsqlite.internal.release_statement(move still),
+    }
+}
+
+priv fn st_bind(mut st: bsqlite.Statement, index: u32, value: bsqlite.OwnedVal) needs { std.sys.Fs } fails { qmd.error.Error } {
+    try { st.bind(index, value)? } catch { e => fail db_err(e) }
+}
+
+priv fn st_step(mut st: bsqlite.Statement, mut db: bsqlite.Database) -> bsqlite.StepResult needs { std.sys.Fs } fails { qmd.error.Error } {
+    try { st.step(mut db)? } catch { e => fail db_err(e) }
+}
+
+priv fn st_reset(mut st: bsqlite.Statement, mut db: bsqlite.Database) needs { std.sys.Fs } fails { qmd.error.Error } {
+    try { st.reset(mut db)? } catch { e => fail db_err(e) }
+}
+
+priv fn st_column(st: bsqlite.Statement, col: u32) -> bsqlite.OwnedVal needs { std.sys.Fs } fails { qmd.error.Error } {
+    try { st.column(col)?.to_owned() } catch { e => fail db_err(e) }
+}
+
+priv fn ingest_files_prepared(
+    mut store: Store,
+    collection: str,
+    scanned: Vec<ScannedFile>,
+    now: str,
+    force: bool,
+) -> (u64, u64) needs { std.sys.Fs } fails { qmd.error.Error } {
+    let sql_find: str = "SELECT id, hash, title FROM documents WHERE collection = ?1 AND path = ?2 AND active = 1"
+    let sql_ic: str = "INSERT INTO content (hash, doc, abstract, created_at) VALUES (?1, ?2, ?3, ?4) ON CONFLICT(hash) DO UPDATE SET abstract = excluded.abstract"
+    let sql_id: str = r"INSERT INTO documents (collection, path, title, hash, created_at, modified_at, active, context)
+          VALUES (?1, ?2, ?3, ?4, ?5, ?6, 1, ?7)
+          ON CONFLICT(collection, path) DO UPDATE SET
+            title = excluded.title,
+            hash = excluded.hash,
+            modified_at = excluded.modified_at,
+            active = 1,
+            deactivated_at = NULL,
+            context = excluded.context"
+    let st_find = try { store.db.prepare(sql_find)? } catch { e => fail db_err(e) }
+    defer finish_quiet(move st_find, mut store.db)
+    let st_ic = try { store.db.prepare(sql_ic)? } catch { e => fail db_err(e) }
+    defer finish_quiet(move st_ic, mut store.db)
+    let st_id = try { store.db.prepare(sql_id)? } catch { e => fail db_err(e) }
+    defer finish_quiet(move st_id, mut store.db)
+    st_bind(mut st_find, 1u32, text_param(collection))?
+    st_bind(mut st_ic, 4u32, text_param(now))?
+    st_bind(mut st_id, 1u32, text_param(collection))?
+    st_bind(mut st_id, 5u32, text_param(now))?
+    st_bind(mut st_id, 6u32, text_param(now))?
+    let added: u64 = 0
+    let updated: u64 = 0
+    for file in scanned {
+        let ok: bool = true
+        let content: str = try {
+            let b = std.sys.Fs.read_regular_bounded(file.abs_path, 1073741824u64)?
+            b.to_str()?
+        } catch {
+            std.sys.IoError { .. } => try { std.sys.Fs.read_text(file.abs_path)? } catch { std.sys.IoError { .. } => { ok = false; "" }, std.Malformed { .. } => { ok = false; "" } },
+            std.Malformed { .. } => { ok = false; "" },
+        }
+        if !ok {
+            continue
+        }
+        let hash: str = qmd.ingest.hash_content(content)
+        let title: str = qmd.ingest.extract_title(content, file.rel_path)
+        let gist: str = qmd.ingest.generate_gist(content)
+        st_bind(mut st_find, 2u32, text_param(file.rel_path))?
+        let sr = st_step(mut st_find, mut store.db)?
+        let existing: Option<ActiveDoc> = if sr == .Row {
+            let id: i64 = owned_i64(st_column(st_find, 0u32)?) ?? 0i64
+            let ex_hash: str = owned_text(st_column(st_find, 1u32)?) ?? ""
+            let ex_title: str = owned_text(st_column(st_find, 2u32)?) ?? ""
+            let _ = st_step(mut st_find, mut store.db)?
+            .Some(ActiveDoc { id, hash: ex_hash, title: ex_title })
+        } else {
+            .None
+        }
+        st_reset(mut st_find, mut store.db)?
+        match existing {
+            .Some(ex) => {
+                if ex.hash == hash && !force {
+                    continue
+                }
+                st_bind(mut st_ic, 1u32, text_param(hash))?
+                st_bind(mut st_ic, 2u32, text_param(content))?
+                st_bind(mut st_ic, 3u32, opt_text_param(.Some(gist)))?
+                let _ = st_step(mut st_ic, mut store.db)?
+                st_reset(mut st_ic, mut store.db)?
+                let _ = Store.update_document(mut store, ex.id, title, hash, now)?
+                updated += 1u64
+            },
+            .None => {
+                st_bind(mut st_ic, 1u32, text_param(hash))?
+                st_bind(mut st_ic, 2u32, text_param(content))?
+                st_bind(mut st_ic, 3u32, opt_text_param(.Some(gist)))?
+                let _ = st_step(mut st_ic, mut store.db)?
+                st_reset(mut st_ic, mut store.db)?
+                let context: Option<str> = qmd.collections.resolve_context(store.cfg, collection, file.rel_path)
+                st_bind(mut st_id, 2u32, text_param(file.rel_path))?
+                st_bind(mut st_id, 3u32, text_param(title))?
+                st_bind(mut st_id, 4u32, text_param(hash))?
+                st_bind(mut st_id, 7u32, opt_text_param(context))?
+                let _ = st_step(mut st_id, mut store.db)?
+                st_reset(mut st_id, mut store.db)?
+                added += 1u64
+            },
+        }
+    }
+    (added, updated)
+}
+
 pub fn Store.ingest_collection_note(
     mut store: Store,
     collection: str,
@@ -2395,39 +2607,9 @@ pub fn Store.ingest_collection_note(
             let _ = try exec_sql(mut store.db, "ROLLBACK")
         }
     }
-    for file in scanned {
-        let ok: bool = true
-        let content: str = try { std.sys.Fs.read_text(file.abs_path)? } catch { std.sys.IoError { .. } => { ok = false; "" }, std.Malformed { .. } => { ok = false; "" } }
-        if !ok {
-            continue
-        }
-        let hash: str = qmd.ingest.hash_content(content)
-        let title: str = qmd.ingest.extract_title(content, file.rel_path)
-        let gist: str = qmd.ingest.generate_gist(content)
-        let existing: Option<ActiveDoc> = Store.find_active_document(mut store, collection, file.rel_path)?
-        match existing {
-            .Some(ex) => {
-                if ex.hash == hash && !opts.force {
-                    continue
-                }
-                Store.insert_content(mut store, hash, content, .Some(gist), now)?
-                Store.update_document(mut store, ex.id, title, hash, now)?
-                updated += 1u64
-            },
-            .None => {
-                Store.insert_content(mut store, hash, content, .Some(gist), now)?
-                Store.insert_document(mut store, NewDocument {
-                    collection: collection.clone(),
-                    path: file.rel_path.clone(),
-                    title: title.clone(),
-                    hash: hash.clone(),
-                    created_at: now.clone(),
-                    modified_at: now.clone(),
-                })?
-                added += 1u64
-            },
-        }
-    }
+    let (a, u) = ingest_files_prepared(mut store, collection, scanned, now, opts.force)?
+    added = a
+    updated = u
     let scanned_paths: Vec<str> = []
     for f in scanned {
         scanned_paths.push(f.rel_path.clone())

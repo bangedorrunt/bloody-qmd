@@ -1,7 +1,7 @@
 namespace qmd.bench_generate_tests
 
 test "bench_generate: 300 tokens sequential vs row-parallel" {
-    provide { std.sys.SystemFs, std.sys.SystemEnv, std.tasks.PoolTasks } {
+    provide { qmd.gpu.GpuHost, std.sys.SystemFs, std.sys.SystemEnv, std.tasks.PoolTasks } {
         let gate: Option<str> = std.sys.Env.var("QMD_BENCH")
         if gate != .Some("1") {
             assert gate != .Some("1")
@@ -31,9 +31,9 @@ test "bench_generate: 300 tokens sequential vs row-parallel" {
             capacity,
         )
         let t0: u64 = std.perf.now_ns()
-        for i in 0..n_prompt {
+        {
             let hd: [f32] = hidden.slice_mut(0u64, model.cfg.embd)
-            assert qmd.generate_graph.forward_token_hidden_impl(model, mut cache_seq, toks[i], i, rope, false, mut hd)
+            assert qmd.generate_graph.forward_prefill_impl(model, toks, 0u64, mut hd)
         }
         let tok_fixed: u64 = toks[n_prompt - 1u64]
         for step in 0..n_gen {
@@ -50,9 +50,9 @@ test "bench_generate: 300 tokens sequential vs row-parallel" {
             capacity,
         )
         let t2: u64 = std.perf.now_ns()
-        for i in 0..n_prompt {
+        {
             let hd: [f32] = hidden.slice_mut(0u64, model.cfg.embd)
-            assert qmd.generate_graph.forward_token_hidden_impl(model, mut cache_par, toks[i], i, rope, true, mut hd)
+            assert qmd.generate_graph.forward_prefill_impl(model, toks, 0u64, mut hd)
         }
         for step in 0..n_gen {
             let ld: [f32] = logits.slice_mut(0u64, model.cfg.vocab_size)

@@ -267,6 +267,15 @@ pub struct GenerateSut {
     pub vocab: qmd.tokenizer.Vocab,
 }
 
+priv fn tiny_special_head_start() -> [u64; 257] {
+    let hs: [u64; 257] = [0u64; 257]
+    for b in 0..256u64 {
+        hs[b] = if b <= 60u64 { 0u64 } else { 1u64 }
+    }
+    hs[256] = 1u64
+    hs
+}
+
 priv fn tiny_vocab() -> qmd.tokenizer.Vocab {
     let tokens: Vec<str> = ["<|im_end|>", "a", "b", "c", "d", "e", "f", "g"]
     let types: Vec<u8> = [3u8, 1u8, 1u8, 1u8, 1u8, 1u8, 1u8, 1u8]
@@ -291,6 +300,8 @@ priv fn tiny_vocab() -> qmd.tokenizer.Vocab {
         token_to_id: Map.new(),
         bpe_ranks: Map.new(),
         special_ids: [0u64],
+        special_head_start: tiny_special_head_start(),
+        special_head_ids: [0u64],
         byte_ids: [std.u64.MAX; 256],
         max_token_len: 9u64,
         min_score_normal: 0.0f32,

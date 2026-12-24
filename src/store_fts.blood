@@ -818,7 +818,7 @@ priv fn fts_porter_stem_bytes(mut buf: [u8; 64], mut n: u64) -> u64 {
     n
 }
 
-priv fn term_matches(buf: [u8; 64], n: u64, term: Vec<u8>, prefix: bool) -> bool {
+priv fn term_matches(buf: [u8; 64], n: u64, term: [u8], prefix: bool) -> bool {
     let tl: u64 = term.len()
     if tl == 0u64 {
         return false
@@ -847,11 +847,17 @@ priv fn term_matches(buf: [u8; 64], n: u64, term: Vec<u8>, prefix: bool) -> bool
 /// token list. Matches `tokenize` + `count_phrase_hits` for one-token phrases.
 /// Returns (hits per term, total token count, ok); `ok` is false when a token
 /// exceeds the 64-byte Porter buffer, so the caller falls back to `tokenize`.
-pub fn count_single_terms(text: str, terms: Vec<Vec<u8>>, prefixes: Vec<bool>) -> (Vec<u64>, u64, bool) {
-    let bytes: [u8] = text
+pub fn count_single_terms(bytes: [u8], terms: [Vec<u8>], prefixes: [bool]) -> (Vec<u64>, u64, bool) {
     let hits: Vec<u64> = Vec.with_capacity(terms.len())
     for _ in 0..terms.len() {
         hits.push(0u64)
+    }
+    let filter_ok: bool = for ti in 0..terms.len() {
+        if terms[ti].len() < 3u64 {
+            break false
+        }
+    } else {
+        true
     }
     let buf: [u8; 64] = [0u8; 64]
     let len: u64 = 0u64
@@ -881,11 +887,23 @@ pub fn count_single_terms(text: str, terms: Vec<Vec<u8>>, prefixes: Vec<bool>) -
                     ok = false
                     break
                 }
-                let n: u64 = fts_porter_stem_bytes(mut buf, mut len)
                 total += 1u64
-                for ti in 0..terms.len() {
-                    if term_matches(buf, n, terms[ti], prefixes[ti]) {
-                        hits[ti] += 1u64
+                let cand: bool = true
+                if filter_ok && len >= 5u64 {
+                    cand = false
+                    for ti in 0..terms.len() {
+                        if terms[ti][1u64] == buf[0u64] && terms[ti][2u64] == buf[1u64] {
+                            cand = true
+                            break
+                        }
+                    }
+                }
+                if cand {
+                    let n: u64 = fts_porter_stem_bytes(mut buf, mut len)
+                    for ti in 0..terms.len() {
+                        if term_matches(buf, n, terms[ti], prefixes[ti]) {
+                            hits[ti] += 1u64
+                        }
                     }
                 }
                 len = 0u64
@@ -903,11 +921,23 @@ pub fn count_single_terms(text: str, terms: Vec<Vec<u8>>, prefixes: Vec<bool>) -
                         ok = false
                         break
                     }
-                    let n: u64 = fts_porter_stem_bytes(mut buf, mut len)
                     total += 1u64
-                    for ti in 0..terms.len() {
-                        if term_matches(buf, n, terms[ti], prefixes[ti]) {
-                            hits[ti] += 1u64
+                    let cand: bool = true
+                    if filter_ok && len >= 5u64 {
+                        cand = false
+                        for ti in 0..terms.len() {
+                            if terms[ti][1u64] == buf[0u64] && terms[ti][2u64] == buf[1u64] {
+                                cand = true
+                                break
+                            }
+                        }
+                    }
+                    if cand {
+                        let n: u64 = fts_porter_stem_bytes(mut buf, mut len)
+                        for ti in 0..terms.len() {
+                            if term_matches(buf, n, terms[ti], prefixes[ti]) {
+                                hits[ti] += 1u64
+                            }
                         }
                     }
                     len = 0u64
@@ -951,11 +981,23 @@ pub fn count_single_terms(text: str, terms: Vec<Vec<u8>>, prefixes: Vec<bool>) -
         if too_long {
             ok = false
         } else {
-            let n: u64 = fts_porter_stem_bytes(mut buf, mut len)
             total += 1u64
-            for ti in 0..terms.len() {
-                if term_matches(buf, n, terms[ti], prefixes[ti]) {
-                    hits[ti] += 1u64
+            let cand: bool = true
+            if filter_ok && len >= 5u64 {
+                cand = false
+                for ti in 0..terms.len() {
+                    if terms[ti][1u64] == buf[0u64] && terms[ti][2u64] == buf[1u64] {
+                        cand = true
+                        break
+                    }
+                }
+            }
+            if cand {
+                let n: u64 = fts_porter_stem_bytes(mut buf, mut len)
+                for ti in 0..terms.len() {
+                    if term_matches(buf, n, terms[ti], prefixes[ti]) {
+                        hits[ti] += 1u64
+                    }
                 }
             }
         }
