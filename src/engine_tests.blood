@@ -99,7 +99,7 @@ test "engine: facade embedding none fails" {
 test "engine: facade generation remote and none" {
     provide { std.tasks.Tasks.Deterministic, qmd.engine_tests.FakeTransport("{\"choices\":[{\"message\":{\"content\":\"lex: alpha\\nvec: alpha beta\"}}]}") } {
         let src: qmd.engine.GenerateSource = qmd.engine.GenerateSource.Remote(qmd.models.engine.RemoteDriver.new("https://api.example/v1", .None, "m"))
-        provide { qmd.engine.FacadeGeneration(src), qmd.gpu.Gpu.Cpu } {
+        provide { qmd.engine.FacadeGeneration(src), qmd.gpu.Gpu.Cpu, std.sys.Env.Empty, std.sys.MemFs, std.sys.Stdio.Capture } {
             let text: str = qmd.generate.GenerationEngine.generate("prompt", 16u64)?
             assert text == "lex: alpha\nvec: alpha beta"
             let qs: Vec<qmd.search.Query> = qmd.generate.GenerationEngine.expand_query("alpha", true)?
@@ -107,7 +107,7 @@ test "engine: facade generation remote and none" {
         }
     }
     provide { std.tasks.Tasks.Deterministic, qmd.engine.NoopTransport } {
-        provide { qmd.engine.FacadeGeneration(qmd.engine.GenerateSource.None), qmd.gpu.Gpu.Cpu } {
+        provide { qmd.engine.FacadeGeneration(qmd.engine.GenerateSource.None), qmd.gpu.Gpu.Cpu, std.sys.Env.Empty, std.sys.MemFs, std.sys.Stdio.Capture } {
             let text: str = qmd.generate.GenerationEngine.generate("prompt", 16u64)?
             assert text == ""
             let qs: Vec<qmd.search.Query> = qmd.generate.GenerationEngine.expand_query("alpha", true)?

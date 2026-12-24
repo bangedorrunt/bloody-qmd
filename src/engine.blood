@@ -125,6 +125,7 @@ pub enum EmbedSource {
 
 pub enum GenerateSource {
     Local(qmd.generate_graph.Qwen3Model)
+    LocalLazy(str, Option<str>)
     Remote(qmd.models.engine.RemoteDriver)
     None
 }
@@ -150,7 +151,11 @@ pub fn build_generate_source(
     cfg: qmd.config.LlmConfig,
 ) -> GenerateSource needs { std.sys.Env, std.sys.Fs, qmd.gpu.Gpu } fails { qmd.error.Error } {
     match p.generate {
-        .Local => .Local(qmd.generate.load_default_gguf()?),
+        .Local => {
+            let path: str = qmd.model.get_path(qmd.engine.generate_model_name())?
+            let override: Option<str> = std.sys.Env.var("QMD_MAX_TOKENS")
+            .LocalLazy(path, override)
+        },
         .Remote => .Remote(remote_driver_for(cfg)),
         .None => .None,
     }
@@ -208,12 +213,54 @@ pub layer FacadeRerank(source: RerankSource): qmd.rerank.RerankEngine needs { st
     }
 }
 
-/// Generation facade layer: local GGUF Qwen3 (row-parallel), remote HTTP, or
-/// no-op (simple expansion, empty generation).
-pub layer FacadeGeneration(source: GenerateSource): qmd.generate.GenerationEngine needs { qmd.models.engine.Transport, std.tasks.Tasks, qmd.gpu.Gpu } {
+/// Resolve the local generation model, loading it on first use for `LocalLazy`.
+priv fn local_generate_model(
+    source: GenerateSource,
+    mut slot: Option<qmd.generate_graph.Qwen3Model>,
+) -> qmd.generate_graph.Qwen3Model needs { std.sys.Fs, std.sys.Stdio, qmd.gpu.Gpu } fails { qmd.error.Error } {
+    match source {
+        GenerateSource.Local(model) => model.clone(),
+        GenerateSource.LocalLazy(path, override) => match slot {
+            .Some(m) => m.clone(),
+            .None => {
+                let loaded: Result<qmd.generate_graph.Qwen3Model, qmd.error.Error> = try {
+                    .Ok(qmd.generate_graph.load_qwen3_with(path)?)
+                } catch {
+                    e => .Err(e),
+                }
+                match loaded {
+                    .Ok(m) => {
+                        let limit: u64 = qmd.generate_graph.resolve_n_ctx(m.cfg.context_length, override)
+                        m.max_tokens = limit
+                        slot = .Some(m.clone())
+                        m
+                    },
+                    .Err(e) => {
+                        let line: str = "warning: could not load local LLM (${qmd.error.Error.message(e)}), falling back to simple search\n"
+                        let _ = std.sys.Stdio.write_err_bytes(std.bytes.of_str(line)) ?? ()
+                        fail e
+                    },
+                }
+            },
+        },
+        _ => fail qmd.error.Error.Model("no local generation model"),
+    }
+}
+
+/// Generation facade layer: local GGUF Qwen3 (row-parallel, loaded lazily on
+/// first use), remote HTTP, or no-op (simple expansion, empty generation).
+pub layer FacadeGeneration(source: GenerateSource): qmd.generate.GenerationEngine needs { qmd.models.engine.Transport, std.tasks.Tasks, qmd.gpu.Gpu, std.sys.Fs, std.sys.Stdio } {
+    let lazy_model: std.sync.Shared<std.sync.Mutex<Option<qmd.generate_graph.Qwen3Model>>> = std.sync.Shared.new_mutex<Option<qmd.generate_graph.Qwen3Model>>(.None)
+
     fn generate(prompt: str, max_tokens: u64) -> str fails { qmd.error.Error } {
         match source {
             GenerateSource.Local(model) => qmd.generate.generate_text_with_model_par(model, prompt, max_tokens)?,
+            GenerateSource.LocalLazy(_, _) => {
+                let model: qmd.generate_graph.Qwen3Model = std.sync.Shared.with_mutex(lazy_model) { mut slot =>
+                    local_generate_model(source, mut slot)?
+                }
+                qmd.generate.generate_text_with_model_par(model, prompt, max_tokens)?
+            },
             GenerateSource.Remote(driver) => qmd.models.engine.RemoteDriver.complete(driver, prompt)?,
             GenerateSource.None => "",
         }
@@ -222,6 +269,12 @@ pub layer FacadeGeneration(source: GenerateSource): qmd.generate.GenerationEngin
     fn expand_query(query: str, include_lexical: bool) -> Vec<qmd.search.Query> fails { qmd.error.Error } {
         match source {
             GenerateSource.Local(model) => qmd.generate.expand_query_with_model_par(model, query, include_lexical)?,
+            GenerateSource.LocalLazy(_, _) => {
+                let model: qmd.generate_graph.Qwen3Model = std.sync.Shared.with_mutex(lazy_model) { mut slot =>
+                    local_generate_model(source, mut slot)?
+                }
+                qmd.generate.expand_query_with_model_par(model, query, include_lexical)?
+            },
             GenerateSource.Remote(driver) => qmd.models.engine.RemoteDriver.expand_query(driver, query, include_lexical)?,
             GenerateSource.None => qmd.generate.parse_expanded_queries("", query, include_lexical),
         }
