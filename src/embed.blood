@@ -69,8 +69,8 @@ pub layer NoopEmbedding: EmbeddingEngine {
 /// Load the default GGUF embedding model from the model cache.
 /// Honors `QMD_EMBED_MODEL` (filename override), `QMD_MAX_TOKENS`, and the
 /// model cache path helpers in `qmd.model`.
-pub fn load_default_gguf_with(model_name: str, max_tokens: Option<str>) -> qmd.embed_graph.GemmaModel needs { std.sys.Fs, std.sys.Process, qmd.gpu.Gpu } fails { qmd.error.Error } {
-    let path: str = qmd.model.get_path(model_name)?
+pub fn load_default_gguf_with(model_name: str, max_tokens: Option<str>, cache_dir: str) -> qmd.embed_graph.GemmaModel needs { std.sys.Fs, std.sys.Process, qmd.gpu.Gpu } fails { qmd.error.Error } {
+    let path: str = qmd.model.get_path_in(cache_dir, model_name)?
     let model: qmd.embed_graph.GemmaModel = qmd.embed_graph.load_gemma_with(path)?
     let mem: u64 = qmd.hardware.total_memory()
     let hw_limit: u64 = qmd.embed_graph.hardware_safe_ctx(mem)
@@ -85,7 +85,8 @@ pub fn load_default_gguf() -> qmd.embed_graph.GemmaModel needs { std.sys.Env, st
         .None => qmd.model.EMBED.filename.clone(),
     }
     let override: Option<str> = std.sys.Env.var("QMD_MAX_TOKENS")
-    load_default_gguf_with(model_name, override)
+    let cache_dir: str = qmd.config.model_cache_dir()?
+    load_default_gguf_with(model_name, override, cache_dir)
 }
 
 /// GGUF-backed embedding engine using the sequential graph.
