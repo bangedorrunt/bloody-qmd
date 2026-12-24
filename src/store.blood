@@ -1437,22 +1437,23 @@ priv fn Store.search_fts_postings(
         idx_rows.push(FtsIdxRow { segid: segid.to_u64(), term, pgno: (pgno.to_u64() >> 1u64) })
         ir += 1u64
     }
-    let sizes: Vec<(u64, u64)> = []
+    let n_rows: u64 = 0u64
     let total_tokens: u64 = 0u64
-    let size_set: bsqlite.RowSet = query_params(mut store.db, "SELECT id, sz FROM documents_fts_docsize ORDER BY id", [])?
-    let sr: u64 = 0u64
-    while sr < size_set.len() {
-        let sid: i64 = owned_i64(cell_owned(size_set, sr, 0u64) ?? bsqlite.OwnedVal.Null) ?? 0i64
-        let blob: Vec<u8> = owned_blob(cell_owned(size_set, sr, 1u64) ?? bsqlite.OwnedVal.Null) ?? []
-        let counts: Vec<u64> = qmd.store_fts.decode_varints(blob.view_of())
-        let dl: u64 = 0u64
-        for c in counts { dl += c }
-        sizes.push((sid.to_u64(), dl))
-        total_tokens += dl
-        sr += 1u64
+    let avg_rows: bsqlite.RowSet = query_params(mut store.db, "SELECT block FROM documents_fts_data WHERE id = 1", [])?
+    if avg_rows.len() > 0u64 {
+        let avg_blob: Vec<u8> = owned_blob(cell_owned(avg_rows, 0u64, 0u64) ?? bsqlite.OwnedVal.Null) ?? []
+        let vals: Vec<u64> = qmd.store_fts.decode_varints(avg_blob.view_of())
+        if vals.len() > 0u64 {
+            n_rows = vals[0]
+            let vi: u64 = 1u64
+            while vi < vals.len() {
+                total_tokens += vals[vi]
+                vi += 1u64
+            }
+        }
     }
-    let n_rows: u64 = sizes.len()
-    let avgdl: f64 = if n_rows == 0u64 { 1.0 } else { total_tokens.to_f64() / n_rows.to_f64() }
+    if n_rows == 0u64 { return .None }
+    let avgdl: f64 = total_tokens.to_f64() / n_rows.to_f64()
     let n_hits: Vec<u64> = []
     let candidates: Vec<(i64, Vec<[u64; 4]>)> = []
     let pi: u64 = 0u64
@@ -1484,6 +1485,31 @@ priv fn Store.search_fts_postings(
         pi += 1u64
     }
     if candidates.len() == 0u64 { return .Some([]) }
+    let sizes: Vec<(u64, u64)> = []
+    let cs_start: u64 = 0u64
+    while cs_start < candidates.len() {
+        let cs_end: u64 = if cs_start + 500u64 < candidates.len() { cs_start + 500u64 } else { candidates.len() }
+        let in_list: str = ""
+        let ci2: u64 = cs_start
+        while ci2 < cs_end {
+            if ci2 > cs_start { in_list = "${in_list},".clone() }
+            in_list = "${in_list}${candidates[ci2].0}".clone()
+            ci2 += 1u64
+        }
+        let size_sql: str = "SELECT id, sz FROM documents_fts_docsize WHERE id IN (${in_list}) ORDER BY id"
+        let size_set: bsqlite.RowSet = query_params(mut store.db, size_sql, [])?
+        let sr: u64 = 0u64
+        while sr < size_set.len() {
+            let sid: i64 = owned_i64(cell_owned(size_set, sr, 0u64) ?? bsqlite.OwnedVal.Null) ?? 0i64
+            let blob: Vec<u8> = owned_blob(cell_owned(size_set, sr, 1u64) ?? bsqlite.OwnedVal.Null) ?? []
+            let counts: Vec<u64> = qmd.store_fts.decode_varints(blob.view_of())
+            let dl: u64 = 0u64
+            for c in counts { dl += c }
+            sizes.push((sid.to_u64(), dl))
+            sr += 1u64
+        }
+        cs_start = cs_end
+    }
     let scored: Vec<FtsCandidateScore> = []
     for cand in candidates {
         let dl: u64 = fts_docsize_lookup(sizes.clone(), cand.0.to_u64())
