@@ -510,7 +510,7 @@ pub fn dot_q8_0_q8_0(w_bytes: [u8], quants: [i8], scales: [f32], n_elems: u64) -
     if w_bytes.len() < n_blocks * 34u64 || quants.len() < n_elems || scales.len() < n_blocks {
         return 0.0f32
     }
-    let total: f32 = 0.0f32
+    let sumv: simd<f32, 4> = std.simd.f32x4.splat(0.0f32)
     for b in 0..n_blocks {
         let at: u64 = b * 34u64
         let d_w: f32 = f16_to_f32(read_u16_le(w_bytes, at))
@@ -522,8 +522,9 @@ pub fn dot_q8_0_q8_0(w_bytes: [u8], quants: [i8], scales: [f32], n_elems: u64) -
         let acc: simd<i32, 4> = std.simd.i32x4.splat(0)
         let acc1: simd<i32, 4> = std.simd.i8x16.sdot(acc, w0, x0)
         let acc2: simd<i32, 4> = std.simd.i8x16.sdot(acc1, w1, x1)
-        let sum: i32 = std.simd.i32x4.reduce_add(acc2)
-        total += d_w * scales[b] * sum.to_f32()
+        let f: simd<f32, 4> = std.simd.i32x4.to_f32(acc2)
+        let scale: f32 = d_w * scales[b]
+        sumv = std.simd.f32x4.fma(f, std.simd.f32x4.splat(scale), sumv)
     }
-    total
+    std.simd.f32x4.reduce_add(sumv)
 }

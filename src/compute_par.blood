@@ -24,7 +24,7 @@ pub fn matvec_quant_par(
     if w_bytes.len() < out_dim * row_bytes {
         return false
     }
-    let chunk: u64 = 16u64
+    let chunk: u64 = 256u64
     if ggml_type == qmd.dequant.GGML_TYPE_Q8_0 {
         let xq: qmd.dequant.Q8Vec = qmd.dequant.quantize_q8_0(x, in_dim)
         let quants: [i8] = xq.quants.view_of()

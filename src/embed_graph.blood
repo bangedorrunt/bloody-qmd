@@ -286,7 +286,7 @@ pub fn matmul_quant_rows_par(
         return qmd.compute_par.matvec_quant_par(ggml_type, w_bytes, in_dim, out_dim, xb, mut out[0..out_dim])
     }
     let tmp: Vec<f32> = zeros_f32(out_dim * batch)
-    let chunk_rows: u64 = 16u64
+    let chunk_rows: u64 = 256u64
     if ggml_type == qmd.dequant.GGML_TYPE_Q8_0 {
         let n_blocks: u64 = in_dim / 32u64
         let xq_quants: Vec<i8> = Vec.with_capacity(batch * in_dim)
