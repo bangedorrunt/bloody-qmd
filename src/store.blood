@@ -1447,6 +1447,7 @@ pub fn Store.search_fts(
         .None => (),
     }
     let match_query: str = qmd.store_fts.render_positive(parsed)
+    let t1 = std.perf.now_ns()
     let coll_filter: str = match collection {
         .Some(_) => " AND d.collection = ?2",
         .None => "",
@@ -1839,6 +1840,7 @@ pub fn Store.search_vec(
     limit: u64,
     collection: Option<str>,
 ) -> Vec<qmd.document.SearchResult> needs { std.sys.Fs } fails { qmd.error.Error } {
+    let t0 = std.perf.now_ns()
     let scores: Map<str, f64> = Map.new<str, f64>()
     let last_vec_rowid: i64 = 0
     let vec_chunk: i64 = 500
@@ -1859,6 +1861,7 @@ pub fn Store.search_vec(
             vr += 1u64
         }
     }
+    let t1 = std.perf.now_ns()
     let coll_filter: str = match collection {
         .Some(_) => " AND d.collection = ?1",
         .None => "",
@@ -1875,12 +1878,17 @@ pub fn Store.search_vec(
     let best: Map<str, qmd.document.SearchResult> = Map.new<str, qmd.document.SearchResult>()
     let last_rowid: i64 = 0
     let chunk: i64 = 500
+    let query_ns: u64 = 0u64
+    let row_ns: u64 = 0u64
     loop {
+        let q0 = std.perf.now_ns()
         let rows: bsqlite.RowSet = match collection {
             .Some(coll) => query_params(mut store.db, sql, [text_param(coll), i64_param(last_rowid), i64_param(chunk)])?,
             .None => query_params(mut store.db, sql, [i64_param(last_rowid), i64_param(chunk)])?,
         }
+        query_ns += std.perf.now_ns() - q0
         if rows.len() == 0u64 { break }
+        let r0 = std.perf.now_ns()
         let r: u64 = 0
         while r < rows.len() {
             let rowid: i64 = owned_i64(cell_owned(rows, r, 0u64) ?? bsqlite.OwnedVal.Null) ?? last_rowid
@@ -1923,7 +1931,9 @@ pub fn Store.search_vec(
             }
             r += 1u64
         }
+        row_ns += std.perf.now_ns() - r0
     }
+    let t2 = std.perf.now_ns()
     let results: Vec<qmd.document.SearchResult> = []
     for k in best.keys_view() {
         match best.lookup(k) {
@@ -1934,6 +1944,8 @@ pub fn Store.search_vec(
     results.sort_by({ (a: qmd.document.SearchResult, b: qmd.document.SearchResult) -> Ordering => {
         if a.score > b.score { .Less } else if a.score < b.score { .Greater } else if a.doc.collection < b.doc.collection { .Less } else if a.doc.collection > b.doc.collection { .Greater } else if a.doc.path < b.doc.path { .Less } else if a.doc.path > b.doc.path { .Greater } else { .Equal }
     } })
+    let t3 = std.perf.now_ns()
+    let _ = try { std.sys.write_text("/tmp/qmd_vsearch_timing.txt".clone(), "pass1=${(t1-t0)/1_000_000u64} pass2=${(t2-t1)/1_000_000u64} sort=${(t3-t2)/1_000_000u64} query=${query_ns/1_000_000u64} rows=${row_ns/1_000_000u64}\n".clone())?; true } catch { _ => false }
     let out: Vec<qmd.document.SearchResult> = []
     let lim: u64 = if limit < results.len() { limit } else { results.len() }
     let i: u64 = 0
