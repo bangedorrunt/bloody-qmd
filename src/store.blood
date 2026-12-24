@@ -1853,7 +1853,6 @@ pub fn Store.search_vec(
     limit: u64,
     collection: Option<str>,
 ) -> Vec<qmd.document.SearchResult> needs { std.sys.Fs } fails { qmd.error.Error } {
-    let t0 = std.perf.now_ns()
     let scores: Map<str, f64> = Map.new<str, f64>()
     let last_vec_rowid: i64 = 0
     let vec_chunk: i64 = 500
@@ -1875,7 +1874,6 @@ pub fn Store.search_vec(
         }
     }
 
-    let t1 = std.perf.now_ns()
     let docs: Vec<VecDocMeta> = []
     let docs_by_hash: Map<str, Vec<u64>> = Map.new<str, Vec<u64>>()
     let doc_sql: str = match collection {
@@ -1905,7 +1903,6 @@ pub fn Store.search_vec(
         di += 1u64
     }
 
-    let t2 = std.perf.now_ns()
     let content_by_hash: Map<str, VecContentMeta> = Map.new<str, VecContentMeta>()
     let crows: bsqlite.RowSet = query_params(
         mut store.db,
@@ -1921,7 +1918,6 @@ pub fn Store.search_vec(
         ci += 1u64
     }
 
-    let t3 = std.perf.now_ns()
     let best: Map<str, qmd.document.SearchResult> = Map.new<str, qmd.document.SearchResult>()
     let last_rowid: i64 = 0
     let chunk: i64 = 1000
@@ -1981,7 +1977,6 @@ pub fn Store.search_vec(
             r += 1u64
         }
     }
-    let t4 = std.perf.now_ns()
     let results: Vec<qmd.document.SearchResult> = []
     for k in best.keys_view() {
         match best.lookup(k) {
@@ -1992,8 +1987,6 @@ pub fn Store.search_vec(
     results.sort_by({ (a: qmd.document.SearchResult, b: qmd.document.SearchResult) -> Ordering => {
         if a.score > b.score { .Less } else if a.score < b.score { .Greater } else if a.doc.collection < b.doc.collection { .Less } else if a.doc.collection > b.doc.collection { .Greater } else if a.doc.path < b.doc.path { .Less } else if a.doc.path > b.doc.path { .Greater } else { .Equal }
     } })
-    let t5 = std.perf.now_ns()
-    let _ = try { std.sys.write_text("/tmp/qmd_vsearch_timing.txt".clone(), "vec=${(t1-t0)/1_000_000u64} docs=${(t2-t1)/1_000_000u64} content=${(t3-t2)/1_000_000u64} cv=${(t4-t3)/1_000_000u64} sort=${(t5-t4)/1_000_000u64}\n".clone())?; true } catch { _ => false }
     let out: Vec<qmd.document.SearchResult> = []
     let lim: u64 = if limit < results.len() { limit } else { results.len() }
     let i: u64 = 0
