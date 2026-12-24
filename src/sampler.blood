@@ -167,6 +167,14 @@ priv fn heap_insert(mut cands: Vec<Cand>, c: Cand, k_req: u64) {
 }
 
 priv fn finish_sample(mut cands: Vec<Cand>, cfg: SamplerConfig, mut rng: Mt19937) -> u64 {
+    for i in 0..cands.len() {
+        let c: Cand = cands[i]
+        cands[i] = Cand { id: c.id, logit: c.logit / cfg.temp }
+    }
+    finish_sample_scaled(mut cands, cfg, mut rng)
+}
+
+priv fn finish_sample_scaled(mut cands: Vec<Cand>, cfg: SamplerConfig, mut rng: Mt19937) -> u64 {
     cands.sort_by({ (a: Cand, b: Cand) -> Ordering => {
         if a.logit > b.logit { .Less } else if a.logit < b.logit { .Greater } else { a.id.cmp(b.id) }
     } })
@@ -216,7 +224,7 @@ pub fn sample_token(logits: [f32], cfg: SamplerConfig, mut rng: Mt19937) -> u64 
     let cands: Vec<Cand> = Vec.with_capacity(k_req)
     if k_req < logits.len() {
         for i in 0..logits.len() {
-            let c: Cand = Cand { id: i, logit: logits[i] / cfg.temp }
+            let c: Cand = Cand { id: i, logit: logits[i] }
             let n: u64 = cands.len()
             if n < k_req {
                 cands.push(c)
@@ -264,7 +272,7 @@ pub fn sample_token(logits: [f32], cfg: SamplerConfig, mut rng: Mt19937) -> u64 
         }
     } else {
         for i in 0..logits.len() {
-            cands.push(Cand { id: i, logit: logits[i] / cfg.temp })
+            cands.push(Cand { id: i, logit: logits[i] })
         }
     }
     finish_sample(mut cands, cfg, mut rng)
@@ -284,7 +292,7 @@ pub fn sample_token_par(logits: [f32], cfg: SamplerConfig, mut rng: Mt19937) -> 
     if k_req >= logits.len() {
         let cands: Vec<Cand> = Vec.with_capacity(k_req)
         for i in 0..logits.len() {
-            cands.push(Cand { id: i, logit: logits[i] / cfg.temp })
+            cands.push(Cand { id: i, logit: logits[i] })
         }
         return finish_sample(mut cands, cfg, mut rng)
     }
@@ -299,7 +307,7 @@ pub fn sample_token_par(logits: [f32], cfg: SamplerConfig, mut rng: Mt19937) -> 
         let local: Vec<Cand> = Vec.with_capacity(k_req)
         if i0 < i1 {
             for i in i0..i1 {
-                let c: Cand = Cand { id: i, logit: logits[i] / cfg.temp }
+                let c: Cand = Cand { id: i, logit: logits[i] }
                 let n: u64 = local.len()
                 if n < k_req {
                     local.push(c)
@@ -369,4 +377,34 @@ pub fn sample_token_par(logits: [f32], cfg: SamplerConfig, mut rng: Mt19937) -> 
         }
     }
     finish_sample(mut cands, cfg, mut rng)
+}
+
+/// Sample from a pre-selected candidate set (raw logits, unsorted ids) as
+/// produced by the GPU top-k pass. The candidate set must contain the global
+/// top-k so the result matches `sample_token` exactly.
+pub fn sample_candidates(cand_logits: [f32], cand_ids: [u32], count: u64, cfg: SamplerConfig, mut rng: Mt19937) -> u64 {
+    let n: u64 = if count < cand_logits.len() && count < cand_ids.len() { count } else if cand_logits.len() < cand_ids.len() { cand_logits.len() } else { cand_ids.len() }
+    if n == 0u64 {
+        return 0u64
+    }
+    if cfg.greedy || cfg.temp <= 0.0f32 {
+        let best_id: u64 = cand_ids[0].to_u64()
+        let best_v: f32 = cand_logits[0]
+        for i in 1..n {
+            let v: f32 = cand_logits[i]
+            let id: u64 = cand_ids[i].to_u64()
+            if v > best_v || (v == best_v && id < best_id) {
+                best_v = v
+                best_id = id
+            }
+        }
+        return best_id
+    }
+    let k_req: u64 = if cfg.top_k > 0u64 && cfg.top_k < n { cfg.top_k } else { n }
+    let cands: Vec<Cand> = Vec.with_capacity(k_req)
+    for i in 0..n {
+        let c: Cand = Cand { id: cand_ids[i].to_u64(), logit: cand_logits[i] / cfg.temp }
+        heap_insert(mut cands, c, k_req)
+    }
+    finish_sample_scaled(mut cands, cfg, mut rng)
 }

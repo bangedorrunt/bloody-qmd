@@ -122,11 +122,13 @@ test "gpu bench: gemv bandwidth and decode timing" {
         let mma_tf: f64 = 4.194304e9 / (mma_ns.to_f64() / 1e9) / 1e12
         let mma32_ns: u64 = qmd.gpu.Gpu.bench_mma(32u64, 1000u64, 0u32)
         let mma32_tf: f64 = 8.388608e9 / (mma32_ns.to_f64() / 1e9) / 1e12
+        let mma16_ns: u64 = qmd.gpu.Gpu.bench_mma(32u64, 1000u64, 2u32)
+        let mma16_tf: f64 = 8.388608e9 / (mma16_ns.to_f64() / 1e9) / 1e12
         let half_ns: u64 = qmd.gpu.Gpu.bench_gemm_half(64u64, 6144u64, 2048u64, 10u64)
         let half_tf: f64 = (10.0 * 2.0 * 64.0 * 6144.0 * 2048.0) / (half_ns.to_f64() / 1e9) / 1e12
         let f32_ns: u64 = qmd.gpu.Gpu.bench_gemm_f32(64u64, 6144u64, 2048u64, 10u64)
         let f32_tf: f64 = (10.0 * 2.0 * 64.0 * 6144.0 * 2048.0) / (f32_ns.to_f64() / 1e9) / 1e12
-        let msg: str = "mma_peak ${mma_tf} TFLOP/s (32tg ${mma32_tf}), gemm_half ${half_tf} TFLOP/s, gemm_f32 ${f32_tf} TFLOP/s\n${kdetail}${kdetail2}
+        let msg: str = "mma_peak ${mma_tf} TFLOP/s (32tg ${mma32_tf}, half ${mma16_tf}), gemm_half ${half_tf} TFLOP/s, gemm_f32 ${f32_tf} TFLOP/s\n${kdetail}${kdetail2}
 ffn_gate gemv: ${fg_ms} ms (${fg_bytes / (fg_ms / 1000.0) / 1e9} GB/s); output gemv: ${out_ms} ms (${out_bytes / (out_ms / 1000.0) / 1e9} GB/s); decode: ${dec_ms} ms/token (gpu ${gpu_ms} ms, enc ${enc_ms} ms, wait ${wait_ms} ms); fwd_hidden ${fwd_hidden_ms} ms; fwd_logits ${fwd_logits_ms} ms; lookup ${lookup_ms} ms\n${detail}\n"
         std.sys.write_text("/tmp/qmd_gpu_bench.txt", msg)?
         let _x = dbg(msg)
