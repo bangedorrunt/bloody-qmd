@@ -17,6 +17,20 @@ pub fn ChunkEmbedding.new(char_pos: u64, embedding: Vec<f32>) -> ChunkEmbedding 
     ChunkEmbedding { char_pos, embedding: embedding.clone() }
 }
 
+priv struct VecDocMeta {
+    collection: str,
+    path: str,
+    title: str,
+    hash: str,
+    modified_at: str,
+    context: Option<str>,
+}
+
+priv struct VecContentMeta {
+    body_len: i64,
+    gist: Option<str>,
+}
+
 /// Input for inserting or upserting a document row.
 @derive(Eq)
 pub struct NewDocument {
@@ -1447,7 +1461,6 @@ pub fn Store.search_fts(
         .None => (),
     }
     let match_query: str = qmd.store_fts.render_positive(parsed)
-    let t1 = std.perf.now_ns()
     let coll_filter: str = match collection {
         .Some(_) => " AND d.collection = ?2",
         .None => "",
@@ -1861,79 +1874,114 @@ pub fn Store.search_vec(
             vr += 1u64
         }
     }
+
     let t1 = std.perf.now_ns()
-    let coll_filter: str = match collection {
-        .Some(_) => " AND d.collection = ?1",
-        .None => "",
+    let docs: Vec<VecDocMeta> = []
+    let docs_by_hash: Map<str, Vec<u64>> = Map.new<str, Vec<u64>>()
+    let doc_sql: str = match collection {
+        .Some(_) => "SELECT collection, path, title, hash, modified_at, context FROM documents WHERE active = 1 AND collection = ?1",
+        .None => "SELECT collection, path, title, hash, modified_at, context FROM documents WHERE active = 1",
     }
-    let rowid_param: str = match collection {
-        .Some(_) => "?2",
-        .None => "?1",
+    let doc_rows: bsqlite.RowSet = match collection {
+        .Some(coll) => query_params(mut store.db, doc_sql, [text_param(coll)])?,
+        .None => query_params(mut store.db, doc_sql, [])?,
     }
-    let limit_param: str = match collection {
-        .Some(_) => "?3",
-        .None => "?2",
+    let di: u64 = 0
+    while di < doc_rows.len() {
+        let collection: str = owned_text(cell_owned(doc_rows, di, 0u64) ?? bsqlite.OwnedVal.Null) ?? ""
+        let path: str = owned_text(cell_owned(doc_rows, di, 1u64) ?? bsqlite.OwnedVal.Null) ?? ""
+        let title: str = owned_text(cell_owned(doc_rows, di, 2u64) ?? bsqlite.OwnedVal.Null) ?? ""
+        let hash: str = owned_text(cell_owned(doc_rows, di, 3u64) ?? bsqlite.OwnedVal.Null) ?? ""
+        let modified_at: str = owned_text(cell_owned(doc_rows, di, 4u64) ?? bsqlite.OwnedVal.Null) ?? ""
+        let context: Option<str> = owned_text(cell_owned(doc_rows, di, 5u64) ?? bsqlite.OwnedVal.Null)
+        docs.push(VecDocMeta { collection, path, title, hash: hash.clone(), modified_at, context })
+        let idx: u64 = docs.len() - 1u64
+        let list: Vec<u64> = match docs_by_hash.lookup(hash.clone()) {
+            .Some(v) => v.clone(),
+            .None => [],
+        }
+        list.push(idx)
+        docs_by_hash.insert(hash, list)
+        di += 1u64
     }
-    let sql: str = "SELECT cv.rowid, d.collection, d.path, d.title, d.hash, d.modified_at, LENGTH(c.doc), c.abstract, cv.pos, cv.seq, d.context FROM documents d JOIN content c ON c.hash = d.hash JOIN content_vectors cv ON cv.hash = d.hash WHERE d.active = 1${coll_filter} AND cv.rowid > ${rowid_param} ORDER BY cv.rowid ASC LIMIT ${limit_param}"
+
+    let t2 = std.perf.now_ns()
+    let content_by_hash: Map<str, VecContentMeta> = Map.new<str, VecContentMeta>()
+    let crows: bsqlite.RowSet = query_params(
+        mut store.db,
+        "SELECT hash, LENGTH(doc), abstract FROM content",
+        [],
+    )?
+    let ci: u64 = 0
+    while ci < crows.len() {
+        let hash: str = owned_text(cell_owned(crows, ci, 0u64) ?? bsqlite.OwnedVal.Null) ?? ""
+        let body_len: i64 = owned_i64(cell_owned(crows, ci, 1u64) ?? bsqlite.OwnedVal.Null) ?? 0i64
+        let gist: Option<str> = owned_text(cell_owned(crows, ci, 2u64) ?? bsqlite.OwnedVal.Null)
+        content_by_hash.insert(hash, VecContentMeta { body_len, gist })
+        ci += 1u64
+    }
+
+    let t3 = std.perf.now_ns()
     let best: Map<str, qmd.document.SearchResult> = Map.new<str, qmd.document.SearchResult>()
     let last_rowid: i64 = 0
-    let chunk: i64 = 500
-    let query_ns: u64 = 0u64
-    let row_ns: u64 = 0u64
+    let chunk: i64 = 1000
     loop {
-        let q0 = std.perf.now_ns()
-        let rows: bsqlite.RowSet = match collection {
-            .Some(coll) => query_params(mut store.db, sql, [text_param(coll), i64_param(last_rowid), i64_param(chunk)])?,
-            .None => query_params(mut store.db, sql, [i64_param(last_rowid), i64_param(chunk)])?,
-        }
-        query_ns += std.perf.now_ns() - q0
+        let rows: bsqlite.RowSet = query_params(
+            mut store.db,
+            "SELECT rowid, hash, seq, pos FROM content_vectors WHERE rowid > ?1 ORDER BY rowid ASC LIMIT ?2",
+            [i64_param(last_rowid), i64_param(chunk)],
+        )?
         if rows.len() == 0u64 { break }
-        let r0 = std.perf.now_ns()
         let r: u64 = 0
         while r < rows.len() {
             let rowid: i64 = owned_i64(cell_owned(rows, r, 0u64) ?? bsqlite.OwnedVal.Null) ?? last_rowid
             last_rowid = rowid
-            let coll: str = owned_text(cell_owned(rows, r, 1u64) ?? bsqlite.OwnedVal.Null) ?? ""
-            let path: str = owned_text(cell_owned(rows, r, 2u64) ?? bsqlite.OwnedVal.Null) ?? ""
-            let title: str = owned_text(cell_owned(rows, r, 3u64) ?? bsqlite.OwnedVal.Null) ?? ""
-            let hash: str = owned_text(cell_owned(rows, r, 4u64) ?? bsqlite.OwnedVal.Null) ?? ""
-            let modified_at: str = owned_text(cell_owned(rows, r, 5u64) ?? bsqlite.OwnedVal.Null) ?? ""
-            let body_len: i64 = owned_i64(cell_owned(rows, r, 6u64) ?? bsqlite.OwnedVal.Null) ?? 0i64
-            let gist: Option<str> = owned_text(cell_owned(rows, r, 7u64) ?? bsqlite.OwnedVal.Null)
-            let chunk_pos: i64 = owned_i64(cell_owned(rows, r, 8u64) ?? bsqlite.OwnedVal.Null) ?? 0i64
-            let seq: i64 = owned_i64(cell_owned(rows, r, 9u64) ?? bsqlite.OwnedVal.Null) ?? 0i64
-            let context: Option<str> = owned_text(cell_owned(rows, r, 10u64) ?? bsqlite.OwnedVal.Null)
+            let hash: str = owned_text(cell_owned(rows, r, 1u64) ?? bsqlite.OwnedVal.Null) ?? ""
+            let seq: i64 = owned_i64(cell_owned(rows, r, 2u64) ?? bsqlite.OwnedVal.Null) ?? 0i64
+            let chunk_pos: i64 = owned_i64(cell_owned(rows, r, 3u64) ?? bsqlite.OwnedVal.Null) ?? 0i64
             let hash_seq: str = "${hash}_${seq}"
             match scores.lookup(hash_seq) {
                 .Some(sim) => {
-                    let key: str = "${coll}/${path}"
-                    let pos: u64 = if chunk_pos < 0i64 { 0u64 } else { chunk_pos.to_u64() }
-                    let replace: bool = match best.lookup(key) {
-                        .Some(prev) => qmd.store_state.better_chunk(sim, pos, prev.score, prev.chunk_pos),
-                        .None => true,
-                    }
-                    if replace {
-                        let doc: qmd.document.Document = qmd.document.Document {
-                            collection: coll,
-                            path,
-                            title,
-                            hash,
-                            modified_at,
-                            body_len: if body_len < 0i64 { 0u64 } else { body_len.to_u64() },
-                            body: .None,
-                            gist,
-                            context,
-                        }
-                        best.insert(key, qmd.document.SearchResult { doc, score: sim, source: .Vec, chunk_pos: .Some(pos) })
+                    let content_opt: Option<VecContentMeta> = content_by_hash.lookup(hash.clone())
+                    match content_opt {
+                        .Some(cm) => {
+                            let indices: Vec<u64> = match docs_by_hash.lookup(hash.clone()) {
+                                .Some(v) => v.clone(),
+                                .None => [],
+                            }
+                            for idx in indices {
+                                let d: VecDocMeta = docs[idx].clone()
+                                let key: str = "${d.collection}/${d.path}"
+                                let pos: u64 = if chunk_pos < 0i64 { 0u64 } else { chunk_pos.to_u64() }
+                                let replace: bool = match best.lookup(key.clone()) {
+                                    .Some(prev) => qmd.store_state.better_chunk(sim, pos, prev.score, prev.chunk_pos),
+                                    .None => true,
+                                }
+                                if replace {
+                                    let doc: qmd.document.Document = qmd.document.Document {
+                                        collection: d.collection,
+                                        path: d.path,
+                                        title: d.title,
+                                        hash: d.hash,
+                                        modified_at: d.modified_at,
+                                        body_len: if cm.body_len < 0i64 { 0u64 } else { cm.body_len.to_u64() },
+                                        body: .None,
+                                        gist: cm.gist.clone(),
+                                        context: d.context,
+                                    }
+                                    best.insert(key, qmd.document.SearchResult { doc, score: sim, source: .Vec, chunk_pos: .Some(pos) })
+                                }
+                            }
+                        },
+                        .None => (),
                     }
                 },
                 .None => (),
             }
             r += 1u64
         }
-        row_ns += std.perf.now_ns() - r0
     }
-    let t2 = std.perf.now_ns()
+    let t4 = std.perf.now_ns()
     let results: Vec<qmd.document.SearchResult> = []
     for k in best.keys_view() {
         match best.lookup(k) {
@@ -1944,8 +1992,8 @@ pub fn Store.search_vec(
     results.sort_by({ (a: qmd.document.SearchResult, b: qmd.document.SearchResult) -> Ordering => {
         if a.score > b.score { .Less } else if a.score < b.score { .Greater } else if a.doc.collection < b.doc.collection { .Less } else if a.doc.collection > b.doc.collection { .Greater } else if a.doc.path < b.doc.path { .Less } else if a.doc.path > b.doc.path { .Greater } else { .Equal }
     } })
-    let t3 = std.perf.now_ns()
-    let _ = try { std.sys.write_text("/tmp/qmd_vsearch_timing.txt".clone(), "pass1=${(t1-t0)/1_000_000u64} pass2=${(t2-t1)/1_000_000u64} sort=${(t3-t2)/1_000_000u64} query=${query_ns/1_000_000u64} rows=${row_ns/1_000_000u64}\n".clone())?; true } catch { _ => false }
+    let t5 = std.perf.now_ns()
+    let _ = try { std.sys.write_text("/tmp/qmd_vsearch_timing.txt".clone(), "vec=${(t1-t0)/1_000_000u64} docs=${(t2-t1)/1_000_000u64} content=${(t3-t2)/1_000_000u64} cv=${(t4-t3)/1_000_000u64} sort=${(t5-t4)/1_000_000u64}\n".clone())?; true } catch { _ => false }
     let out: Vec<qmd.document.SearchResult> = []
     let lim: u64 = if limit < results.len() { limit } else { results.len() }
     let i: u64 = 0
