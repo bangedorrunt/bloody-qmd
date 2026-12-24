@@ -1451,7 +1451,7 @@ pub fn Store.search_vec(
     limit: u64,
     collection: Option<str>,
 ) -> Vec<qmd.document.SearchResult> needs { std.sys.Fs } fails { qmd.error.Error } {
-    let embeddings: Map<str, Vec<f32>> = Map.new<str, Vec<f32>>()
+    let scores: Map<str, f64> = Map.new<str, f64>()
     let last_vec_rowid: i64 = 0
     let vec_chunk: i64 = 500
     loop {
@@ -1467,7 +1467,8 @@ pub fn Store.search_vec(
             last_vec_rowid = rowid
             let hash_seq: str = owned_text(cell_owned(vrows, vr, 1u64) ?? bsqlite.OwnedVal.Null) ?? ""
             let emb_bytes: Vec<u8> = owned_blob(cell_owned(vrows, vr, 2u64) ?? bsqlite.OwnedVal.Null) ?? []
-            embeddings.insert(hash_seq, qmd.store_state.decode_f32s(emb_bytes))
+            let emb: Vec<f32> = qmd.store_state.decode_f32s(emb_bytes)
+            scores.insert(hash_seq, qmd.store_state.cosine_similarity(query_embedding, emb))
             vr += 1u64
         }
     }
@@ -1508,9 +1509,8 @@ pub fn Store.search_vec(
             let seq: i64 = owned_i64(cell_owned(rows, r, 9u64) ?? bsqlite.OwnedVal.Null) ?? 0i64
             let context: Option<str> = owned_text(cell_owned(rows, r, 10u64) ?? bsqlite.OwnedVal.Null)
             let hash_seq: str = "${hash}_${seq}"
-            match embeddings.lookup(hash_seq) {
-                .Some(emb) => {
-                    let sim: f64 = qmd.store_state.cosine_similarity(query_embedding, emb)
+            match scores.lookup(hash_seq) {
+                .Some(sim) => {
                     let key: str = "${coll}/${path}"
                     let pos: u64 = if chunk_pos < 0i64 { 0u64 } else { chunk_pos.to_u64() }
                     let replace: bool = match best.lookup(key) {
