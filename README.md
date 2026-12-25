@@ -31,8 +31,8 @@ the built-in `pkg/walk` package), CSV output via `pkg/csv`, the
 ingest deactivation cliff guard warning, missing-embedding model errors for
 HTTP `qmd_query`/`qmd_vsearch`, FTS5 query errors for empty/punctuation/raw MCP searches, and
 two `pkg/verify` models (CLI parsing/help dispatch and MCP dispatch/health
-routing). The offline gates (`blood check`, `blood test` — 520 tests, `blood lint`,
-`blood build`) are green; the expanded differential CLI/MCP test against the
+routing). The offline gates (`blood check`, `blood test` — 498 tests, `blood lint`,
+`blood build`, plus the 23 `metal` package tests via `cd metal && blood test`) are green; the expanded differential CLI/MCP test against the
 Rust `qmd` binary and the gated real-model parity test pass. The GGUF models
 run on the Apple Metal GPU through the `blood-metal` `metal` package (pure
 Blood MSL kernels in `src/gpu_msl.blood` / `src/gpu_model_msl.blood`, host
@@ -49,9 +49,12 @@ behavior.
 - Blood 0.0.21 (`export PATH="$HOME/.blood/bin:$PATH"`).
 - No other runtime dependencies. `pkg/yaml`, `pkg/verify`, `pkg/bsqlite`,
   `pkg/fuzzy`, `pkg/http`, `pkg/gguf`, `pkg/walk`, `pkg/csv`, `pkg/toml`, the
-  local workspace `metal` package (blood-metal, `allow_ffi: true`, macOS
-  Metal/Foundation shim in `metal/shim/`), and the `mcp` package (blood-mcp,
-  pinned Git dependency
+  `metal` package (blood-metal, pinned Git dependency
+  `github:bangedorrunt/bloody-qmd@251e212b7383988df2baa104a056b724c8ebc72a` path
+  `metal`, `allow_ffi: true`, macOS Metal/Foundation shim in `metal/shim/`; the
+  package is a Git dep so `qmd` itself can be fetched as a dependency, and its
+  23 tests run in its own workspace via `cd metal && blood test`), and the `mcp`
+  package (blood-mcp, pinned Git dependency
   `github:bangedorrunt/blood-mcp@e48473ef16a32a9a0170008708982534a6f87d1c`) are
   resolved from the Blood package registry/Git (cached under `.blood/pkgs/`).
   `http` and `mcp` carry the network/process caps and grants declared in
@@ -69,7 +72,8 @@ behavior.
 export PATH="$HOME/.blood/bin:$PATH"
 
 blood check          # type/ownership/effect check
-blood test           # 520 tests (unit, property, fixture, model conformance, mutation, CLI/MCP, GPU)
+blood test           # 498 tests (unit, property, fixture, model conformance, mutation, CLI/MCP, GPU)
+(cd metal && blood test)  # 23 metal package tests (separate workspace)
 blood lint src cli/src   # 0 warnings (advice only)
 blood build          # builds ./qmd
 ./qmd --version      # qmd 1.3.0
@@ -174,7 +178,7 @@ do not invent new behavior.
 | `src/gpu_model_msl.blood` | Metal Shading Language source for the model graphs (quantized GEMM tiles, BERT/Gemma/Qwen3 batch kernels, MMA peak). |
 | `src/gpu_tests.blood` | GPU kernel correctness tests (quantized GEMV/GEMM vs CPU, attention, norms, graph parity). |
 | `src/gpu_bench_tests.blood` | Gated (`QMD_BENCH=1`) GPU kernel bandwidth, MMA peak, and decode timing benchmark. |
-| `metal/` | Workspace member `metal` (blood-metal): typed Apple Metal compute wrappers (`metal.blood`, `compute.blood`, `sys.blood`) and the Objective-C shim (`shim/metal_shim.{h,m}`); the only FFI exception (`allow_ffi: true`). |
+| `metal/` | `metal` package (blood-metal, pinned Git dependency `251e212` path `metal`): typed Apple Metal compute wrappers (`metal.blood`, `compute.blood`, `sys.blood`) and the Objective-C shim (`shim/metal_shim.{h,m}`); the only FFI exception (`allow_ffi: true`). Its own workspace (`metal/workspace.blood`) runs the 23 metal tests via `cd metal && blood test`. |
 | `src/cli/mcp_compat.blood` | Rust-compatible MCP mode (`QMD_MCP_MODE=rust`): stateless JSON stdio/HTTP servers matching Rust qmd's wire behavior (no session id, GET/DELETE 405, `/health`, exact payloads). |
 | `src/cli/mcp_compat_tests.blood` | Tests for the Rust-compatible MCP mode (stdio byte-exact responses, HTTP statuses/headers/bodies, chunked/keep-alive, tools). |
 | `src/verify/migration_model.blood` | `pkg/verify` model of the Rust-index migration state machine (backup, row copy, vectors table, version). |

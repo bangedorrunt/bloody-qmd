@@ -52,7 +52,7 @@ pub fn main() -> u8 {
                                     let notes: Vec<str> = build.notes.clone()
                                     let note_repeat: u64 = if req.collections.len() > 1u64 { req.collections.len() } else { 1u64 }
                                     for _ in 0..note_repeat {
-                                        let _ = qmd.cli.main.print_notes(notes.clone()) ?? ()
+                                        let _ = qmd.cli.main.print_notes(notes) ?? ()
                                     }
                                     let store_res: Result<qmd.store.Store, qmd.error.Error> = try {
                                         .Ok(qmd.store.Store.with_index(index)?)
@@ -132,7 +132,7 @@ pub fn main() -> u8 {
                                     let notes: Vec<str> = build.notes.clone()
                                     let note_repeat: u64 = if req.collections.len() > 1u64 { req.collections.len() } else { 1u64 }
                                     for _ in 0..note_repeat {
-                                        let _ = qmd.cli.main.print_notes(notes.clone()) ?? ()
+                                        let _ = qmd.cli.main.print_notes(notes) ?? ()
                                     }
                                     let store_res: Result<qmd.store.Store, qmd.error.Error> = try {
                                         .Ok(qmd.store.Store.with_index(index)?)

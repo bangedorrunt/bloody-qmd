@@ -104,7 +104,7 @@ pub fn report_error(e: qmd.error.Error) -> u8 needs { std.sys.Env, std.sys.Stdio
     1u8
 }
 
-pub fn print_notes(notes: Vec<str>) -> () needs { std.sys.Stdio } fails { qmd.error.Error } {
+pub fn print_notes(notes: [str]) -> () needs { std.sys.Stdio } fails { qmd.error.Error } {
     for n in notes {
         qmd.cli.commands.errln(n)?
     }
