@@ -356,7 +356,7 @@ priv fn init_db(mut db: bsqlite.Database, cfg: qmd.collections.Config) needs { s
     let schema_rows: bsqlite.RowSet = query_params(mut db, "SELECT 1 FROM sqlite_master WHERE type='table' AND name='documents'", [])?
     let has_schema: bool = schema_rows.len() > 0u64
     if user_ver >= 2i64 && has_schema {
-        let _ = try { exec_sql(mut db, "PRAGMA synchronous = NORMAL")? } catch { e => () }
+        let _ = try { exec_sql(mut db, "PRAGMA synchronous = NORMAL")?; true } catch { _ => false }
         return
     }
     if !has_schema {
@@ -442,7 +442,7 @@ priv fn init_db(mut db: bsqlite.Database, cfg: qmd.collections.Config) needs { s
         ")?
         exec_sql(mut db, "COMMIT")?
         fresh_committed = true
-        let _ = try { exec_sql(mut db, "PRAGMA synchronous = NORMAL")? } catch { e => () }
+        let _ = try { exec_sql(mut db, "PRAGMA synchronous = NORMAL")?; true } catch { _ => false }
         return
     }
     exec_sql(mut db, r"
@@ -496,7 +496,7 @@ priv fn init_db(mut db: bsqlite.Database, cfg: qmd.collections.Config) needs { s
         .Err(_) => (),
     }
     create_fts_triggers(mut db, cfg)?
-    let _ = try { exec_sql(mut db, "PRAGMA synchronous = NORMAL")? } catch { e => () }
+    let _ = try { exec_sql(mut db, "PRAGMA synchronous = NORMAL")?; true } catch { _ => false }
 }
 
 priv fn create_fts_triggers(mut db: bsqlite.Database, cfg: qmd.collections.Config) needs { std.sys.Fs } fails { qmd.error.Error } {
@@ -1430,7 +1430,7 @@ pub fn Store.search_fts(
                 }
             }
             if !fast_ok {
-                let body_str: str = try { std.text.from_utf8_slice(body_bytes)? } catch { std.Malformed { .. } => "" }
+                let body_str: str = try { Option.Some<str>(std.text.from_utf8_slice(body_bytes)?) } catch { std.Malformed { .. } => Option.None<str> } ?? "".clone()
                 let columns: Vec<Vec<Vec<u8>>> = [
                     qmd.store_fts.tokenize(filepath),
                     qmd.store_fts.tokenize(title),
