@@ -1291,6 +1291,10 @@ pub fn Store.search_fts(
     if parsed.positive.len() == 0u64 {
         return []
     }
+    match Store.search_fts_postings(mut store, parsed.clone(), limit, collection.clone())? {
+        .Some(fast) => return fast,
+        .None => (),
+    }
     let match_query: str = qmd.store_fts.render_positive(parsed)
     let coll_filter: str = match collection {
         .Some(_) => " AND d.collection = ?2",
@@ -3084,4 +3088,410 @@ pub fn Store.search_with_embeddings(
     }
     results.truncate(limit)
     Store.attach_context(store, results)
+}
+
+
+struct FtsIdxRow {
+    segid: u64
+    term: Vec<u8>
+    pgno: u64
+}
+
+struct FtsPosting {
+    term: Vec<u8>
+    rowid: i64
+    seg_rank: u64
+    counts: [u64; 4]
+}
+
+struct FtsDocReader {
+    segid: u64
+    pgno_last: u64
+    pg: u64
+    page: qmd.store_fts.LeafPage
+    pos: u64
+    end: u64
+    can_continue: bool
+    on_cont: bool
+    cont_roff: u64
+}
+
+struct FtsCandidateScore {
+    rowid: i64
+    score: f64
+}
+
+priv fn fts_load_leaf(mut store: Store, segid: u64, pgno: u64) -> Option<qmd.store_fts.LeafPage> needs { std.sys.Fs } fails { qmd.error.Error } {
+    let key: i64 = ((segid << 37u64) | pgno).to_i64()
+    let rows: bsqlite.RowSet = query_params(mut store.db, "SELECT block FROM documents_fts_data WHERE id = ?1", [i64_param(key)])?
+    if rows.len() == 0u64 { return .None }
+    let raw: Vec<u8> = owned_blob(cell_owned(rows, 0u64, 0u64) ?? bsqlite.OwnedVal.Null) ?? []
+    qmd.store_fts.parse_leaf(move raw)
+}
+
+priv fn fts_dr_ensure(mut store: Store, mut dr: FtsDocReader) -> bool needs { std.sys.Fs } fails { qmd.error.Error } {
+    while dr.pos >= dr.end {
+        if !dr.can_continue || dr.pg >= dr.pgno_last { return false }
+        let next_pg: u64 = dr.pg + 1u64
+        let lp: qmd.store_fts.LeafPage = match fts_load_leaf(mut store, dr.segid, next_pg)? {
+            .Some(p) => p,
+            .None => return false,
+        }
+        let first_off: u64 = if lp.offs.len() > 0u64 { lp.offs[0] } else { lp.sz }
+        if first_off == 4u64 {
+            dr.pg = next_pg
+            dr.page = lp
+            dr.pos = 4u64
+            dr.end = 4u64
+            dr.can_continue = false
+            dr.on_cont = false
+            return false
+        }
+        dr.can_continue = lp.offs.len() == 0u64 && next_pg < dr.pgno_last
+        dr.on_cont = lp.roff >= 4u64 && lp.roff < first_off
+        dr.cont_roff = lp.roff
+        dr.pg = next_pg
+        dr.page = lp
+        dr.pos = 4u64
+        dr.end = first_off
+    }
+    true
+}
+
+priv fn fts_dr_varint(mut store: Store, mut dr: FtsDocReader) -> Option<u64> needs { std.sys.Fs } fails { qmd.error.Error } {
+    let v: u64 = 0u64
+    let k: u64 = 0u64
+    while k < 9u64 {
+        if !fts_dr_ensure(mut store, mut dr)? { return .None }
+        let c = dr.page.bytes[dr.pos]
+        dr.pos += 1u64
+        if k == 8u64 { return .Some((v << 8u64) | c.to_u64()) }
+        v = (v << 7u64) | (c & 0x7fu8).to_u64()
+        if (c & 0x80u8) == 0u8 { return .Some(v) }
+        k += 1u64
+    }
+    .None
+}
+
+priv fn fts_dr_bytes(mut store: Store, mut dr: FtsDocReader, n: u64) -> Option<Vec<u8>> needs { std.sys.Fs } fails { qmd.error.Error } {
+    let out: Vec<u8> = []
+    let rem: u64 = n
+    while rem > 0u64 {
+        if !fts_dr_ensure(mut store, mut dr)? { return .None }
+        let avail: u64 = dr.end - dr.pos
+        let take: u64 = if rem < avail { rem } else { avail }
+        out.push_bytes(dr.page.bytes.view_of()[dr.pos..(dr.pos + take)])
+        dr.pos += take
+        rem -= take
+    }
+    .Some(out)
+}
+
+priv fn fts_scan_segment_postings(
+    mut store: Store,
+    seg: qmd.store_fts.FtsSegInfo,
+    seg_rank: u64,
+    key: Vec<u8>,
+    is_prefix: bool,
+    idx_rows: Vec<FtsIdxRow>,
+    mut out: Vec<FtsPosting>,
+) -> Option<()> needs { std.sys.Fs } fails { qmd.error.Error } {
+    if seg.pgno_first == 0u64 || seg.pgno_first > seg.pgno_last { return .Some(()) }
+    let pg_start: u64 = seg.pgno_first
+    let found_idx: bool = false
+    for row in idx_rows {
+        if row.segid == seg.segid {
+            let cmp = qmd.store_fts.bytes_cmp(row.term.view_of(), key.view_of())
+            if cmp is .Less || cmp is .Equal {
+                pg_start = row.pgno
+                found_idx = true
+            }
+        }
+    }
+    let pg: u64 = if found_idx { pg_start } else { seg.pgno_first }
+    let page: qmd.store_fts.LeafPage = match fts_load_leaf(mut store, seg.segid, pg)? {
+        .Some(p) => p,
+        .None => return .None,
+    }
+    let ti: u64 = 0u64
+    let cur_term: Vec<u8> = []
+    loop {
+        while ti >= page.offs.len() {
+            if pg >= seg.pgno_last { return .Some(()) }
+            pg += 1u64
+            let next_page: qmd.store_fts.LeafPage = match fts_load_leaf(mut store, seg.segid, pg)? {
+                .Some(p) => p,
+                .None => return .None,
+            }
+            page = next_page
+            ti = 0u64
+            cur_term.clear()
+        }
+        let hdr = qmd.store_fts.decode_term_hdr(page, ti, mut cur_term)
+        let (doc_start, next_off) = match hdr {
+            .Some(v) => v,
+            .None => return .None,
+        }
+        let want: bool = false
+        let past: bool = false
+        let tv = cur_term.view_of()
+        if is_prefix {
+            if qmd.store_fts.bytes_starts_with_pub(tv, key.view_of()) { want = true }
+            else if qmd.store_fts.bytes_cmp(tv, key.view_of()) is .Greater { past = true }
+        } else {
+            match qmd.store_fts.bytes_cmp(tv, key.view_of()) {
+                .Equal => want = true,
+                .Greater => past = true,
+                .Less => (),
+            }
+        }
+        if past { return .Some(()) }
+        if !want {
+            ti += 1u64
+            continue
+        }
+        let start_pg_term: u64 = pg
+        let can_cont: bool = ti + 1u64 == page.offs.len() && pg < seg.pgno_last
+        let dr = FtsDocReader {
+            segid: seg.segid,
+            pgno_last: seg.pgno_last,
+            pg,
+            page: page,
+            pos: doc_start,
+            end: next_off,
+            can_continue: can_cont,
+            on_cont: false,
+            cont_roff: 0u64,
+        }
+        let first_row: bool = true
+        let prev_rowid: i64 = 0i64
+        while fts_dr_ensure(mut store, mut dr)? {
+            let is_abs: bool = first_row || (dr.on_cont && dr.pos == dr.cont_roff)
+            let delta: u64 = match fts_dr_varint(mut store, mut dr)? {
+                .Some(v) => v,
+                .None => return .None,
+            }
+            let rowid: i64 = if is_abs { delta.to_i64() } else { prev_rowid.wrapping_add(delta.to_i64()) }
+            if !first_row && rowid <= prev_rowid { return .None }
+            if dr.on_cont && is_abs { dr.on_cont = false }
+            prev_rowid = rowid
+            first_row = false
+            let sz_del: u64 = match fts_dr_varint(mut store, mut dr)? {
+                .Some(v) => v,
+                .None => return .None,
+            }
+            if (sz_del & 1u64) != 0u64 { return .None }
+            let pos_len: u64 = sz_del >> 1u64
+            if pos_len == 0u64 { continue }
+            let poslist: Vec<u8> = match fts_dr_bytes(mut store, mut dr, pos_len)? {
+                .Some(v) => v,
+                .None => return .None,
+            }
+            let counts: [u64; 4] = match qmd.store_fts.decode_poslist_counts(poslist.view_of()) {
+                .Some(c) => c,
+                .None => return .None,
+            }
+            out.push(FtsPosting { term: cur_term.clone(), rowid, seg_rank, counts })
+        }
+        let end_pg: u64 = dr.pg
+        page = dr.page
+        if end_pg != start_pg_term {
+            pg = end_pg
+            ti = 0u64
+            cur_term.clear()
+        } else {
+            ti += 1u64
+        }
+        if !is_prefix { return .Some(()) }
+    }
+    .Some(())
+}
+
+priv fn fts_phrase_postings(
+    mut store: Store,
+    segs: Vec<qmd.store_fts.FtsSegInfo>,
+    idx_rows: Vec<FtsIdxRow>,
+    phrase: qmd.store_fts.Phrase,
+) -> Option<Vec<(i64, [u64; 4])>> needs { std.sys.Fs } fails { qmd.error.Error } {
+    let key: Vec<u8> = phrase.tokens[0].clone()
+    let raw: Vec<FtsPosting> = []
+    let si: u64 = 0u64
+    while si < segs.len() {
+        let scan_res: Option<()> = fts_scan_segment_postings(mut store, segs[si].clone(), si, key.clone(), phrase.prefix, idx_rows, mut raw)?
+        match scan_res {
+            .Some(_) => {},
+            .None => return .None,
+        }
+        si += 1u64
+    }
+    if raw.len() == 0u64 { return .Some([]) }
+    raw.sort_by({ (a: FtsPosting, b: FtsPosting) -> Ordering => {
+        match qmd.store_fts.bytes_cmp(a.term.view_of(), b.term.view_of()) {
+            .Equal => if a.rowid < b.rowid { .Less } else if a.rowid > b.rowid { .Greater } else if a.seg_rank < b.seg_rank { .Less } else if a.seg_rank > b.seg_rank { .Greater } else { .Equal },
+            ord => ord,
+        }
+    } })
+    let dedup: Vec<FtsPosting> = []
+    for r in move raw {
+        let dup: bool = dedup.len() > 0u64 && dedup[dedup.len() - 1u64].rowid == r.rowid && qmd.store_fts.bytes_cmp(dedup[dedup.len() - 1u64].term.view_of(), r.term.view_of()) is .Equal
+        if !dup { dedup.push(r) }
+    }
+    dedup.sort_by({ (a: FtsPosting, b: FtsPosting) -> Ordering => {
+        if a.rowid < b.rowid { .Less } else if a.rowid > b.rowid { .Greater } else { .Equal }
+    } })
+    let merged: Vec<(i64, [u64; 4])> = []
+    for r in dedup {
+        if merged.len() > 0u64 && merged[merged.len() - 1u64].0 == r.rowid {
+            let prev: [u64; 4] = merged[merged.len() - 1u64].1
+            let sum: [u64; 4] = [prev[0] + r.counts[0], prev[1] + r.counts[1], prev[2] + r.counts[2], prev[3] + r.counts[3]]
+            merged[merged.len() - 1u64] = (r.rowid, sum)
+        } else {
+            merged.push((r.rowid, r.counts))
+        }
+    }
+    .Some(merged)
+}
+
+priv fn fts_docsize_lookup(sizes: Vec<(u64, u64)>, rowid: u64) -> u64 {
+    let lo: u64 = 0u64
+    let hi: u64 = sizes.len()
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2u64
+        if sizes[mid].0 < rowid { lo = mid + 1u64 }
+        else if sizes[mid].0 > rowid { hi = mid }
+        else { return sizes[mid].1 }
+    }
+    0u64
+}
+
+priv fn Store.search_fts_postings(
+    mut store: Store,
+    parsed: qmd.store_fts.FtsQuery,
+    limit: u64,
+    collection: Option<str>,
+) -> Option<Vec<qmd.document.SearchResult>> needs { std.sys.Fs } fails { qmd.error.Error } {
+    if collection is .Some(_) { return .None }
+    if parsed.negative.len() > 0u64 { return .None }
+    if parsed.positive.len() == 0u64 { return .None }
+    for ph in parsed.positive.clone() {
+        if ph.tokens.len() != 1u64 { return .None }
+    }
+    let struct_rows: bsqlite.RowSet = query_params(mut store.db, "SELECT block FROM documents_fts_data WHERE id = 10", [])?
+    if struct_rows.len() == 0u64 { return .None }
+    let struct_blob: Vec<u8> = owned_blob(cell_owned(struct_rows, 0u64, 0u64) ?? bsqlite.OwnedVal.Null) ?? []
+    let segs: Vec<qmd.store_fts.FtsSegInfo> = match qmd.store_fts.parse_struct(struct_blob.view_of()) {
+        .Some(s) => s,
+        .None => return .None,
+    }
+    let idx_rows: Vec<FtsIdxRow> = []
+    let idx_set: bsqlite.RowSet = query_params(mut store.db, "SELECT segid, term, pgno FROM documents_fts_idx ORDER BY segid, term", [])?
+    let ir: u64 = 0u64
+    while ir < idx_set.len() {
+        let segid: i64 = owned_i64(cell_owned(idx_set, ir, 0u64) ?? bsqlite.OwnedVal.Null) ?? 0i64
+        let term: Vec<u8> = owned_blob(cell_owned(idx_set, ir, 1u64) ?? bsqlite.OwnedVal.Null) ?? []
+        let pgno: i64 = owned_i64(cell_owned(idx_set, ir, 2u64) ?? bsqlite.OwnedVal.Null) ?? 0i64
+        idx_rows.push(FtsIdxRow { segid: segid.to_u64(), term, pgno: (pgno.to_u64() >> 1u64) })
+        ir += 1u64
+    }
+    let sizes: Vec<(u64, u64)> = []
+    let total_tokens: u64 = 0u64
+    let size_set: bsqlite.RowSet = query_params(mut store.db, "SELECT id, sz FROM documents_fts_docsize ORDER BY id", [])?
+    let sr: u64 = 0u64
+    while sr < size_set.len() {
+        let sid: i64 = match size_set.cell(sr, 0u64) { .Some(v) => v.as_i64() ?? 0i64, .None => 0i64 }
+        let dl: u64 = 0u64
+        match size_set.cell(sr, 1u64) {
+            .Some(v) => match v {
+                .Blob(b) => {
+                    let counts: Vec<u64> = qmd.store_fts.decode_varints(b.view_of())
+                    for c in counts { dl += c }
+                },
+                .Text(b) => {
+                    let counts: Vec<u64> = qmd.store_fts.decode_varints(b.view_of())
+                    for c in counts { dl += c }
+                },
+                _ => {}
+            },
+            .None => {}
+        }
+        sizes.push((sid.to_u64(), dl))
+        total_tokens += dl
+        sr += 1u64
+    }
+    let n_rows: u64 = sizes.len()
+    let avgdl: f64 = if n_rows == 0u64 { 1.0 } else { total_tokens.to_f64() / n_rows.to_f64() }
+    let n_hits: Vec<u64> = []
+    let candidates: Vec<(i64, Vec<[u64; 4]>)> = []
+    let pi: u64 = 0u64
+    while pi < parsed.positive.len() {
+        let merged: Vec<(i64, [u64; 4])> = match fts_phrase_postings(mut store, segs.clone(), idx_rows.clone(), parsed.positive[pi].clone())? {
+            .Some(v) => v,
+            .None => return .None,
+        }
+        n_hits.push(merged.len())
+        if pi == 0u64 {
+            for pair in move merged { candidates.push((pair.0, [pair.1])) }
+        } else {
+            let next_candidates: Vec<(i64, Vec<[u64; 4]>)> = []
+            let ci: u64 = 0u64
+            let mi: u64 = 0u64
+            while ci < candidates.len() && mi < merged.len() {
+                if candidates[ci].0 < merged[mi].0 { ci += 1u64 }
+                else if candidates[ci].0 > merged[mi].0 { mi += 1u64 }
+                else {
+                    let cs: Vec<[u64; 4]> = candidates[ci].1.clone()
+                    cs.push(merged[mi].1)
+                    next_candidates.push((candidates[ci].0, cs))
+                    ci += 1u64
+                    mi += 1u64
+                }
+            }
+            candidates = next_candidates
+        }
+        pi += 1u64
+    }
+    if candidates.len() == 0u64 { return .Some([]) }
+    let scored: Vec<FtsCandidateScore> = []
+    for cand in candidates {
+        let dl: u64 = fts_docsize_lookup(sizes, cand.0.to_u64())
+        let mag: f64 = qmd.store_fts.bm25_magnitude_counts(parsed.positive.clone(), cand.1.clone(), [10.0, 2.0, 1.0, 1.5], dl, n_rows, avgdl, n_hits.clone())
+        scored.push(FtsCandidateScore { rowid: cand.0, score: qmd.search.normalize_bm25(mag) })
+    }
+    scored.sort_by({ (a: FtsCandidateScore, b: FtsCandidateScore) -> Ordering => {
+        if a.score > b.score { .Less } else if a.score < b.score { .Greater } else if a.rowid < b.rowid { .Less } else if a.rowid > b.rowid { .Greater } else { .Equal }
+    } })
+    let out: Vec<qmd.document.SearchResult> = []
+    let si: u64 = 0u64
+    while si < scored.len() && out.len() < limit {
+        let rowid: i64 = scored[si].rowid
+        let rows: bsqlite.RowSet = query_params(
+            mut store.db,
+            "SELECT d.collection, d.path, d.title, d.hash, d.modified_at, LENGTH(c.doc), c.abstract, d.context FROM documents d JOIN content c ON c.hash = d.hash WHERE d.id = ?1 AND d.active = 1",
+            [i64_param(rowid)],
+        )?
+        if rows.len() > 0u64 {
+            let coll: str = owned_text(cell_owned(rows, 0u64, 0u64) ?? bsqlite.OwnedVal.Null) ?? ""
+            let path: str = owned_text(cell_owned(rows, 0u64, 1u64) ?? bsqlite.OwnedVal.Null) ?? ""
+            let title: str = owned_text(cell_owned(rows, 0u64, 2u64) ?? bsqlite.OwnedVal.Null) ?? ""
+            let hash: str = owned_text(cell_owned(rows, 0u64, 3u64) ?? bsqlite.OwnedVal.Null) ?? ""
+            let modified_at: str = owned_text(cell_owned(rows, 0u64, 4u64) ?? bsqlite.OwnedVal.Null) ?? ""
+            let body_len: i64 = owned_i64(cell_owned(rows, 0u64, 5u64) ?? bsqlite.OwnedVal.Null) ?? 0i64
+            let gist: Option<str> = owned_text(cell_owned(rows, 0u64, 6u64) ?? bsqlite.OwnedVal.Null)
+            let context: Option<str> = qmd.collections.resolve_context(store.cfg, coll.clone(), path.clone())
+            let doc: qmd.document.Document = qmd.document.Document {
+                collection: coll,
+                path,
+                title,
+                hash,
+                modified_at,
+                body_len: if body_len < 0i64 { 0u64 } else { body_len.to_u64() },
+                body: .None,
+                gist,
+                context,
+            }
+            out.push(qmd.document.SearchResult { doc, score: scored[si].score, source: .Fts, chunk_pos: .None })
+        }
+        si += 1u64
+    }
+    .Some(out)
 }
