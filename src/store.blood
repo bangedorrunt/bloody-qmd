@@ -1748,8 +1748,7 @@ pub fn Store.search_vec(
             last_vec_rowid = rowid
             let hash_seq: str = owned_text(cell_owned(vrows, vr, 1u64) ?? bsqlite.OwnedVal.Null) ?? ""
             let emb_bytes: Vec<u8> = owned_blob(cell_owned(vrows, vr, 2u64) ?? bsqlite.OwnedVal.Null) ?? []
-            let emb: Vec<f32> = qmd.store_state.decode_f32s(emb_bytes)
-            scores.insert(hash_seq, qmd.store_state.cosine_similarity(query_embedding, emb))
+            scores.insert(hash_seq, qmd.store_state.cosine_similarity_bytes(query_embedding, emb_bytes))
             vr += 1u64
         }
     }

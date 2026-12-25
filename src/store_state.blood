@@ -178,6 +178,46 @@ pub fn cosine_similarity(a: Vec<f32>, b: Vec<f32>) -> f64 {
     (dot / (na * nb)).to_f64()
 }
 
+/// Cosine similarity between an f32 query vector and a little-endian f32 blob.
+pub fn cosine_similarity_bytes(a: [f32], bytes: [u8]) -> f64 {
+    let n: u64 = bytes.len() / 4u64
+    if a.len() != n || n == 0u64 {
+        return 0.0
+    }
+    let dotv: simd<f32, 8> = std.simd.f32x8.splat(0.0f32)
+    let na2v: simd<f32, 8> = std.simd.f32x8.splat(0.0f32)
+    let nb2v: simd<f32, 8> = std.simd.f32x8.splat(0.0f32)
+    let i: u64 = 0u64
+    while i + 8u64 <= n {
+        let av: simd<f32, 8> = std.simd.f32x8.load_slice(a, i)
+        let bv: simd<f32, 8> = std.simd.f32x8.load(bytes, i * 4u64)
+        dotv = std.simd.f32x8.fma(av, bv, dotv)
+        na2v = std.simd.f32x8.fma(av, av, na2v)
+        nb2v = std.simd.f32x8.fma(bv, bv, nb2v)
+        i += 8u64
+    }
+    let dot: f32 = std.simd.f32x8.reduce_add(dotv)
+    let na2: f32 = std.simd.f32x8.reduce_add(na2v)
+    let nb2: f32 = std.simd.f32x8.reduce_add(nb2v)
+    let dot_tail: f32 = dot
+    let na2_tail: f32 = na2
+    let nb2_tail: f32 = nb2
+    while i < n {
+        let x: f32 = a[i]
+        let y: f32 = std.f32.from_bits(std.bytes.load_u32_le(bytes, i * 4u64))
+        dot_tail += x * y
+        na2_tail += x * x
+        nb2_tail += y * y
+        i += 1u64
+    }
+    let na: f32 = std.f32.sqrt(na2_tail)
+    let nb: f32 = std.f32.sqrt(nb2_tail)
+    if na == 0.0f32 || nb == 0.0f32 {
+        return 0.0
+    }
+    (dot_tail / (na * nb)).to_f64()
+}
+
 /// Encode f32 values as little-endian bytes (the `vectors_vec.embedding` blob).
 pub fn encode_f32s(v: Vec<f32>) -> Vec<u8> {
     let out: Vec<u8> = []
