@@ -3245,9 +3245,9 @@ priv fn fts_scan_segment_postings(
     mut store: Store,
     seg: qmd.store_fts.FtsSegInfo,
     seg_rank: u64,
-    key: Vec<u8>,
+    key: [u8],
     is_prefix: bool,
-    idx_rows: Vec<FtsIdxRow>,
+    idx_rows: [FtsIdxRow],
     mut out: Vec<FtsPosting>,
 ) -> Option<()> needs { std.sys.Fs } fails { qmd.error.Error } {
     if seg.pgno_first == 0u64 || seg.pgno_first > seg.pgno_last { return .Some(()) }
@@ -3255,7 +3255,7 @@ priv fn fts_scan_segment_postings(
     let found_idx: bool = false
     for row in idx_rows {
         if row.segid == seg.segid {
-            let cmp = qmd.store_fts.bytes_cmp(row.term.view_of(), key.view_of())
+            let cmp = qmd.store_fts.bytes_cmp(row.term.view_of(), key)
             if cmp is .Less || cmp is .Equal {
                 pg_start = row.pgno
                 found_idx = true
@@ -3290,10 +3290,10 @@ priv fn fts_scan_segment_postings(
         let past: bool = false
         let tv = cur_term.view_of()
         if is_prefix {
-            if qmd.store_fts.bytes_starts_with_pub(tv, key.view_of()) { want = true }
-            else if qmd.store_fts.bytes_cmp(tv, key.view_of()) is .Greater { past = true }
+            if qmd.store_fts.bytes_starts_with_pub(tv, key) { want = true }
+            else if qmd.store_fts.bytes_cmp(tv, key) is .Greater { past = true }
         } else {
-            match qmd.store_fts.bytes_cmp(tv, key.view_of()) {
+            match qmd.store_fts.bytes_cmp(tv, key) {
                 .Equal => want = true,
                 .Greater => past = true,
                 .Less => (),
@@ -3363,15 +3363,15 @@ priv fn fts_scan_segment_postings(
 
 priv fn fts_phrase_postings(
     mut store: Store,
-    segs: Vec<qmd.store_fts.FtsSegInfo>,
-    idx_rows: Vec<FtsIdxRow>,
+    segs: [qmd.store_fts.FtsSegInfo],
+    idx_rows: [FtsIdxRow],
     phrase: qmd.store_fts.Phrase,
 ) -> Option<Vec<(i64, [u64; 4])>> needs { std.sys.Fs } fails { qmd.error.Error } {
     let key: Vec<u8> = phrase.tokens[0].clone()
     let raw: Vec<FtsPosting> = []
     let si: u64 = 0u64
     while si < segs.len() {
-        let scan_res: Option<()> = fts_scan_segment_postings(mut store, segs[si].clone(), si, key.clone(), phrase.prefix, idx_rows, mut raw)?
+        let scan_res: Option<()> = fts_scan_segment_postings(mut store, segs[si], si, key.view_of(), phrase.prefix, idx_rows, mut raw)?
         match scan_res {
             .Some(_) => {},
             .None => return .None,
@@ -3478,7 +3478,7 @@ priv fn Store.search_fts_postings(
     let candidates: Vec<(i64, Vec<[u64; 4]>)> = []
     let pi: u64 = 0u64
     while pi < parsed.positive.len() {
-        let merged: Vec<(i64, [u64; 4])> = match fts_phrase_postings(mut store, segs.clone(), idx_rows.clone(), parsed.positive[pi].clone())? {
+        let merged: Vec<(i64, [u64; 4])> = match fts_phrase_postings(mut store, segs.view_of(), idx_rows.view_of(), parsed.positive[pi].clone())? {
             .Some(v) => v,
             .None => return .None,
         }
@@ -3508,7 +3508,7 @@ priv fn Store.search_fts_postings(
     let scored: Vec<FtsCandidateScore> = []
     for cand in candidates {
         let dl: u64 = fts_docsize_lookup(sizes, cand.0.to_u64())
-        let mag: f64 = qmd.store_fts.bm25_magnitude_counts(parsed.positive.clone(), cand.1.clone(), [10.0, 2.0, 1.0, 1.5], dl, n_rows, avgdl, n_hits.clone())
+        let mag: f64 = qmd.store_fts.bm25_magnitude_counts(parsed.positive.view_of(), cand.1.view_of(), [10.0, 2.0, 1.0, 1.5], dl, n_rows, avgdl, n_hits.view_of())
         scored.push(FtsCandidateScore { rowid: cand.0, score: qmd.search.normalize_bm25(mag) })
     }
     scored.sort_by({ (a: FtsCandidateScore, b: FtsCandidateScore) -> Ordering => {

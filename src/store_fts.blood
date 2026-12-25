@@ -1197,6 +1197,7 @@ pub fn bytes_starts_with_pub(a: [u8], b: [u8]) -> bool {
     true
 }
 
+@derive(Copy)
 pub struct FtsSegInfo {
     pub segid: u64
     pub pgno_first: u64
@@ -1308,13 +1309,13 @@ pub fn decode_poslist_counts(poslist: [u8]) -> Option<[u64; 4]> {
 
 
 pub fn bm25_magnitude_counts(
-    phrases: Vec<Phrase>,
-    counts: Vec<[u64; 4]>,
+    phrases: [Phrase],
+    counts: [[u64; 4]],
     weights: [f64; 4],
     dl: u64,
     n_rows: u64,
     avgdl: f64,
-    n_hits: Vec<u64>,
+    n_hits: [u64],
 ) -> f64 {
     let k1: f64 = 1.2
     let b: f64 = 0.75
