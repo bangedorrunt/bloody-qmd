@@ -20,7 +20,7 @@ service layer, the engine facade (`qmd.engine`), the full `qmd` CLI (clap-
 compatible flags, help fixtures, errors, output formats, and exit codes), and
 the MCP stdio/HTTP server (`qmd mcp`, `qmd serve`) are ported and tested.
 The MCP server is built on the `mcp` package (blood-mcp, pinned commit
-`c1156f21a7ea6545b9ad6497167c2f9b8931a1b5`): hand-written `mcp.Tools` layers
+`e48473ef16a32a9a0170008708982534a6f87d1c`): hand-written `mcp.Tools` layers
 for stdio (4 tools) and HTTP (7 tools), `mcp.serve_stdio`, Streamable HTTP
 `mcp.serve_http_with` with an `mcp.HttpRoutes` `/health` route, and
 serialized store access across blood-mcp's worker pool. Phase 5 hardened
@@ -52,7 +52,7 @@ behavior.
   local workspace `metal` package (blood-metal, `allow_ffi: true`, macOS
   Metal/Foundation shim in `metal/shim/`), and the `mcp` package (blood-mcp,
   pinned Git dependency
-  `github:jamesward/blood-mcp@c1156f21a7ea6545b9ad6497167c2f9b8931a1b5`) are
+  `github:bangedorrunt/blood-mcp@e48473ef16a32a9a0170008708982534a6f87d1c`) are
   resolved from the Blood package registry/Git (cached under `.blood/pkgs/`).
   `http` and `mcp` carry the network/process caps and grants declared in
   `package.blood`. `walk` declares caps `[.Env, .Fs]` and one Darwin FFI
@@ -602,7 +602,7 @@ and tested in pure Blood:
   `src/cli/help_tests.blood`. Search/vsearch/query run an engine-free FTS
   phase first; GGUF models load only for semantic/deep/embed paths.
 - **MCP** (`src/cli/mcp.blood`): built on the `mcp` package (blood-mcp,
-  pinned commit `c1156f21a7ea6545b9ad6497167c2f9b8931a1b5`). Stdio
+  pinned commit `e48473ef16a32a9a0170008708982534a6f87d1c`). Stdio
   (`qmd mcp`, `qmd serve`) uses `mcp.serve_stdio` with a `StdioTools` layer
   exposing `qmd_search`, `qmd_get_file`, `qmd_collections`, `qmd_status`;
   HTTP (`qmd mcp --http [--port N] [--daemon]`) uses `mcp.serve_http_with`

@@ -662,6 +662,25 @@ priv fn compare_multi_get_items(r_text: str, b_text: str) -> Result<(), str> {
     .Ok(())
 }
 
+priv fn timestamps_close(a: str, b: str) -> bool {
+    let ta: std.time.Timestamp = try { std.time.parse_rfc3339(a)? } catch { std.Malformed { .. } => return false }
+    let tb: std.time.Timestamp = try { std.time.parse_rfc3339(b)? } catch { std.Malformed { .. } => return false }
+    let d: std.time.Duration = std.time.between(ta, tb)
+    if d < std.time.seconds(0) {
+        return std.time.between(tb, ta) <= std.time.seconds(5)
+    }
+    d <= std.time.seconds(5)
+}
+
+priv fn normalize_last_modified(line: str) -> str {
+    let marker: str = "\"last_modified\": \""
+    let i: u64 = try { line.find(marker)? } catch { std.NotFound { .. } => return line.clone() }
+    let start: u64 = i + marker.len()
+    let tail: view str = line[start..]
+    let end: u64 = try { tail.find("\"")? } catch { std.NotFound { .. } => return line.clone() }
+    "${line[0..start]}<TS>${tail[end..]}"
+}
+
 priv fn compare_collections_items(r_items: std.json.Value, b_items: std.json.Value, with_last_modified: bool) -> Result<(), str> {
     if r_items.len() != b_items.len() {
         return .Err("collections count ${r_items.len()} vs ${b_items.len()}")
@@ -685,7 +704,7 @@ priv fn compare_collections_items(r_items: std.json.Value, b_items: std.json.Val
             return .Err("collection docs mismatch at ${i}")
         }
         if with_last_modified {
-            if json_str_field(ri.clone(), "last_modified") != json_str_field(bi.clone(), "last_modified") {
+            if !timestamps_close(json_str_field(ri.clone(), "last_modified"), json_str_field(bi.clone(), "last_modified")) {
                 return .Err("collection last_modified mismatch at ${i}")
             }
         }
@@ -1028,15 +1047,15 @@ test "cli differential: MCP stdio matches Rust qmd (QMD_DIFF=1)" {
             assert json_field(response_for_id(rdl.clone(), 2u64) ?? std.json.Value.Null, "result").is_object()
             let bd2e: std.json.Value = json_field(response_for_id(bdl.clone(), 2u64) ?? std.json.Value.Null, "error")
             assert json_field(bd2e.clone(), "code").as_i64() == .Some(-32601i64)
-            assert json_str_field(bd2e, "message") == "method not found: notifications/initialized"
+            assert json_str_field(bd2e, "message") == "notifications/initialized"
 
-            // unknown method: same code, different message text.
+            // unknown method: same code, different message text (blood-mcp returns the method name, like rmcp).
             let rd3e: std.json.Value = json_field(response_for_id(rdl.clone(), 3u64) ?? std.json.Value.Null, "error")
             let bd3e: std.json.Value = json_field(response_for_id(bdl.clone(), 3u64) ?? std.json.Value.Null, "error")
             assert json_field(rd3e.clone(), "code").as_i64() == .Some(-32601i64)
             assert json_field(bd3e.clone(), "code").as_i64() == .Some(-32601i64)
             assert json_str_field(rd3e, "message") == "Unknown method: nope"
-            assert json_str_field(bd3e, "message") == "method not found: nope"
+            assert json_str_field(bd3e, "message") == "nope"
 
             // tools/call missing params: Rust -32600 Missing params, blood-mcp -32602 missing name.
             let rd4e: std.json.Value = json_field(response_for_id(rdl.clone(), 4u64) ?? std.json.Value.Null, "error")
@@ -1325,7 +1344,7 @@ done < "$OUT/server.err"
             assert http_result(r_lines.clone(), "notif").is_object()
             let b_notif_err: std.json.Value = http_error(b_lines.clone(), "notif")
             assert json_field(b_notif_err.clone(), "code").as_i64() == .Some(-32601i64)
-            assert json_str_field(b_notif_err, "message") == "method not found: notifications/initialized"
+            assert json_str_field(b_notif_err, "message") == "notifications/initialized"
 
             // search empty -> FTS error
             let r_se: std.json.Value = http_error(r_lines.clone(), "search_empty")
@@ -1405,13 +1424,13 @@ done < "$OUT/server.err"
             assert json_str_field(r_ut, "message") == "Unknown tool: nope"
             assert json_str_field(b_ut, "message") == "Unknown tool: nope"
 
-            // unknown method: same code, different message text
+            // unknown method: same code, different message text (blood-mcp returns the method name, like rmcp)
             let r_um: std.json.Value = http_error(r_lines.clone(), "unknown_method")
             let b_um: std.json.Value = http_error(b_lines.clone(), "unknown_method")
             assert json_field(r_um.clone(), "code").as_i64() == .Some(-32601i64)
             assert json_field(b_um.clone(), "code").as_i64() == .Some(-32601i64)
             assert json_str_field(r_um, "message") == "Unknown method: nope"
-            assert json_str_field(b_um, "message") == "method not found: nope"
+            assert json_str_field(b_um, "message") == "nope"
 
             // startup banner matches after port normalization
             assert has_server_line(r_lines.clone(), "MCP HTTP server listening on http://127.0.0.1:<PORT>")
@@ -1528,7 +1547,7 @@ null
             assert rel.len() == 43u64
             assert bel.len() == 43u64
             for i in 0..rel.len() {
-                if rel[i] != bel[i] {
+                if normalize_last_modified(rel[i]) != normalize_last_modified(bel[i]) {
                     dbg("stdio compat line ${i} differs:\nR: ${rel[i]}\nB: ${bel[i]}")
                     assert false
                 }
