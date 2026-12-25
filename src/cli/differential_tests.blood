@@ -673,11 +673,11 @@ priv fn timestamps_close(a: str, b: str) -> bool {
 }
 
 priv fn normalize_last_modified(line: str) -> str {
-    let marker: str = "\"last_modified\": \""
+    let marker: str = "\\\"last_modified\\\": \\\""
     let i: u64 = try { line.find(marker)? } catch { std.NotFound { .. } => return line.clone() }
     let start: u64 = i + marker.len()
     let tail: view str = line[start..]
-    let end: u64 = try { tail.find("\"")? } catch { std.NotFound { .. } => return line.clone() }
+    let end: u64 = try { tail.find("\\\"")? } catch { std.NotFound { .. } => return line.clone() }
     "${line[0..start]}<TS>${tail[end..]}"
 }
 
