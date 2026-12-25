@@ -148,7 +148,7 @@ priv fn fts_is_diacritic(cp: u32) -> bool {
         cp == 0x32du32 || cp == 0x32eu32 || cp >= 0x330u32
 }
 
-priv fn fts_is_sep(cp: u32) -> bool {
+pub fn fts_is_sep(cp: u32) -> bool {
     if cp < 0x80u32 {
         return !((cp >= 48u32 && cp <= 57u32) || (cp >= 65u32 && cp <= 90u32) || (cp >= 97u32 && cp <= 122u32))
     }
