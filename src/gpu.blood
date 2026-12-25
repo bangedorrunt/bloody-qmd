@@ -3514,7 +3514,6 @@ priv fn bench_stage_locked(mut st: GpuState, kind: u32, iters: u64) -> u64 needs
 
 priv fn bench_mma_locked(mut st: GpuState, groups: u64, iters: u64, mode: u32) -> u64 needs { metal.MetalSys } {
     let res: u64 = try {
-        let tiles: u64 = (groups + 15u64) / 16u64
         let ob = st.devices[0].new_buffer(16u64 * 128u64 * 128u64 * 4u64)?
         let cb = st.queues[0].new_command_buffer()?
         let enc = cb.compute_encoder()?

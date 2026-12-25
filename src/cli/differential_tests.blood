@@ -728,7 +728,7 @@ priv fn compare_status_fields(r_status: std.json.Value, b_status: std.json.Value
     .Ok(())
 }
 
-priv fn has_server_line(lines: Vec<str>, needle: str) -> bool {
+priv fn has_server_line(lines: [str], needle: str) -> bool {
     for line in lines {
         if line.starts_with("SERVER|") && line.contains(needle) {
             return true
@@ -737,7 +737,7 @@ priv fn has_server_line(lines: Vec<str>, needle: str) -> bool {
     false
 }
 
-priv fn http_field(lines: Vec<str>, name: str, idx: u64) -> str {
+priv fn http_field(lines: [str], name: str, idx: u64) -> str {
     for line in lines {
         let parts: Vec<str> = line.split("|")
         if parts.len() > idx && parts[0] == name {
@@ -747,31 +747,31 @@ priv fn http_field(lines: Vec<str>, name: str, idx: u64) -> str {
     ""
 }
 
-priv fn http_status(lines: Vec<str>, name: str) -> u16 {
+priv fn http_status(lines: [str], name: str) -> u16 {
     std.num.parse_u16(http_field(lines, name, 1u64)) ?? 0u16
 }
 
-priv fn http_ct(lines: Vec<str>, name: str) -> str {
+priv fn http_ct(lines: [str], name: str) -> str {
     http_field(lines, name, 2u64)
 }
 
-priv fn http_allow(lines: Vec<str>, name: str) -> str {
+priv fn http_allow(lines: [str], name: str) -> str {
     http_field(lines, name, 3u64)
 }
 
-priv fn http_body(lines: Vec<str>, name: str) -> str {
+priv fn http_body(lines: [str], name: str) -> str {
     http_field(lines, name, 4u64)
 }
 
-priv fn http_json(lines: Vec<str>, name: str) -> std.json.Value {
+priv fn http_json(lines: [str], name: str) -> std.json.Value {
     std.json.Value.parse(http_body(lines, name)) ?? std.json.Value.Null
 }
 
-priv fn http_result(lines: Vec<str>, name: str) -> std.json.Value {
+priv fn http_result(lines: [str], name: str) -> std.json.Value {
     json_field(http_json(lines, name), "result")
 }
 
-priv fn http_error(lines: Vec<str>, name: str) -> std.json.Value {
+priv fn http_error(lines: [str], name: str) -> std.json.Value {
     json_field(http_json(lines, name), "error")
 }
 
@@ -1643,23 +1643,23 @@ wait "$PID" 2>/dev/null
             assert r_lines.len() == b_lines.len()
             let names: Vec<str> = ["get_health", "head_health", "post_health", "delete_health", "get_root", "get_nope", "put_root", "no_ct", "text_ct", "empty_body", "bad_json", "trailing", "init", "notif", "list", "search_empty", "search_none", "search_hit", "get_file", "collections", "status", "vsearch", "query", "multi_get", "params_null", "params_missing", "unknown_tool", "unknown_method", "post_nope"]
             for name in names {
-                assert http_status(r_lines.clone(), name.clone()) == http_status(b_lines.clone(), name.clone())
-                assert http_ct(r_lines.clone(), name.clone()) == http_ct(b_lines.clone(), name.clone())
-                assert http_allow(r_lines.clone(), name.clone()) == http_allow(b_lines.clone(), name.clone())
+                assert http_status(r_lines, name.clone()) == http_status(b_lines, name.clone())
+                assert http_ct(r_lines, name.clone()) == http_ct(b_lines, name.clone())
+                assert http_allow(r_lines, name.clone()) == http_allow(b_lines, name.clone())
                 if name == "search_hit" {
                     check_ok(compare_search_items(
-                        content_text(http_result(r_lines.clone(), name.clone())),
-                        content_text(http_result(b_lines.clone(), name.clone())),
+                        content_text(http_result(r_lines, name.clone())),
+                        content_text(http_result(b_lines, name.clone())),
                         false,
                     ))
                 } else if name == "multi_get" {
                     check_ok(compare_multi_get_items(
-                        content_text(http_result(r_lines.clone(), name.clone())),
-                        content_text(http_result(b_lines.clone(), name.clone())),
+                        content_text(http_result(r_lines, name.clone())),
+                        content_text(http_result(b_lines, name.clone())),
                     ))
                 } else {
-                    if http_body(r_lines.clone(), name.clone()) != http_body(b_lines.clone(), name.clone()) {
-                        dbg("http compat ${name} differs:\nR: ${http_body(r_lines.clone(), name.clone())}\nB: ${http_body(b_lines.clone(), name.clone())}")
+                    if http_body(r_lines, name.clone()) != http_body(b_lines, name.clone()) {
+                        dbg("http compat ${name} differs:\nR: ${http_body(r_lines, name.clone())}\nB: ${http_body(b_lines, name.clone())}")
                         assert false
                     }
                 }
