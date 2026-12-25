@@ -6,7 +6,7 @@ Package {
     deps: [
         Dep { name: "qmd", source: .Path { path: ".." }, caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio] }
         Dep { name: "metal", allow_ffi: true }
-        Dep { name: "mcp", source: .Git { url: "https://github.com/jamesward/blood-mcp.git", rev: "c1156f21a7ea6545b9ad6497167c2f9b8931a1b5" }, caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio] }
+        Dep { name: "mcp", source: .Git { url: "https://github.com/bangedorrunt/blood-mcp.git", rev: "e48473ef16a32a9a0170008708982534a6f87d1c" }, caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio] }
     ]
     ffi: Ffi {}
 }
