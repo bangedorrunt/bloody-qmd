@@ -504,38 +504,58 @@ priv fn register_gemma_gpu(model: GemmaModel) -> u64 needs { qmd.gpu.Gpu } {
         return 0u64
     }
     let all: [u8] = model.file.data.view_of()
+    let spans: Vec<qmd.gpu.UploadF16Span> = Vec.with_capacity(3u64 + cfg.block_count * 7u64)
+    spans.push(qmd.gpu.UploadF16Span { offset: model.token_embd.offset, len: model.token_embd.len, kind: model.token_embd.ggml_type, in_dim: cfg.embd, out_dim: model.token_embd.dims[1] })
+    match model.dense_2 {
+        .Some(d2) => spans.push(qmd.gpu.UploadF16Span { offset: d2.offset, len: d2.len, kind: d2.ggml_type, in_dim: cfg.dense_2_in, out_dim: cfg.dense_2_out }),
+        .None => (),
+    }
+    match model.dense_3 {
+        .Some(d3) => spans.push(qmd.gpu.UploadF16Span { offset: d3.offset, len: d3.len, kind: d3.ggml_type, in_dim: cfg.dense_3_in, out_dim: cfg.dense_3_out }),
+        .None => (),
+    }
+    for il in 0..cfg.block_count {
+        let layer = model.layers[il]
+        spans.push(qmd.gpu.UploadF16Span { offset: layer.attn_q.offset, len: layer.attn_q.len, kind: layer.attn_q.ggml_type, in_dim: cfg.embd, out_dim: q_dim })
+        spans.push(qmd.gpu.UploadF16Span { offset: layer.attn_k.offset, len: layer.attn_k.len, kind: layer.attn_k.ggml_type, in_dim: cfg.embd, out_dim: kv_dim })
+        spans.push(qmd.gpu.UploadF16Span { offset: layer.attn_v.offset, len: layer.attn_v.len, kind: layer.attn_v.ggml_type, in_dim: cfg.embd, out_dim: kv_dim })
+        spans.push(qmd.gpu.UploadF16Span { offset: layer.attn_output.offset, len: layer.attn_output.len, kind: layer.attn_output.ggml_type, in_dim: q_dim, out_dim: cfg.embd })
+        spans.push(qmd.gpu.UploadF16Span { offset: layer.ffn_gate.offset, len: layer.ffn_gate.len, kind: layer.ffn_gate.ggml_type, in_dim: cfg.embd, out_dim: cfg.ffn })
+        spans.push(qmd.gpu.UploadF16Span { offset: layer.ffn_up.offset, len: layer.ffn_up.len, kind: layer.ffn_up.ggml_type, in_dim: cfg.embd, out_dim: cfg.ffn })
+        spans.push(qmd.gpu.UploadF16Span { offset: layer.ffn_down.offset, len: layer.ffn_down.len, kind: layer.ffn_down.ggml_type, in_dim: cfg.ffn, out_dim: cfg.embd })
+    }
+    let bh: Vec<u64> = qmd.gpu.Gpu.upload_f16_batch(all, spans)
+    let expected: u64 = 1u64 + (if model.dense_2 is .Some(_) { 1u64 } else { 0u64 }) + (if model.dense_3 is .Some(_) { 1u64 } else { 0u64 }) + cfg.block_count * 7u64
+    if bh.len() != expected {
+        return 0u64
+    }
     let handles: Vec<u64> = Vec.with_capacity(4u64 + cfg.block_count * 13u64 + 4u64)
-    let te_w: [u8] = all[model.token_embd.offset..model.token_embd.offset + model.token_embd.len]
-    handles.push(qmd.gpu.Gpu.upload_f16(model.token_embd.ggml_type, cfg.embd, model.token_embd.dims[1], te_w))
+    let hi: u64 = 0u64
+    handles.push(bh[hi])
+    hi += 1u64
     handles.push(qmd.gpu.Gpu.upload_vec(model.output_norm))
     match model.dense_2 {
-        .Some(d2) => {
-            let w: [u8] = all[d2.offset..d2.offset + d2.len]
-            handles.push(qmd.gpu.Gpu.upload_f16(d2.ggml_type, cfg.dense_2_in, cfg.dense_2_out, w))
-        },
+        .Some(_) => { handles.push(bh[hi]); hi += 1u64 },
         .None => handles.push(0u64),
     }
     match model.dense_3 {
-        .Some(d3) => {
-            let w: [u8] = all[d3.offset..d3.offset + d3.len]
-            handles.push(qmd.gpu.Gpu.upload_f16(d3.ggml_type, cfg.dense_3_in, cfg.dense_3_out, w))
-        },
+        .Some(_) => { handles.push(bh[hi]); hi += 1u64 },
         .None => handles.push(0u64),
     }
     for il in 0..cfg.block_count {
         let layer = model.layers[il]
         handles.push(qmd.gpu.Gpu.upload_vec(layer.attn_norm))
-        handles.push(upload_gemma_span(all, layer.attn_q, cfg.embd, q_dim))
-        handles.push(upload_gemma_span(all, layer.attn_k, cfg.embd, kv_dim))
-        handles.push(upload_gemma_span(all, layer.attn_v, cfg.embd, kv_dim))
-        handles.push(upload_gemma_span(all, layer.attn_output, q_dim, cfg.embd))
+        handles.push(bh[hi]); hi += 1u64
+        handles.push(bh[hi]); hi += 1u64
+        handles.push(bh[hi]); hi += 1u64
+        handles.push(bh[hi]); hi += 1u64
         handles.push(qmd.gpu.Gpu.upload_vec(layer.attn_q_norm))
         handles.push(qmd.gpu.Gpu.upload_vec(layer.attn_k_norm))
         handles.push(qmd.gpu.Gpu.upload_vec(layer.post_attention_norm))
         handles.push(qmd.gpu.Gpu.upload_vec(layer.ffn_norm))
-        handles.push(upload_gemma_span(all, layer.ffn_gate, cfg.embd, cfg.ffn))
-        handles.push(upload_gemma_span(all, layer.ffn_up, cfg.embd, cfg.ffn))
-        handles.push(upload_gemma_span(all, layer.ffn_down, cfg.ffn, cfg.embd))
+        handles.push(bh[hi]); hi += 1u64
+        handles.push(bh[hi]); hi += 1u64
+        handles.push(bh[hi]); hi += 1u64
         handles.push(qmd.gpu.Gpu.upload_vec(layer.post_ffw_norm))
     }
     let max_seq: u64 = model.max_tokens
@@ -564,7 +584,6 @@ priv fn register_gemma_gpu(model: GemmaModel) -> u64 needs { qmd.gpu.Gpu } {
     qmd.gpu.Gpu.gemma_register(gcfg, handles)
 }
 
-/// Load an EmbeddingGemma GGUF model from `path`.
 pub fn load_gemma_with(path: str) -> GemmaModel needs { std.sys.Fs, qmd.gpu.Gpu } fails { qmd.error.Error } {
     let file: qmd.gguf_loader.ModelFile = qmd.gguf_loader.load_with(path)?
     let arch: str = file.header.meta.arch.clone()
