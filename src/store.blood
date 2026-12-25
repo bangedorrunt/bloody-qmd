@@ -1787,7 +1787,6 @@ pub fn Store.search_vec(
             let gist: Option<str> = owned_text(cell_owned(rows, r, 7u64) ?? bsqlite.OwnedVal.Null)
             let chunk_pos: i64 = owned_i64(cell_owned(rows, r, 8u64) ?? bsqlite.OwnedVal.Null) ?? 0i64
             let seq: i64 = owned_i64(cell_owned(rows, r, 9u64) ?? bsqlite.OwnedVal.Null) ?? 0i64
-            let context: Option<str> = qmd.collections.resolve_context(store.cfg, coll.clone(), path.clone())
             let hash_seq: str = "${hash}_${seq}"
             match scores.lookup(hash_seq) {
                 .Some(sim) => {
@@ -1798,6 +1797,7 @@ pub fn Store.search_vec(
                         .None => true,
                     }
                     if replace {
+                        let context: Option<str> = qmd.collections.resolve_context(store.cfg, coll.clone(), path.clone())
                         let doc: qmd.document.Document = qmd.document.Document {
                             collection: coll,
                             path,
