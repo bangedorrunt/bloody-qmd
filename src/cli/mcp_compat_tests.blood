@@ -188,7 +188,7 @@ test "mcp compat: stdio responses match Rust qmd byte for byte" {
         let out: str = std.sys.Stdio.Capture.stdout_text()?
         let lines: Vec<str> = out.lines()
         assert lines.len() == 16u64
-        assert lines[0] == "{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"capabilities\":{\"tools\":{}},\"protocolVersion\":\"2024-11-05\",\"serverInfo\":{\"name\":\"qmd\",\"version\":\"1.4.0\"}}}"
+        assert lines[0] == "{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"capabilities\":{\"tools\":{}},\"protocolVersion\":\"2024-11-05\",\"serverInfo\":{\"name\":\"qmd\",\"version\":\"1.4.1\"}}}"
         assert lines[1] == "{\"jsonrpc\":\"2.0\",\"id\":null,\"result\":{}}"
         assert lines[2] == "{\"jsonrpc\":\"2.0\",\"id\":2,\"result\":{\"tools\":[{\"description\":\"Search documents using hybrid search (BM25 + Vector)\",\"inputSchema\":{\"properties\":{\"collection\":{\"description\":\"Collection name to search in\",\"type\":\"string\"},\"limit\":{\"default\":10,\"description\":\"Maximum results to return\",\"type\":\"number\"},\"query\":{\"description\":\"Search query text\",\"type\":\"string\"}},\"required\":[\"query\"],\"type\":\"object\"},\"name\":\"qmd_search\"},{\"description\":\"Get full document content by document ID or path\",\"inputSchema\":{\"properties\":{\"docid\":{\"description\":\"Document ID or path to retrieve\",\"type\":\"string\"},\"full\":{\"default\":false,\"description\":\"Return full content or preview\",\"type\":\"boolean\"}},\"required\":[\"docid\"],\"type\":\"object\"},\"name\":\"qmd_get_file\"},{\"description\":\"List all indexed collections\",\"inputSchema\":{\"properties\":{},\"type\":\"object\"},\"name\":\"qmd_collections\"},{\"description\":\"Index health and statistics\",\"inputSchema\":{\"properties\":{},\"type\":\"object\"},\"name\":\"qmd_status\"}]}}"
         assert lines[3] == "{\"jsonrpc\":\"2.0\",\"id\":3,\"result\":{\"content\":[{\"text\":\"alpha beta gamma\",\"type\":\"text\"}],\"file\":\"c/a.md\",\"title\":\"Alpha\"}}"
@@ -289,7 +289,7 @@ test "mcp compat: HTTP server matches Rust qmd statuses, headers and bodies" {
             let init: HttpResp = http_req(port, "POST", "/", ["Content-Type: application/json"], "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\"}")?
             assert init.status == 200u16
             assert resp_header(init, "content-type") == .Some("application/json")
-            assert init.body == "{\"id\":1,\"jsonrpc\":\"2.0\",\"result\":{\"capabilities\":{\"tools\":{}},\"protocolVersion\":\"2024-11-05\",\"serverInfo\":{\"name\":\"qmd\",\"version\":\"1.4.0\"}}}"
+            assert init.body == "{\"id\":1,\"jsonrpc\":\"2.0\",\"result\":{\"capabilities\":{\"tools\":{}},\"protocolVersion\":\"2024-11-05\",\"serverInfo\":{\"name\":\"qmd\",\"version\":\"1.4.1\"}}}"
             let charset: HttpResp = http_req(port, "POST", "/", ["Content-Type: application/json; charset=utf-8"], "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\"}")?
             assert charset.status == 200u16
             assert charset.body == init.body
@@ -381,7 +381,7 @@ test "mcp compat: HTTP chunked request and keep-alive connection" {
             }
             let resp: HttpResp = parse_http_response(std.bytes.to_str(buf.view_of()) ?? "")
             assert resp.status == 200u16
-            assert resp.body == "{\"id\":1,\"jsonrpc\":\"2.0\",\"result\":{\"capabilities\":{\"tools\":{}},\"protocolVersion\":\"2024-11-05\",\"serverInfo\":{\"name\":\"qmd\",\"version\":\"1.4.0\"}}}"
+            assert resp.body == "{\"id\":1,\"jsonrpc\":\"2.0\",\"result\":{\"capabilities\":{\"tools\":{}},\"protocolVersion\":\"2024-11-05\",\"serverInfo\":{\"name\":\"qmd\",\"version\":\"1.4.1\"}}}"
             let ka = std.sys.Net.connect(std.sys.SocketAddr.localhost(port), .None)?
             defer std.sys.Net.close_quiet(move ka)
             let req1: str = "POST / HTTP/1.1\r\nHost: 127.0.0.1:${port}\r\nContent-Type: application/json\r\nContent-Length: ${body.len()}\r\n\r\n${body}"

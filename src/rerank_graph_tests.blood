@@ -460,7 +460,7 @@ priv fn parse_parity_cases(root: std.json.Cursor) -> Vec<ParityCase> fails { std
     cases
 }
 
-priv fn check_parity_cases(model: qmd.rerank_graph.BertModel, cases: Vec<ParityCase>, limit: u64) -> (u64, f32, f32, f32) needs { std.tasks.Tasks, qmd.infer.Infer } fails { qmd.error.Error } {
+priv fn check_parity_cases(model: qmd.rerank_graph.BertModel, cases: Vec<ParityCase>, limit: u64) -> (u64, f32, f32, f32) needs { std.tasks.Tasks, std.sys.Fs, qmd.infer.Infer } fails { qmd.error.Error } {
     let checked: u64 = 0u64
     let max_hf_diff: f32 = 0.0f32
     let max_prob_diff: f32 = 0.0f32

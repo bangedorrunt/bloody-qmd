@@ -28,11 +28,11 @@ test "args: root help, version, and no-args usage" {
         _ => assert false,
     }
     match qmd.cli.args.parse(["--version"]) {
-        .Version(t) => assert t == "qmd 1.4.0\n",
+        .Version(t) => assert t == "qmd 1.4.1\n",
         _ => assert false,
     }
     match qmd.cli.args.parse(["-V"]) {
-        .Version(t) => assert t == "qmd 1.4.0\n",
+        .Version(t) => assert t == "qmd 1.4.1\n",
         _ => assert false,
     }
     match qmd.cli.args.parse([]) {
@@ -47,11 +47,11 @@ test "args: subcommand help and version paths" {
         _ => assert false,
     }
     match qmd.cli.args.parse(["search", "--version"]) {
-        .Version(t) => assert t == "qmd-search 1.4.0\n",
+        .Version(t) => assert t == "qmd-search 1.4.1\n",
         _ => assert false,
     }
     match qmd.cli.args.parse(["collection", "add", "--version"]) {
-        .Version(t) => assert t == "qmd-collection-add 1.4.0\n",
+        .Version(t) => assert t == "qmd-collection-add 1.4.1\n",
         _ => assert false,
     }
     match qmd.cli.args.parse(["collection", "add", "--help"]) {

@@ -364,7 +364,7 @@ priv fn allowed_contains(allowed: Vec<str>, name: str) -> bool {
     false
 }
 
-priv fn check_parity_docs(model: qmd.embed_graph.GemmaModel, docs: Vec<ParityDoc>, allowed: Vec<str>) -> (u64, f32) needs { std.tasks.Tasks, qmd.infer.Infer } fails { qmd.error.Error } {
+priv fn check_parity_docs(model: qmd.embed_graph.GemmaModel, docs: Vec<ParityDoc>, allowed: Vec<str>) -> (u64, f32) needs { std.tasks.Tasks, std.sys.Fs, qmd.infer.Infer } fails { qmd.error.Error } {
     let chunker = qmd.chunk.Chunker.default()
     let checked: u64 = 0u64
     let min_cos: f32 = 1.0f32
@@ -390,7 +390,7 @@ priv fn check_parity_docs(model: qmd.embed_graph.GemmaModel, docs: Vec<ParityDoc
     (checked, min_cos)
 }
 
-priv fn check_parity_queries(model: qmd.embed_graph.GemmaModel, root: std.json.Cursor, docs: Vec<ParityDoc>, allowed: Vec<str>) -> (u64, f32) needs { std.tasks.Tasks, qmd.infer.Infer } fails { qmd.error.Error, std.json.Bad } {
+priv fn check_parity_queries(model: qmd.embed_graph.GemmaModel, root: std.json.Cursor, docs: Vec<ParityDoc>, allowed: Vec<str>) -> (u64, f32) needs { std.tasks.Tasks, std.sys.Fs, qmd.infer.Infer } fails { qmd.error.Error, std.json.Bad } {
     let qit: std.json.Cursor = root.field("queries")?
     let qcount: u64 = 0u64
     let max_diff: f32 = 0.0f32

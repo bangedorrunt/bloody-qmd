@@ -1,8 +1,8 @@
 namespace qmd.lib_tests
 
 test "lib: version matches the reference" {
-    assert qmd.version() == "1.4.0"
-    assert qmd.VERSION == "1.4.0"
+    assert qmd.version() == "1.4.1"
+    assert qmd.VERSION == "1.4.1"
 }
 
 test "lib: convenience wrappers delegate to the core modules" {

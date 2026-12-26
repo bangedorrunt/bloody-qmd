@@ -74,7 +74,7 @@ test "engine: availability checks the model cache" {
 test "engine: facade embedding remote uses transport and formats query/document" {
     provide { std.tasks.Tasks.Deterministic, qmd.engine_tests.FakeTransport("{\"data\":[{\"embedding\":[0.25,0.75]}]}") } {
         let src: qmd.engine.EmbedSource = qmd.engine.EmbedSource.Remote(qmd.models.engine.RemoteDriver.new("https://api.example/v1", .Some("k"), "m"))
-        provide { qmd.infer.Infer.Cpu, qmd.engine.FacadeEmbedding(src) } {
+        provide { qmd.infer.Infer.Cpu, std.sys.MemFs, qmd.engine.FacadeEmbedding(src) } {
             let v: Vec<f32> = qmd.embed.EmbeddingEngine.embed_query("hello")?
             assert v.len() == 2u64
             assert v[0] == 0.25f32
@@ -87,7 +87,7 @@ test "engine: facade embedding remote uses transport and formats query/document"
 
 test "engine: facade embedding none fails" {
     provide { std.tasks.Tasks.Deterministic, qmd.engine.NoopTransport } {
-        provide { qmd.infer.Infer.Cpu, qmd.engine.FacadeEmbedding(qmd.engine.EmbedSource.None) } {
+        provide { qmd.infer.Infer.Cpu, std.sys.MemFs, qmd.engine.FacadeEmbedding(qmd.engine.EmbedSource.None) } {
             let r = try qmd.embed.EmbeddingEngine.embed_query("hello")
             assert r is .Err
             let r2 = try qmd.embed.EmbeddingEngine.embed_document("body", .None)
@@ -118,7 +118,7 @@ test "engine: facade generation remote and none" {
 
 test "engine: facade rerank none returns empty" {
     provide { std.tasks.Tasks.Deterministic } {
-        provide { qmd.infer.Infer.Cpu, qmd.engine.FacadeRerank(qmd.engine.RerankSource.None) } {
+        provide { qmd.infer.Infer.Cpu, std.sys.MemFs, qmd.engine.FacadeRerank(qmd.engine.RerankSource.None) } {
             let out: Vec<qmd.rerank.Scored> = qmd.rerank.RerankEngine.rerank("q", [qmd.rerank.RerankCandidate { key: "a", text: "b" }])?
             assert out.len() == 0u64
         }

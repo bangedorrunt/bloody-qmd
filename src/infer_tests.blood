@@ -1,0 +1,487 @@
+namespace qmd.infer_tests
+
+priv fn bert_f16_cfg() -> qmd.infer.BertInferCfg {
+    qmd.infer.BertInferCfg {
+        block_count: 1u64,
+        embd: 64u64,
+        ffn: 64u64,
+        n_heads: 1u64,
+        n_kv_heads: 1u64,
+        head_dim: 64u64,
+        layer_norm_eps: 1e-5f32,
+        max_seq: 64u64,
+        has_cls: false,
+        has_cls_out: false,
+    }
+}
+
+priv fn bert_f16_layout() -> qmd.infer.BertInferLayout {
+    let w = qmd.infer.WRef { off: 0u64, kind: 1u32 }
+    let layer = qmd.infer.BertInferLayer {
+        attn_q: w,
+        attn_q_bias: 0u64,
+        attn_k: w,
+        attn_k_bias: 0u64,
+        attn_v: w,
+        attn_v_bias: 0u64,
+        attn_output: w,
+        attn_output_bias: 0u64,
+        attn_output_norm_weight: 0u64,
+        attn_output_norm_bias: 0u64,
+        ffn_up: w,
+        ffn_up_bias: 0u64,
+        ffn_down: w,
+        ffn_down_bias: 0u64,
+        layer_output_norm_weight: 0u64,
+        layer_output_norm_bias: 0u64,
+    }
+    qmd.infer.BertInferLayout {
+        token_embd: w,
+        position_embd: 0u64,
+        token_types: 0u64,
+        token_embd_norm_weight: 0u64,
+        token_embd_norm_bias: 0u64,
+        cls_weight: w,
+        cls_bias: 0u64,
+        cls_out_weight: 0u64,
+        cls_out_bias: 0u64,
+        layers: [layer],
+    }
+}
+
+priv fn qwen3_f16_cfg() -> qmd.infer.Qwen3InferCfg {
+    qmd.infer.Qwen3InferCfg {
+        block_count: 1u64,
+        embd: 512u64,
+        ffn: 2304u64,
+        n_heads: 4u64,
+        n_kv_heads: 2u64,
+        head_dim: 128u64,
+        vocab_size: 64u64,
+        capacity: 2048u64,
+        rms_eps: 1e-6f32,
+        rope_base: 1000000.0f32,
+    }
+}
+
+priv fn qwen3_f16_layout() -> qmd.infer.Qwen3InferLayout {
+    let w = qmd.infer.WRef { off: 0u64, kind: 1u32 }
+    let layer = qmd.infer.Qwen3InferLayer {
+        attn_norm: 0u64,
+        attn_q: w,
+        attn_k: w,
+        attn_v: w,
+        attn_output: w,
+        attn_q_norm: 0u64,
+        attn_k_norm: 0u64,
+        ffn_norm: 0u64,
+        ffn_gate: w,
+        ffn_up: w,
+        ffn_down: w,
+    }
+    qmd.infer.Qwen3InferLayout {
+        token_embd: w,
+        output_norm: 0u64,
+        output: w,
+        layers: [layer],
+    }
+}
+
+priv fn gemma_f16_cfg() -> qmd.infer.GemmaInferCfg {
+    qmd.infer.GemmaInferCfg {
+        block_count: 1u64,
+        embd: 64u64,
+        ffn: 64u64,
+        n_heads: 1u64,
+        n_kv_heads: 1u64,
+        head_dim: 64u64,
+        rms_eps: 1e-6f32,
+        sliding_window: 8u64,
+        dense_2_in: 64u64,
+        dense_2_out: 64u64,
+        dense_3_in: 64u64,
+        dense_3_out: 64u64,
+        max_seq: 64u64,
+        has_dense: true,
+        rope_base: 10000.0f32,
+        rope_base_swa: 1000.0f32,
+    }
+}
+
+priv fn gemma_f16_layout() -> qmd.infer.GemmaInferLayout {
+    let w = qmd.infer.WRef { off: 0u64, kind: 1u32 }
+    let layer = qmd.infer.GemmaInferLayer {
+        attn_norm: 0u64,
+        attn_q: w,
+        attn_k: w,
+        attn_v: w,
+        attn_output: w,
+        attn_q_norm: 0u64,
+        attn_k_norm: 0u64,
+        post_attention_norm: 0u64,
+        ffn_norm: 0u64,
+        ffn_gate: w,
+        ffn_up: w,
+        ffn_down: w,
+        post_ffw_norm: 0u64,
+    }
+    qmd.infer.GemmaInferLayout {
+        token_embd: w,
+        output_norm: 0u64,
+        dense_2: w,
+        dense_3: w,
+        layers: [layer],
+    }
+}
+
+priv fn qwen3_cpu_logits(model: qmd.generate_graph.Qwen3Model, tokens: [u64]) -> Vec<f32> needs { std.tasks.Tasks, qmd.infer.Infer } fails { qmd.error.Error } {
+    let capacity: u64 = tokens.len()
+    let cache: qmd.generate_graph.KvCache = qmd.generate_graph.kv_cache_new(
+        model.cfg.block_count,
+        model.cfg.n_kv_heads,
+        model.cfg.head_dim,
+        capacity,
+    )
+    let rope: qmd.embed_graph.RopeTable = qmd.embed_graph.build_rope_table(model.cfg.rope_base, capacity, model.cfg.head_dim)
+    let hidden: Vec<f32> = qmd.embed_graph.zeros_f32(model.cfg.embd)
+    for i in 0..tokens.len() {
+        let hd: [f32] = hidden.slice_mut(0u64, model.cfg.embd)
+        if !qmd.generate_graph.forward_token_hidden_impl(model, mut cache, tokens[i], i, rope, false, mut hd) {
+            fail qmd.error.Error.Model("forward failed")
+        }
+    }
+    let logits: Vec<f32> = qmd.embed_graph.zeros_f32(model.cfg.vocab_size)
+    {
+        let ld: [f32] = logits.slice_mut(0u64, model.cfg.vocab_size)
+        if !qmd.generate_graph.compute_logits_impl(model, hidden, mut ld, false) {
+            fail qmd.error.Error.Model("logits failed")
+        }
+    }
+    logits
+}
+
+test "infer: F16 weights are rejected at Metal registration" {
+    provide { qmd.infer.InferHost, std.sys.SystemFs } {
+        assert qmd.infer.Infer.bert_register("fixtures/infer/tiny_bert_f16_metal.gguf", bert_f16_cfg(), bert_f16_layout()) == 0u64
+        assert qmd.infer.Infer.qwen3_register("fixtures/infer/tiny_qwen3_metal.gguf", qwen3_f16_cfg(), qwen3_f16_layout()) == 0u64
+        assert qmd.infer.Infer.gemma_register("fixtures/infer/tiny_gemma_metal.gguf", gemma_f16_cfg(), gemma_f16_layout()) == 0u64
+    }
+}
+
+test "infer: F16 bert model loads through CPU fallback" {
+    provide { qmd.infer.InferHost, std.sys.SystemFs, std.tasks.PoolTasks } {
+        let model = qmd.rerank_graph.load_bert_with("fixtures/infer/tiny_bert_f16_metal.gguf")?
+        assert model.infer_model == 0u64
+        assert model.layers.len() == 1u64
+        assert model.max_tokens == 64u64
+        let logit: f32 = qmd.rerank_graph.score_pair(model, "hello", "world")?
+        let logit_par: f32 = qmd.rerank_graph.score_pair_par(model, "hello", "world")?
+        assert logit == logit
+        assert std.f32.abs(logit - logit_par) < 1e-4f32
+        let tokens: Vec<u64> = qmd.rerank_graph.tokenize_pair(model, "hello", "world")?
+        let logit_tok: f32 = qmd.rerank_graph.score_tokens(model, tokens)?
+        assert std.f32.abs(logit - logit_tok) < 1e-5f32
+    }
+}
+
+test "infer: tiny Metal gemma GPU path and CPU fallback past max_tokens" {
+    provide { qmd.infer.InferHost, std.sys.SystemFs, std.tasks.PoolTasks } {
+        let model = qmd.embed_graph.load_gemma_with("fixtures/infer/tiny_gemma_metal.gguf")?
+        assert model.infer_model > 0u64
+        assert model.max_tokens == 64u64
+        assert model.cfg.embd == 64u64
+        let short: Vec<u64> = [5u64, 6u64, 7u64, 8u64]
+        let gpu_v: Vec<f32> = qmd.embed_graph.embed_tokens(model, short)?
+        assert gpu_v.len() == 64u64
+        let cpu_v: Vec<f32> = provide { qmd.infer.Infer.Cpu } {
+            let cpu_model = qmd.embed_graph.load_gemma_with("fixtures/infer/tiny_gemma_metal.gguf")?
+            assert cpu_model.infer_model == 0u64
+            qmd.embed_graph.embed_tokens(cpu_model, short)?
+        }
+        let cos: f32 = qmd.embed.cosine_similarity(gpu_v, cpu_v)
+        assert cos > 0.999f32
+        let long: Vec<u64> = []
+        for i in 0..65u64 {
+            long.push(5u64 + (i % 4u64))
+        }
+        let long_v: Vec<f32> = qmd.embed_graph.embed_tokens(model, long)?
+        assert long_v.len() == 64u64
+        let long_cpu: Vec<f32> = provide { qmd.infer.Infer.Cpu } {
+            let cpu_model = qmd.embed_graph.load_gemma_with("fixtures/infer/tiny_gemma_metal.gguf")?
+            qmd.embed_graph.embed_tokens(cpu_model, long)?
+        }
+        let cos2: f32 = qmd.embed.cosine_similarity(long_v, long_cpu)
+        assert cos2 > 0.9999f32
+    }
+}
+
+test "infer: tiny Metal gemma GPU failure falls back to CPU" {
+    provide { qmd.infer.InferHost, std.sys.SystemFs, std.tasks.PoolTasks } {
+        let model = qmd.embed_graph.load_gemma_with("fixtures/infer/tiny_gemma_metal.gguf")?
+        assert model.infer_model > 0u64
+        let short: Vec<u64> = [5u64, 6u64, 7u64, 8u64]
+        let cpu_v: Vec<f32> = provide { qmd.infer.Infer.Cpu } {
+            let cpu_model = qmd.embed_graph.load_gemma_with("fixtures/infer/tiny_gemma_metal.gguf")?
+            qmd.embed_graph.embed_tokens(cpu_model, short)?
+        }
+        model.infer_model = 1u64
+        let fallback_v: Vec<f32> = qmd.embed_graph.embed_tokens(model, short)?
+        let cos: f32 = qmd.embed.cosine_similarity(fallback_v, cpu_v)
+        assert cos > 0.9999f32
+    }
+}
+
+test "infer: tiny Metal bert GPU path and CPU fallback past max_tokens" {
+    provide { qmd.infer.InferHost, std.sys.SystemFs, std.tasks.PoolTasks } {
+        let model = qmd.rerank_graph.load_bert_with("fixtures/infer/tiny_bert_metal.gguf")?
+        assert model.infer_model > 0u64
+        assert model.max_tokens == 1224u64
+        assert model.layers.len() == 0u64
+        let short: Vec<u64> = [5u64, 6u64, 7u64, 8u64, 9u64, 10u64]
+        let gpu_logit: f32 = qmd.rerank_graph.score_tokens(model, short)?
+        let cpu_logit: f32 = provide { qmd.infer.Infer.Cpu } {
+            let cpu_model = qmd.rerank_graph.load_bert_with("fixtures/infer/tiny_bert_metal.gguf")?
+            assert cpu_model.infer_model == 0u64
+            qmd.rerank_graph.score_tokens(cpu_model, short)?
+        }
+        assert std.f32.abs(gpu_logit - cpu_logit) < 1e-2f32
+        let long: Vec<u64> = []
+        for i in 0..1225u64 {
+            long.push(5u64 + (i % 20u64))
+        }
+        let long_logit: f32 = qmd.rerank_graph.score_tokens(model, long)?
+        let long_cpu: f32 = provide { qmd.infer.Infer.Cpu } {
+            let cpu_model = qmd.rerank_graph.load_bert_with("fixtures/infer/tiny_bert_metal.gguf")?
+            qmd.rerank_graph.score_tokens(cpu_model, long)?
+        }
+        assert std.f32.abs(long_logit - long_cpu) < 1e-4f32
+        model.infer_model = 1u64
+        let fallback_logit: f32 = qmd.rerank_graph.score_tokens(model, short)?
+        assert std.f32.abs(fallback_logit - cpu_logit) < 1e-4f32
+    }
+}
+
+test "infer: tiny Metal qwen3 GPU path, capacity fallback, and topk clamp" {
+    provide { qmd.infer.InferHost, std.sys.SystemFs, std.tasks.PoolTasks } {
+        let model = qmd.generate_graph.load_qwen3_with("fixtures/infer/tiny_qwen3_metal.gguf")?
+        assert model.infer_model > 0u64
+        assert model.max_tokens == 4096u64
+        let vocab: u64 = model.cfg.vocab_size
+        assert vocab == 320u64
+        let gpu_gen = qmd.generate_graph.generate_greedy(model, "hello", 8u64)?
+        assert gpu_gen.stopped_eog
+        assert gpu_gen.tokens.len() == 0u64
+        assert gpu_gen.steps == 1u64
+        let cpu_gen = qmd.generate_graph.generate_greedy(model, "hello", 2048u64)?
+        assert cpu_gen.stopped_eog
+        assert cpu_gen.tokens.len() == 0u64
+        assert cpu_gen.steps == 1u64
+        let cpu_logits: Vec<f32> = provide { qmd.infer.Infer.Cpu } {
+            let cpu_model = qmd.generate_graph.load_qwen3_with("fixtures/infer/tiny_qwen3_metal.gguf")?
+            assert cpu_model.infer_model == 0u64
+            qwen3_cpu_logits(cpu_model, [259u64])?
+        }
+        let gpu_logits: Vec<f32> = qmd.embed_graph.zeros_f32(vocab)
+        {
+            let ld: [f32] = gpu_logits.slice_mut(0u64, vocab)
+            assert qmd.infer.Infer.qwen3_decode_token(model.infer_model, 259u64, 0u64, mut ld)
+        }
+        assert gpu_logits[0] > 1000.0f32
+        assert std.f32.abs(gpu_logits[0] - cpu_logits[0]) < std.f32.abs(cpu_logits[0]) * 0.05f32
+        let gpu_logits2: Vec<f32> = qmd.embed_graph.zeros_f32(vocab)
+        {
+            let ld: [f32] = gpu_logits2.slice_mut(0u64, vocab)
+            assert qmd.infer.Infer.qwen3_decode_token(model.infer_model, 259u64, 0u64, mut ld)
+        }
+        assert std.f32.abs(gpu_logits2[0] - gpu_logits[0]) < std.f32.abs(gpu_logits[0]) * 0.01f32
+        let out_logits: Vec<f32> = qmd.embed_graph.zeros_f32(16u64)
+        let out_ids: Vec<u32> = []
+        for _ in 0..16u64 {
+            out_ids.push(0u32)
+        }
+        let out_count: Vec<u32> = [0u32]
+        {
+            let ld: [f32] = out_logits.slice_mut(0u64, 16u64)
+            let id: [u32] = out_ids.slice_mut(0u64, 16u64)
+            let ct: [u32] = out_count.slice_mut(0u64, 1u64)
+            assert qmd.infer.Infer.qwen3_decode_token_topk(model.infer_model, 259u64, 0u64, 1000.0f32, 4u64, mut ld, mut id, mut ct)
+        }
+        assert out_count[0] == 1u32
+        assert out_ids[0] == 0u32
+        assert out_logits[0] > 1000.0f32
+        let clamp_logits: Vec<f32> = qmd.embed_graph.zeros_f32(16u64)
+        let clamp_ids: Vec<u32> = []
+        for _ in 0..16u64 {
+            clamp_ids.push(0u32)
+        }
+        let clamp_count: Vec<u32> = [0u32]
+        {
+            let ld: [f32] = clamp_logits.slice_mut(0u64, 16u64)
+            let id: [u32] = clamp_ids.slice_mut(0u64, 16u64)
+            let ct: [u32] = clamp_count.slice_mut(0u64, 1u64)
+            assert qmd.infer.Infer.qwen3_decode_token_topk(model.infer_model, 259u64, 0u64, 1e9f32, 4u64, mut ld, mut id, mut ct)
+        }
+        assert clamp_count[0] == 4u32
+        for i in 0..4u64 {
+            assert clamp_ids[i] < vocab.to_u32()
+            if clamp_logits[i] > 1000.0f32 {
+                assert clamp_ids[i] == 0u32
+            }
+        }
+        let small_logits: Vec<f32> = qmd.embed_graph.zeros_f32(2u64)
+        let small_ids: Vec<u32> = [0u32]
+        let small_count: Vec<u32> = [0u32]
+        {
+            let ld: [f32] = small_logits.slice_mut(0u64, 2u64)
+            let id: [u32] = small_ids.slice_mut(0u64, 1u64)
+            let ct: [u32] = small_count.slice_mut(0u64, 1u64)
+            assert qmd.infer.Infer.qwen3_decode_token_topk(model.infer_model, 259u64, 0u64, 1e9f32, 4u64, mut ld, mut id, mut ct)
+        }
+        assert small_count[0] == 1u32
+        assert small_ids[0] < vocab.to_u32()
+        let wide_logits: Vec<f32> = qmd.embed_graph.zeros_f32(16u64)
+        let wide_ids: Vec<u32> = []
+        for _ in 0..16u64 {
+            wide_ids.push(0u32)
+        }
+        let wide_count: Vec<u32> = [0u32]
+        {
+            let ld: [f32] = wide_logits.slice_mut(0u64, 16u64)
+            let id: [u32] = wide_ids.slice_mut(0u64, 16u64)
+            let ct: [u32] = wide_count.slice_mut(0u64, 1u64)
+            assert qmd.infer.Infer.qwen3_decode_token_topk(model.infer_model, 259u64, 0u64, 1e9f32, 10000u64, mut ld, mut id, mut ct)
+        }
+        assert wide_count[0] == 16u32
+        for i in 0..16u64 {
+            assert wide_ids[i] < vocab.to_u32()
+        }
+    }
+}
+
+test "infer: concurrent qwen3 decode reads return each call's own logits" {
+    provide { qmd.infer.InferHost, std.sys.SystemFs, std.tasks.PoolTasks } {
+        let model = qmd.generate_graph.load_qwen3_with("fixtures/infer/tiny_qwen3_metal.gguf")?
+        assert model.infer_model > 0u64
+        let n: u64 = 8u64
+        let vocab: u64 = model.cfg.vocab_size
+        let want: Vec<Vec<f32>> = []
+        for i in 0..n {
+            let v: Vec<f32> = qmd.embed_graph.zeros_f32(vocab)
+            {
+                let ld: [f32] = v.slice_mut(0u64, vocab)
+                assert qmd.infer.Infer.qwen3_decode_token(model.infer_model, 1u64 + i, 0u64, mut ld)
+            }
+            want.push(v)
+        }
+        let got: Vec<f32> = qmd.embed_graph.zeros_f32(n * vocab)
+        {
+            let gd: [f32] = got.slice_mut(0u64, n * vocab)
+            std.tasks.par_for_chunks_mut(mut gd[0..n * vocab], vocab, |ci, mut rows| {
+                let ok: bool = qmd.infer.Infer.qwen3_decode_token(model.infer_model, 1u64 + ci, 0u64, mut rows)
+                if !ok {
+                    rows[0] = -1.0f32
+                }
+            })
+        }
+        for i in 0..n {
+            let off: u64 = i * vocab
+            assert got[off] > 1000.0f32
+            assert std.f32.abs(got[off] - want[i][0]) < std.f32.abs(want[i][0]) * 0.001f32
+        }
+    }
+}
+
+test "infer: repack_q6k_rows copies d scales for more than 128 blocks" {
+    provide { metal.MetalSys } {
+        let dev = metal.Device.system_default()?
+        let queue = dev.new_queue()?
+        let lib = dev.new_library(qmd.infer_msl.INFER_MSL)?
+        let f = lib.new_function("repack_q6k_rows")?
+        let pipe = dev.new_pipeline(f)?
+        f.close()
+        let nb: u64 = 129u64
+        let row_bytes: u64 = nb * 210u64
+        let row_stride: u64 = ((row_bytes + 15u64) / 16u64) * 16u64
+        let src_v: Vec<u8> = []
+        for _ in 0..row_bytes {
+            src_v.push(0u8)
+        }
+        for b in 0..nb {
+            src_v[b * 210u64] = (b % 251u64).to_u8()
+            src_v[b * 210u64 + 208u64] = 0x00u8
+            src_v[b * 210u64 + 209u64] = 0x3Cu8
+        }
+        let src = dev.new_buffer(row_bytes)?
+        let dst = dev.new_buffer(row_stride)?
+        let params = dev.new_buffer(8u64)?
+        {
+            let sb: [u8] = src_v.slice_mut(0u64, row_bytes)
+            src.write(0u64, sb)?
+        }
+        let pb: [u8; 8] = [129u8, 0u8, 0u8, 0u8, 1u8, 0u8, 0u8, 0u8]
+        params.write(0u64, pb)?
+        let cb = queue.new_command_buffer()?
+        let enc = cb.compute_encoder()?
+        enc.set_pipeline(pipe)?
+        enc.set_buffer(0, src, 0)?
+        enc.set_buffer(1, dst, 0)?
+        enc.set_buffer(2, params, 0)?
+        enc.dispatch(1, 1, 1, 128, 1, 1)?
+        enc.end()?
+        cb.commit()?
+        cb.wait()?
+        assert cb.status() == metal.Status.Completed
+        let got: Vec<u8> = []
+        for _ in 0..row_stride {
+            got.push(0u8)
+        }
+        {
+            let gd: [u8] = got.slice_mut(0u64, row_stride)
+            dst.read(0u64, mut gd)?
+        }
+        let d_all: u64 = nb * 208u64
+        for b in 0..nb {
+            assert got[d_all + b * 2u64] == 0x00u8
+            assert got[d_all + b * 2u64 + 1u64] == 0x3Cu8
+            assert got[b * 128u64] == (b % 251u64).to_u8()
+        }
+        enc.close()
+        cb.close()
+        params.close()
+        dst.close()
+        src.close()
+        pipe.close()
+        lib.close()
+        queue.close()
+        dev.close()
+    }
+}
+
+test "infer: fallback_route truth table" {
+    assert qmd.infer.fallback_route(true, true, true, false, true) == qmd.infer.FallbackRoute.Gpu
+    assert qmd.infer.fallback_route(true, true, true, true, true) == qmd.infer.FallbackRoute.Gpu
+    assert qmd.infer.fallback_route(true, false, true, false, true) == qmd.infer.FallbackRoute.LoadCpu
+    assert qmd.infer.fallback_route(true, true, false, false, true) == qmd.infer.FallbackRoute.LoadCpu
+    assert qmd.infer.fallback_route(false, true, true, false, true) == qmd.infer.FallbackRoute.LoadCpu
+    assert qmd.infer.fallback_route(true, false, false, true, true) == qmd.infer.FallbackRoute.Cpu
+    assert qmd.infer.fallback_route(true, true, false, true, false) == qmd.infer.FallbackRoute.Cpu
+    assert qmd.infer.fallback_route(false, false, false, true, false) == qmd.infer.FallbackRoute.Cpu
+    assert qmd.infer.fallback_route(true, false, false, false, false) == qmd.infer.FallbackRoute.Error
+    assert qmd.infer.fallback_route(true, true, false, false, false) == qmd.infer.FallbackRoute.Error
+    assert qmd.infer.fallback_route(false, false, false, false, false) == qmd.infer.FallbackRoute.Error
+}
+
+test "infer: resolve_max_tokens clamps positive override to model limit" {
+    assert qmd.embed_graph.resolve_max_tokens(2048u64, 4096u64, .Some("8192")) == 2048u64
+    assert qmd.embed_graph.resolve_max_tokens(2048u64, 4096u64, .Some("1024")) == 1024u64
+    assert qmd.embed_graph.resolve_max_tokens(2048u64, 4096u64, .Some("0")) == 0u64
+    assert qmd.embed_graph.resolve_max_tokens(0u64, 4096u64, .Some("8192")) == 8192u64
+    assert qmd.embed_graph.resolve_max_tokens(2048u64, 4096u64, .None) == 2048u64
+    assert qmd.embed_graph.resolve_max_tokens(0u64, 4096u64, .None) == 2048u64
+    assert qmd.rerank_graph.resolve_max_tokens(8192u64, 1224u64, .Some("9999")) == 8192u64
+    assert qmd.rerank_graph.resolve_max_tokens(8192u64, 1224u64, .Some("500")) == 500u64
+    assert qmd.rerank_graph.resolve_max_tokens(8192u64, 1224u64, .None) == 1224u64
+    assert qmd.generate_graph.resolve_n_ctx(4096u64, .Some("99999")) == 4096u64
+    assert qmd.generate_graph.resolve_n_ctx(4096u64, .Some("512")) == 512u64
+    assert qmd.generate_graph.resolve_n_ctx(4096u64, .None) == 4096u64
+}

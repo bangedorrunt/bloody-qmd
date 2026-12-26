@@ -24,7 +24,7 @@ namespace qmd
 // - `qmd.verify.*`     pkg/verify models over the pure code
 
 /// Library version of this fork (the Rust reference is `qmd` v1.3.0).
-pub const VERSION: str = "1.4.0"
+pub const VERSION: str = "1.4.1"
 
 /// Return the library version string.
 pub fn version() -> str { VERSION }

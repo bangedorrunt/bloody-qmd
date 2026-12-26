@@ -548,7 +548,7 @@ priv fn check_gen_case(
     c: GenParityCase,
     greedy_limit: u64,
     sample_limit: u64,
-) -> GenCheckResult needs { std.tasks.Tasks, qmd.infer.Infer } fails { qmd.error.Error } {
+) -> GenCheckResult needs { std.tasks.Tasks, std.sys.Fs, qmd.infer.Infer } fails { qmd.error.Error } {
     let prompt: str = qmd.generate.expand_prompt(c.query)
     let toks: Vec<u64> = qmd.tokenizer.tokenize(model.vocab, prompt, qmd.tokenizer.TokenizeOptions.default())
     assert toks == c.prompt_tokens

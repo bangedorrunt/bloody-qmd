@@ -46,9 +46,9 @@ for key, text, usage, usage_req in entries:
     out.append(f'    if path == "{esc(key)}" {{ return "{esc(usage_req)}" }}')
 out += ['    ""', "}", ""]
 out.append("pub fn version_text(path: str) -> str {")
-out.append('    if path == "root" { return "qmd 1.4.0\\n" }')
+out.append('    if path == "root" { return "qmd 1.4.1\\n" }')
 out.append('    let slug: str = path.replace(" ", "-")')
-out.append('    "qmd-${slug} 1.4.0\\n"')
+out.append('    "qmd-${slug} 1.4.1\\n"')
 out.append("}")
 open("src/cli/help.blood", "w").write("\n".join(out) + "\n")
 print("wrote", len(entries), "entries")

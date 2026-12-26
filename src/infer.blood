@@ -155,10 +155,6 @@ pub shareable service Infer default Infer.Cpu {
     fn qwen3_prefill_tokens(model: u64, tokens: [u64], pos_start: u64, mut logits: [f32]) -> bool
     fn qwen3_prefill_tokens_hidden(model: u64, tokens: [u64], pos_start: u64, mut hidden: [f32]) -> bool
     fn qwen3_logits_from_hidden(model: u64, hidden: [f32], mut logits: [f32]) -> bool
-    fn last_gpu_ns() -> u64
-    fn last_encode_ns() -> u64
-    fn last_wait_ns() -> u64
-    fn read_span(arch: u32, model: u64, offset: u64, len: u64, mut dst: [u8]) -> bool
 }
 
 /// Host bundle for Metal-backed inference: `Infer.Metal` plus the Metal runtime.
@@ -180,10 +176,6 @@ pub layer Infer.Cpu: Infer {
     fn qwen3_prefill_tokens(_model: u64, _tokens: [u64], _pos_start: u64, mut _logits: [f32]) -> bool { false }
     fn qwen3_prefill_tokens_hidden(_model: u64, _tokens: [u64], _pos_start: u64, mut _hidden: [f32]) -> bool { false }
     fn qwen3_logits_from_hidden(_model: u64, _hidden: [f32], mut _logits: [f32]) -> bool { false }
-    fn last_gpu_ns() -> u64 { 0u64 }
-    fn last_encode_ns() -> u64 { 0u64 }
-    fn last_wait_ns() -> u64 { 0u64 }
-    fn read_span(_arch: u32, _model: u64, _offset: u64, _len: u64, mut _dst: [u8]) -> bool { false }
 }
 
 const P_GEMM_Q8: u64 = 0u64
@@ -194,18 +186,17 @@ const P_GEMV_Q4K: u64 = 4u64
 const P_GEMV_Q6K: u64 = 5u64
 const P_GEMV_QKV: u64 = 6u64
 const P_GEMV_GATE_UP_SWIGLU: u64 = 7u64
-const P_GEMV_Q4K_NORM: u64 = 39u64
-const P_GEMV_Q6K_NORM: u64 = 40u64
-const P_GEMV_Q6K_NORM_STAGED: u64 = 41u64
-const P_ATTN_DECODE_G2: u64 = 42u64
-const P_ATTN_COMBINE8: u64 = 43u64
-const P_REPACK_Q6K: u64 = 44u64
-const P_GEMV_Q6K_REPACKED_NORM: u64 = 45u64
-const P_GEMV_Q6K_REPACKED: u64 = 46u64
-const P_GEMM_Q4K_64: u64 = 47u64
-const P_GEMM_Q6K_64: u64 = 48u64
-const P_ATTN_DECODE_G2_ROPE: u64 = 49u64
-const P_ATTN_BERT_R4: u64 = 50u64
+const P_GEMV_Q4K_NORM: u64 = 36u64
+const P_GEMV_Q6K_NORM: u64 = 37u64
+const P_GEMV_Q6K_NORM_STAGED: u64 = 38u64
+const P_ATTN_COMBINE8: u64 = 39u64
+const P_REPACK_Q6K: u64 = 40u64
+const P_GEMV_Q6K_REPACKED_NORM: u64 = 41u64
+const P_GEMV_Q6K_REPACKED: u64 = 42u64
+const P_GEMM_Q4K_64: u64 = 43u64
+const P_GEMM_Q6K_64: u64 = 44u64
+const P_ATTN_DECODE_G2_ROPE: u64 = 45u64
+const P_ATTN_BERT_R4: u64 = 46u64
 const P_RMSNORM: u64 = 8u64
 const P_RMSNORM_ADD: u64 = 9u64
 const P_LAYERNORM: u64 = 10u64
@@ -214,29 +205,26 @@ const P_QK_NORM_ROPE_KV: u64 = 12u64
 const P_ATTN_BIDIR: u64 = 13u64
 const P_ATTN_BERT: u64 = 14u64
 const P_ATTN_DECODE: u64 = 15u64
-const P_ATTN_COMBINE: u64 = 16u64
-const P_ATTN_PREFILL: u64 = 17u64
-const P_COPY_KV_ROWS: u64 = 18u64
-const P_GEGLU: u64 = 19u64
-const P_GELU_EXACT: u64 = 20u64
-const P_SWIGLU: u64 = 21u64
-const P_ADD_RESIDUAL: u64 = 22u64
-const P_ADD_BIAS: u64 = 23u64
-const P_MEAN_POOL: u64 = 24u64
-const P_COPY: u64 = 25u64
-const P_GATHER_GEMMA: u64 = 26u64
-const P_GATHER_BERT: u64 = 27u64
-const P_GATHER_QWEN3_ROW: u64 = 28u64
-const P_GATHER_QWEN3_ROWS: u64 = 29u64
-const P_GATHER_ROWS: u64 = 30u64
-const P_CLS_HEAD: u64 = 31u64
-const P_TOPK_MAX: u64 = 32u64
-const P_TOPK_COLLECT: u64 = 33u64
-const P_ATTN_BIDIR_G3: u64 = 34u64
-const P_GEMM_Q8_SMALL: u64 = 35u64
-const P_GEMM_Q8_SMALL32: u64 = 36u64
-const P_GEMM_Q8_GEMV: u64 = 37u64
-const P_GEMM_Q8_SMALL32_K128: u64 = 38u64
+const P_ATTN_PREFILL: u64 = 16u64
+const P_COPY_KV_ROWS: u64 = 17u64
+const P_GEGLU: u64 = 18u64
+const P_GELU_EXACT: u64 = 19u64
+const P_SWIGLU: u64 = 20u64
+const P_ADD_RESIDUAL: u64 = 21u64
+const P_ADD_BIAS: u64 = 22u64
+const P_MEAN_POOL: u64 = 23u64
+const P_COPY: u64 = 24u64
+const P_GATHER_GEMMA: u64 = 25u64
+const P_GATHER_BERT: u64 = 26u64
+const P_GATHER_QWEN3_ROW: u64 = 27u64
+const P_GATHER_QWEN3_ROWS: u64 = 28u64
+const P_GATHER_ROWS: u64 = 29u64
+const P_CLS_HEAD: u64 = 30u64
+const P_TOPK_MAX: u64 = 31u64
+const P_TOPK_COLLECT: u64 = 32u64
+const P_ATTN_BIDIR_G3: u64 = 33u64
+const P_GEMM_Q8_SMALL32: u64 = 34u64
+const P_GEMM_Q8_SMALL32_K128: u64 = 35u64
 
 priv struct GemmaInferState {
     cfg: GemmaInferCfg
@@ -334,15 +322,18 @@ priv struct InferState {
     gemmas: Vec<GemmaInferState>
     berts: Vec<BertInferState>
     qwen3s: Vec<Qwen3InferState>
-    last_gpu_ns: u64
-    last_encode_ns: u64
-    last_wait_ns: u64
 }
 
 @derive(Copy)
 priv struct InferBuf {
     handle: u64
     n: u64
+}
+
+@derive(Copy)
+priv struct OutGemvResult {
+    ok: bool
+    repacked: bool
 }
 
 priv struct TopkResult {
@@ -362,92 +353,126 @@ priv fn empty_state() -> InferState {
         gemmas: [],
         berts: [],
         qwen3s: [],
-        last_gpu_ns: 0u64,
-        last_encode_ns: 0u64,
-        last_wait_ns: 0u64,
     }
 }
 
 priv fn ensure_ready(mut st: InferState) -> bool needs { metal.MetalSys } {
     if st.ready { return true }
     if st.failed { return false }
-    let ok: bool = try {
-        let dev = metal.Device.system_default()?
-        let queue = dev.new_queue()?
-        let lib = dev.new_library(qmd.infer_msl.INFER_MSL)?
-        let names: [str; 51] = [
-            "gemm_q8_64x64",
-            "gemm_q4k_128x64",
-            "gemm_q6k_128x64",
-            "gemm_f32",
-            "gemv_q4k_4",
-            "gemv_q6k_4",
-            "gemv_qkv_4",
-            "gemv_gate_up_swiglu_4",
-            "rmsnorm_rows",
-            "rmsnorm_add_rows",
-            "layernorm_rows",
-            "qk_norm_rope_rows",
-            "qk_norm_rope_kv",
-            "attention_bidir",
-            "attention_bert",
-            "attention_decode",
-            "attention_combine",
-            "attention_prefill",
-            "copy_kv_rows",
-            "geglu",
-            "gelu_exact",
-            "swiglu",
-            "add_residual",
-            "add_bias",
-            "mean_pool",
-            "copy_f32",
-            "gather_gemma",
-            "gather_bert",
-            "gather_qwen3_row",
-            "gather_qwen3_rows",
-            "gather_rows",
-            "cls_head_finish",
-            "topk_max",
-            "topk_collect",
-            "attention_bidir_g3",
-            "gemm_q8_small",
-            "gemm_q8_small32",
-            "gemm_q8_gemv",
-            "gemm_q8_small32_k128",
-            "gemv_q4k_norm_4",
-            "gemv_q6k_norm_4",
-            "gemv_q6k_norm_staged",
-            "attention_decode_g2",
-            "attention_combine8",
-            "repack_q6k_rows",
-            "gemv_q6k_repacked_norm",
-            "gemv_q6k_repacked",
-            "gemm_q4k_64x64",
-            "gemm_q6k_64x64",
-            "attention_decode_g2_rope",
-            "attention_bert_r4",
-        ]
-        let pipes: Vec<metal.Pipeline> = Vec.with_capacity(51u64)
-        for i in 0..51u64 {
-            let f = lib.new_function(names[i])?
-            let p = dev.new_pipeline(f)?
-            f.close()
-            pipes.push(p)
-        }
-        st.devices.push(dev)
-        st.queues.push(queue)
-        st.libraries.push(lib)
-        st.pipelines = pipes
-        st.ready = true
-        true
-    } catch {
-        metal.Error { .. } => {
+    let dev_res: Result<metal.Device, metal.Error> = try { .Ok(metal.Device.system_default()?) } catch { e => .Err(e) }
+    let dev: metal.Device = match dev_res {
+        .Ok(d) => d,
+        .Err(_) => {
             st.failed = true
-            false
+            return false
+        },
+    }
+    let queue_res: Result<metal.Queue, metal.Error> = try { .Ok(dev.new_queue()?) } catch { e => .Err(e) }
+    let queue: metal.Queue = match queue_res {
+        .Ok(q) => q,
+        .Err(_) => {
+            dev.close()
+            st.failed = true
+            return false
+        },
+    }
+    let lib_res: Result<metal.Library, metal.Error> = try { .Ok(dev.new_library(qmd.infer_msl.INFER_MSL)?) } catch { e => .Err(e) }
+    let lib: metal.Library = match lib_res {
+        .Ok(l) => l,
+        .Err(_) => {
+            queue.close()
+            dev.close()
+            st.failed = true
+            return false
+        },
+    }
+    let names: [str; 47] = [
+        "gemm_q8_64x64",
+        "gemm_q4k_128x64",
+        "gemm_q6k_128x64",
+        "gemm_f32",
+        "gemv_q4k_4",
+        "gemv_q6k_4",
+        "gemv_qkv_4",
+        "gemv_gate_up_swiglu_4",
+        "rmsnorm_rows",
+        "rmsnorm_add_rows",
+        "layernorm_rows",
+        "qk_norm_rope_rows",
+        "qk_norm_rope_kv",
+        "attention_bidir",
+        "attention_bert",
+        "attention_decode",
+        "attention_prefill",
+        "copy_kv_rows",
+        "geglu",
+        "gelu_exact",
+        "swiglu",
+        "add_residual",
+        "add_bias",
+        "mean_pool",
+        "copy_f32",
+        "gather_gemma",
+        "gather_bert",
+        "gather_qwen3_row",
+        "gather_qwen3_rows",
+        "gather_rows",
+        "cls_head_finish",
+        "topk_max",
+        "topk_collect",
+        "attention_bidir_g3",
+        "gemm_q8_small32",
+        "gemm_q8_small32_k128",
+        "gemv_q4k_norm_4",
+        "gemv_q6k_norm_4",
+        "gemv_q6k_norm_staged",
+        "attention_combine8",
+        "repack_q6k_rows",
+        "gemv_q6k_repacked_norm",
+        "gemv_q6k_repacked",
+        "gemm_q4k_64x64",
+        "gemm_q6k_64x64",
+        "attention_decode_g2_rope",
+        "attention_bert_r4",
+    ]
+    let pipes: Vec<metal.Pipeline> = Vec.with_capacity(47u64)
+    let ok: bool = true
+    for i in 0..47u64 {
+        let f_res: Result<metal.Function, metal.Error> = try { .Ok(lib.new_function(names[i])?) } catch { e => .Err(e) }
+        match f_res {
+            .Ok(f) => {
+                let p_res: Result<metal.Pipeline, metal.Error> = try { .Ok(dev.new_pipeline(f)?) } catch { e => .Err(e) }
+                f.close()
+                match p_res {
+                    .Ok(p) => pipes.push(p),
+                    .Err(_) => {
+                        ok = false
+                        break
+                    },
+                }
+            },
+            .Err(_) => {
+                ok = false
+                break
+            },
         }
     }
-    ok
+    if !ok {
+        while (try pipes.pop()).ok() is .Some(p) {
+            p.close()
+        }
+        lib.close()
+        queue.close()
+        dev.close()
+        st.failed = true
+        return false
+    }
+    st.devices.push(dev)
+    st.queues.push(queue)
+    st.libraries.push(lib)
+    st.pipelines = pipes
+    st.ready = true
+    true
 }
 
 priv fn pad64(n: u64) -> u64 {
@@ -476,8 +501,40 @@ priv fn build_rope(base: f32, seq_len: u64, head_dim: u64) -> (Vec<f32>, Vec<f32
     (cos, sin)
 }
 
+/// Weight kinds the Metal kernels can consume: F32, Q8_0, Q4_K, Q6_K. F16
+/// (kind 1) is rejected at registration so the loader falls back to the CPU
+/// graph, which dequantizes it.
 priv fn kind_supported(kind: u32) -> bool {
-    kind == 0u32 || kind == 1u32 || kind == 8u32 || kind == 12u32 || kind == 14u32
+    kind == 0u32 || kind == 8u32 || kind == 12u32 || kind == 14u32
+}
+
+/// How a graph call runs when the Metal path is unavailable or cannot handle
+/// the shape: GPU, existing CPU layers, a full-model CPU reload, or a clean
+/// error when no CPU data exists.
+@derive(Eq, Show, Copy)
+pub enum FallbackRoute {
+    Gpu,
+    Cpu,
+    LoadCpu,
+    Error,
+}
+
+/// Decide the execution route for a graph call. `has_gpu` means the model was
+/// registered on Metal, `shape_fits` means the sequence/capacity fits the GPU
+/// budget, `gpu_ok` is the GPU forward result, `has_layers` means the model
+/// already holds CPU weights, and `can_load` means a full CPU model can be
+/// reloaded from `model.path`.
+pub fn fallback_route(has_gpu: bool, shape_fits: bool, gpu_ok: bool, has_layers: bool, can_load: bool) -> FallbackRoute {
+    if has_gpu && shape_fits && gpu_ok {
+        return .Gpu
+    }
+    if has_layers {
+        return .Cpu
+    }
+    if can_load {
+        return .LoadCpu
+    }
+    .Error
 }
 
 priv fn kind_k_ok(kind: u32, k: u64) -> bool {
@@ -487,6 +544,29 @@ priv fn kind_k_ok(kind: u32, k: u64) -> bool {
         k % 32u64 == 0u64
     } else {
         true
+    }
+}
+
+priv fn alloc_bufs(mut bufs: Vec<metal.Buffer>, dev: metal.Device, sizes: [u64]) -> bool needs { metal.MetalSys } {
+    for i in 0..sizes.len() {
+        let r: Result<metal.Buffer, metal.Error> = try { .Ok(dev.new_buffer(sizes[i])?) } catch { e => .Err(e) }
+        match r {
+            .Ok(b) => bufs.push(b),
+            .Err(_) => return false,
+        }
+    }
+    true
+}
+
+priv fn close_bufs(mut bufs: Vec<metal.Buffer>) needs { metal.MetalSys } {
+    while (try bufs.pop()).ok() is .Some(b) {
+        b.close()
+    }
+}
+
+priv fn pop_buf(mut bufs: Vec<metal.Buffer>) -> Option<metal.Buffer> {
+    try { .Some(bufs.pop()?) } catch {
+        std.NotFound { .. } => .None,
     }
 }
 
@@ -526,75 +606,105 @@ priv fn gemma_register_locked(mut st: InferState, path: str, cfg: GemmaInferCfg,
             return 0u64
         }
     }
-    let res: Option<GemmaInferState> = try {
-        let dev = st.devices[0]
-        let mf = dev.map_file(path)?
-        let m_pad: u64 = pad64(cfg.max_seq)
-        let embd_pad: u64 = pad64(cfg.embd)
-        let ffn_pad: u64 = pad64(cfg.ffn)
-        let q_pad: u64 = pad64(q_dim)
-        let kv_pad: u64 = pad64(kv_dim)
-        let d2_pad: u64 = pad64(cfg.dense_2_out)
-        let d3_pad: u64 = pad64(cfg.dense_3_out)
-        let hidden = dev.new_buffer(m_pad * embd_pad * 4u64)?
-        let normed = dev.new_buffer(m_pad * embd_pad * 4u64)?
-        let q = dev.new_buffer(m_pad * q_pad * 4u64)?
-        let k = dev.new_buffer(m_pad * kv_pad * 4u64)?
-        let v = dev.new_buffer(m_pad * kv_pad * 4u64)?
-        let attn_out = dev.new_buffer(m_pad * q_pad * 4u64)?
-        let proj = dev.new_buffer(m_pad * embd_pad * 4u64)?
-        let gate = dev.new_buffer(m_pad * ffn_pad * 4u64)?
-        let up = dev.new_buffer(m_pad * ffn_pad * 4u64)?
-        let ffn_out = dev.new_buffer(m_pad * embd_pad * 4u64)?
-        let pooled = dev.new_buffer(64u64 * embd_pad * 4u64)?
-        let dense_mid = dev.new_buffer(64u64 * d2_pad * 4u64)?
-        let out_n: u64 = if cfg.has_dense { d3_pad } else { embd_pad }
-        let out = dev.new_buffer(64u64 * out_n * 4u64)?
-        let ids = dev.new_buffer(m_pad * 4u64)?
-        let half: u64 = cfg.head_dim / 2u64
-        let (cos_swa_v, sin_swa_v) = build_rope(cfg.rope_base_swa, cfg.max_seq, cfg.head_dim)
-        let (cos_full_v, sin_full_v) = build_rope(cfg.rope_base, cfg.max_seq, cfg.head_dim)
-        let cos_swa = dev.new_buffer(cfg.max_seq * half * 4u64)?
-        let sin_swa = dev.new_buffer(cfg.max_seq * half * 4u64)?
-        let cos_full = dev.new_buffer(cfg.max_seq * half * 4u64)?
-        let sin_full = dev.new_buffer(cfg.max_seq * half * 4u64)?
-        cos_swa.write_f32(0u64, cos_swa_v)?
-        sin_swa.write_f32(0u64, sin_swa_v)?
-        cos_full.write_f32(0u64, cos_full_v)?
-        sin_full.write_f32(0u64, sin_full_v)?
-        .Some(GemmaInferState {
-            cfg,
-            layout,
-            file: mf,
-            hidden,
-            normed,
-            q,
-            k,
-            v,
-            attn_out,
-            proj,
-            gate,
-            up,
-            ffn_out,
-            pooled,
-            dense_mid,
-            out,
-            ids,
-            cos_swa,
-            sin_swa,
-            cos_full,
-            sin_full,
-        })
+    let dev = st.devices[0]
+    let mf_res: Result<metal.MappedFile, metal.Error> = try { .Ok(dev.map_file(path)?) } catch { e => .Err(e) }
+    let mf: metal.MappedFile = match mf_res {
+        .Ok(m) => m,
+        .Err(_) => return 0u64,
+    }
+    let m_pad: u64 = pad64(cfg.max_seq)
+    let embd_pad: u64 = pad64(cfg.embd)
+    let ffn_pad: u64 = pad64(cfg.ffn)
+    let q_pad: u64 = pad64(q_dim)
+    let kv_pad: u64 = pad64(kv_dim)
+    let d2_pad: u64 = pad64(cfg.dense_2_out)
+    let d3_pad: u64 = pad64(cfg.dense_3_out)
+    let out_n: u64 = if cfg.has_dense { d3_pad } else { embd_pad }
+    let half: u64 = cfg.head_dim / 2u64
+    let (cos_swa_v, sin_swa_v) = build_rope(cfg.rope_base_swa, cfg.max_seq, cfg.head_dim)
+    let (cos_full_v, sin_full_v) = build_rope(cfg.rope_base, cfg.max_seq, cfg.head_dim)
+    let sizes: [u64; 18] = [
+        m_pad * embd_pad * 4u64,
+        m_pad * embd_pad * 4u64,
+        m_pad * q_pad * 4u64,
+        m_pad * kv_pad * 4u64,
+        m_pad * kv_pad * 4u64,
+        m_pad * q_pad * 4u64,
+        m_pad * embd_pad * 4u64,
+        m_pad * ffn_pad * 4u64,
+        m_pad * ffn_pad * 4u64,
+        m_pad * embd_pad * 4u64,
+        64u64 * embd_pad * 4u64,
+        64u64 * d2_pad * 4u64,
+        64u64 * out_n * 4u64,
+        m_pad * 4u64,
+        cfg.max_seq * half * 4u64,
+        cfg.max_seq * half * 4u64,
+        cfg.max_seq * half * 4u64,
+        cfg.max_seq * half * 4u64,
+    ]
+    let bufs: Vec<metal.Buffer> = Vec.with_capacity(18u64)
+    if !alloc_bufs(mut bufs, dev, sizes) {
+        close_bufs(mut bufs)
+        mf.buffer.close()
+        return 0u64
+    }
+    let write_ok: bool = try {
+        bufs[14].write_f32(0u64, cos_swa_v)?
+        bufs[15].write_f32(0u64, sin_swa_v)?
+        bufs[16].write_f32(0u64, cos_full_v)?
+        bufs[17].write_f32(0u64, sin_full_v)?
+        true
     } catch {
-        metal.Error { .. } => .None
+        metal.Error { .. } => false
     }
-    match res {
-        .Some(s) => {
-            st.gemmas.push(s)
-            st.gemmas.len()
-        },
-        .None => 0u64,
+    if !write_ok {
+        close_bufs(mut bufs)
+        mf.buffer.close()
+        return 0u64
     }
+    let .Some(sin_full) = pop_buf(mut bufs) else { close_bufs(mut bufs); mf.buffer.close(); return 0u64 }
+    let .Some(cos_full) = pop_buf(mut bufs) else { close_bufs(mut bufs); mf.buffer.close(); return 0u64 }
+    let .Some(sin_swa) = pop_buf(mut bufs) else { close_bufs(mut bufs); mf.buffer.close(); return 0u64 }
+    let .Some(cos_swa) = pop_buf(mut bufs) else { close_bufs(mut bufs); mf.buffer.close(); return 0u64 }
+    let .Some(ids) = pop_buf(mut bufs) else { close_bufs(mut bufs); mf.buffer.close(); return 0u64 }
+    let .Some(out) = pop_buf(mut bufs) else { close_bufs(mut bufs); mf.buffer.close(); return 0u64 }
+    let .Some(dense_mid) = pop_buf(mut bufs) else { close_bufs(mut bufs); mf.buffer.close(); return 0u64 }
+    let .Some(pooled) = pop_buf(mut bufs) else { close_bufs(mut bufs); mf.buffer.close(); return 0u64 }
+    let .Some(ffn_out) = pop_buf(mut bufs) else { close_bufs(mut bufs); mf.buffer.close(); return 0u64 }
+    let .Some(up) = pop_buf(mut bufs) else { close_bufs(mut bufs); mf.buffer.close(); return 0u64 }
+    let .Some(gate) = pop_buf(mut bufs) else { close_bufs(mut bufs); mf.buffer.close(); return 0u64 }
+    let .Some(proj) = pop_buf(mut bufs) else { close_bufs(mut bufs); mf.buffer.close(); return 0u64 }
+    let .Some(attn_out) = pop_buf(mut bufs) else { close_bufs(mut bufs); mf.buffer.close(); return 0u64 }
+    let .Some(v) = pop_buf(mut bufs) else { close_bufs(mut bufs); mf.buffer.close(); return 0u64 }
+    let .Some(k) = pop_buf(mut bufs) else { close_bufs(mut bufs); mf.buffer.close(); return 0u64 }
+    let .Some(q) = pop_buf(mut bufs) else { close_bufs(mut bufs); mf.buffer.close(); return 0u64 }
+    let .Some(normed) = pop_buf(mut bufs) else { close_bufs(mut bufs); mf.buffer.close(); return 0u64 }
+    let .Some(hidden) = pop_buf(mut bufs) else { close_bufs(mut bufs); mf.buffer.close(); return 0u64 }
+    st.gemmas.push(GemmaInferState {
+        cfg,
+        layout,
+        file: mf,
+        hidden,
+        normed,
+        q,
+        k,
+        v,
+        attn_out,
+        proj,
+        gate,
+        up,
+        ffn_out,
+        pooled,
+        dense_mid,
+        out,
+        ids,
+        cos_swa,
+        sin_swa,
+        cos_full,
+        sin_full,
+    })
+    st.gemmas.len()
 }
 
 priv fn bert_register_locked(mut st: InferState, path: str, cfg: BertInferCfg, move layout: BertInferLayout) -> u64 needs { metal.MetalSys } {
@@ -626,60 +736,78 @@ priv fn bert_register_locked(mut st: InferState, path: str, cfg: BertInferCfg, m
             return 0u64
         }
     }
-    let res: Option<BertInferState> = try {
-        let dev = st.devices[0]
-        let mf = dev.map_file(path)?
-        let m_pad: u64 = pad64(cfg.max_seq)
-        let embd_pad: u64 = pad64(cfg.embd)
-        let ffn_pad: u64 = pad64(cfg.ffn)
-        let q_pad: u64 = pad64(q_dim)
-        let hidden = dev.new_buffer(m_pad * embd_pad * 4u64)?
-        let normed = dev.new_buffer(m_pad * embd_pad * 4u64)?
-        let proj = dev.new_buffer(m_pad * embd_pad * 4u64)?
-        let q = dev.new_buffer(m_pad * q_pad * 4u64)?
-        let k = dev.new_buffer(m_pad * q_pad * 4u64)?
-        let v = dev.new_buffer(m_pad * q_pad * 4u64)?
-        let attn_out = dev.new_buffer(m_pad * q_pad * 4u64)?
-        let ffn_buf = dev.new_buffer(m_pad * ffn_pad * 4u64)?
-        let ids = dev.new_buffer(m_pad * 4u64)?
-        let pos_ids = dev.new_buffer(m_pad * 4u64)?
-        let row_start = dev.new_buffer(m_pad * 4u64)?
-        let row_end = dev.new_buffer(m_pad * 4u64)?
-        let seq_starts = dev.new_buffer(m_pad * 4u64)?
-        let cls_in = dev.new_buffer(128u64 * embd_pad * 4u64)?
-        let cls_mid = dev.new_buffer(128u64 * embd_pad * 4u64)?
-        let logits = dev.new_buffer(128u64 * 4u64)?
-        .Some(BertInferState {
-            cfg,
-            layout,
-            file: mf,
-            hidden,
-            normed,
-            q,
-            k,
-            v,
-            attn_out,
-            proj,
-            ffn_buf,
-            ids,
-            pos_ids,
-            row_start,
-            row_end,
-            seq_starts,
-            cls_in,
-            cls_mid,
-            logits,
-        })
-    } catch {
-        metal.Error { .. } => .None
+    let dev = st.devices[0]
+    let mf_res: Result<metal.MappedFile, metal.Error> = try { .Ok(dev.map_file(path)?) } catch { e => .Err(e) }
+    let mf: metal.MappedFile = match mf_res {
+        .Ok(m) => m,
+        .Err(_) => return 0u64,
     }
-    match res {
-        .Some(s) => {
-            st.berts.push(s)
-            st.berts.len()
-        },
-        .None => 0u64,
+    let m_pad: u64 = pad64(cfg.max_seq)
+    let embd_pad: u64 = pad64(cfg.embd)
+    let ffn_pad: u64 = pad64(cfg.ffn)
+    let q_pad: u64 = pad64(q_dim)
+    let sizes: [u64; 16] = [
+        m_pad * embd_pad * 4u64,
+        m_pad * embd_pad * 4u64,
+        m_pad * embd_pad * 4u64,
+        m_pad * q_pad * 4u64,
+        m_pad * q_pad * 4u64,
+        m_pad * q_pad * 4u64,
+        m_pad * q_pad * 4u64,
+        m_pad * ffn_pad * 4u64,
+        m_pad * 4u64,
+        m_pad * 4u64,
+        m_pad * 4u64,
+        m_pad * 4u64,
+        m_pad * 4u64,
+        128u64 * embd_pad * 4u64,
+        128u64 * embd_pad * 4u64,
+        128u64 * 4u64,
+    ]
+    let bufs: Vec<metal.Buffer> = Vec.with_capacity(16u64)
+    if !alloc_bufs(mut bufs, dev, sizes) {
+        close_bufs(mut bufs)
+        mf.buffer.close()
+        return 0u64
     }
+    let .Some(logits) = pop_buf(mut bufs) else { close_bufs(mut bufs); mf.buffer.close(); return 0u64 }
+    let .Some(cls_mid) = pop_buf(mut bufs) else { close_bufs(mut bufs); mf.buffer.close(); return 0u64 }
+    let .Some(cls_in) = pop_buf(mut bufs) else { close_bufs(mut bufs); mf.buffer.close(); return 0u64 }
+    let .Some(seq_starts) = pop_buf(mut bufs) else { close_bufs(mut bufs); mf.buffer.close(); return 0u64 }
+    let .Some(row_end) = pop_buf(mut bufs) else { close_bufs(mut bufs); mf.buffer.close(); return 0u64 }
+    let .Some(row_start) = pop_buf(mut bufs) else { close_bufs(mut bufs); mf.buffer.close(); return 0u64 }
+    let .Some(pos_ids) = pop_buf(mut bufs) else { close_bufs(mut bufs); mf.buffer.close(); return 0u64 }
+    let .Some(ids) = pop_buf(mut bufs) else { close_bufs(mut bufs); mf.buffer.close(); return 0u64 }
+    let .Some(ffn_buf) = pop_buf(mut bufs) else { close_bufs(mut bufs); mf.buffer.close(); return 0u64 }
+    let .Some(attn_out) = pop_buf(mut bufs) else { close_bufs(mut bufs); mf.buffer.close(); return 0u64 }
+    let .Some(v) = pop_buf(mut bufs) else { close_bufs(mut bufs); mf.buffer.close(); return 0u64 }
+    let .Some(k) = pop_buf(mut bufs) else { close_bufs(mut bufs); mf.buffer.close(); return 0u64 }
+    let .Some(q) = pop_buf(mut bufs) else { close_bufs(mut bufs); mf.buffer.close(); return 0u64 }
+    let .Some(proj) = pop_buf(mut bufs) else { close_bufs(mut bufs); mf.buffer.close(); return 0u64 }
+    let .Some(normed) = pop_buf(mut bufs) else { close_bufs(mut bufs); mf.buffer.close(); return 0u64 }
+    let .Some(hidden) = pop_buf(mut bufs) else { close_bufs(mut bufs); mf.buffer.close(); return 0u64 }
+    st.berts.push(BertInferState {
+        cfg,
+        layout,
+        file: mf,
+        hidden,
+        normed,
+        q,
+        k,
+        v,
+        attn_out,
+        proj,
+        ffn_buf,
+        ids,
+        pos_ids,
+        row_start,
+        row_end,
+        seq_starts,
+        cls_in,
+        cls_mid,
+        logits,
+    })
+    st.berts.len()
 }
 
 priv fn qwen3_register_locked(mut st: InferState, path: str, cfg: Qwen3InferCfg, move layout: Qwen3InferLayout) -> u64 needs { metal.MetalSys } {
@@ -715,119 +843,165 @@ priv fn qwen3_register_locked(mut st: InferState, path: str, cfg: Qwen3InferCfg,
             return 0u64
         }
     }
-    let res: Option<Qwen3InferState> = try {
-        let dev = st.devices[0]
-        let mf = dev.map_file(path)?
-        let embd_pad: u64 = pad64(cfg.embd)
-        let ffn_pad: u64 = pad64(cfg.ffn)
-        let q_pad: u64 = pad64(q_dim)
-        let kv_pad: u64 = pad64(kv_dim)
-        let vocab_pad: u64 = pad64(cfg.vocab_size)
-        let kv_elems: u64 = cfg.block_count * cfg.capacity * kv_dim
-        let kv_k = dev.new_buffer(kv_elems * 4u64)?
-        let kv_v = dev.new_buffer(kv_elems * 4u64)?
-        let hidden = dev.new_buffer(64u64 * embd_pad * 4u64)?
-        let normed = dev.new_buffer(64u64 * embd_pad * 4u64)?
-        let proj = dev.new_buffer(64u64 * embd_pad * 4u64)?
-        let q = dev.new_buffer(64u64 * q_pad * 4u64)?
-        let k = dev.new_buffer(64u64 * kv_pad * 4u64)?
-        let v = dev.new_buffer(64u64 * kv_pad * 4u64)?
-        let q_rope = dev.new_buffer(64u64 * q_pad * 4u64)?
-        let attn_out = dev.new_buffer(64u64 * q_pad * 4u64)?
-        let gate = dev.new_buffer(64u64 * ffn_pad * 4u64)?
-        let up = dev.new_buffer(64u64 * ffn_pad * 4u64)?
-        let logits = dev.new_buffer(64u64 * vocab_pad * 4u64)?
-        let half: u64 = cfg.head_dim / 2u64
-        let (cos_v, sin_v) = build_rope(cfg.rope_base, cfg.capacity, cfg.head_dim)
-        let cos = dev.new_buffer(cfg.capacity * half * 4u64)?
-        let sin = dev.new_buffer(cfg.capacity * half * 4u64)?
-        cos.write_f32(0u64, cos_v)?
-        sin.write_f32(0u64, sin_v)?
-        let attn_part = dev.new_buffer(8u64 * cfg.n_heads * (cfg.head_dim + 2u64) * 4u64)?
-        let ids = dev.new_buffer(128u64 * 4u64)?
-        let row_idx = dev.new_buffer(16u64)?
-        let pf_hidden = dev.new_buffer(128u64 * embd_pad * 4u64)?
-        let pf_normed = dev.new_buffer(128u64 * embd_pad * 4u64)?
-        let pf_proj = dev.new_buffer(128u64 * embd_pad * 4u64)?
-        let pf_q = dev.new_buffer(128u64 * q_pad * 4u64)?
-        let pf_k = dev.new_buffer(128u64 * kv_pad * 4u64)?
-        let pf_v = dev.new_buffer(128u64 * kv_pad * 4u64)?
-        let pf_attn = dev.new_buffer(128u64 * q_pad * 4u64)?
-        let pf_gate = dev.new_buffer(128u64 * ffn_pad * 4u64)?
-        let pf_up = dev.new_buffer(128u64 * ffn_pad * 4u64)?
-        let topk_meta = dev.new_buffer(16u64)?
-        let topk_logits = dev.new_buffer(4096u64 * 4u64)?
-        let topk_ids = dev.new_buffer(4096u64 * 4u64)?
-        let out_repack_ok: bool = layout.output.kind == 14u32
-            && cfg.vocab_size % 16u64 == 0u64 && cfg.embd % 256u64 == 0u64
-        let out_repacked = if out_repack_ok {
-            let nb: u64 = cfg.embd / 256u64
-            let rs: u64 = ((nb * 210u64 + 15u64) / 16u64) * 16u64
-            dev.new_buffer(cfg.vocab_size * rs)?
-        } else {
-            dev.new_buffer(16u64)?
-        }
-        let down_repack_ok: bool = cfg.ffn > 2048u64 && cfg.embd % 16u64 == 0u64 && cfg.ffn % 256u64 == 0u64
-        let down_all_q6k: bool = true
-        for il in 0..cfg.block_count {
-            if layout.layers[il].ffn_down.kind != 14u32 { down_all_q6k = false }
-        }
-        let down_repacked = if down_repack_ok && down_all_q6k {
-            let nb: u64 = cfg.ffn / 256u64
-            let rs: u64 = ((nb * 210u64 + 15u64) / 16u64) * 16u64
-            dev.new_buffer(cfg.block_count * cfg.embd * rs)?
-        } else {
-            dev.new_buffer(16u64)?
-        }
-        .Some(Qwen3InferState {
-            cfg,
-            layout,
-            file: mf,
-            kv_k,
-            kv_v,
-            hidden,
-            normed,
-            q,
-            k,
-            v,
-            q_rope,
-            attn_out,
-            proj,
-            gate,
-            up,
-            logits,
-            cos,
-            sin,
-            attn_part,
-            ids,
-            row_idx,
-            pf_hidden,
-            pf_normed,
-            pf_q,
-            pf_k,
-            pf_v,
-            pf_attn,
-            pf_proj,
-            pf_gate,
-            pf_up,
-            topk_meta,
-            topk_logits,
-            topk_ids,
-            out_repacked,
-            out_repacked_ready: false,
-            down_repacked,
-            down_repacked_ready: false,
-        })
+    let dev = st.devices[0]
+    let mf_res: Result<metal.MappedFile, metal.Error> = try { .Ok(dev.map_file(path)?) } catch { e => .Err(e) }
+    let mf: metal.MappedFile = match mf_res {
+        .Ok(m) => m,
+        .Err(_) => return 0u64,
+    }
+    let embd_pad: u64 = pad64(cfg.embd)
+    let ffn_pad: u64 = pad64(cfg.ffn)
+    let q_pad: u64 = pad64(q_dim)
+    let kv_pad: u64 = pad64(kv_dim)
+    let vocab_pad: u64 = pad64(cfg.vocab_size)
+    let kv_elems: u64 = cfg.block_count * cfg.capacity * kv_dim
+    let half: u64 = cfg.head_dim / 2u64
+    let (cos_v, sin_v) = build_rope(cfg.rope_base, cfg.capacity, cfg.head_dim)
+    let out_repack_ok: bool = layout.output.kind == 14u32
+        && cfg.vocab_size % 16u64 == 0u64 && cfg.embd % 256u64 == 0u64
+    let out_repacked_bytes: u64 = if out_repack_ok {
+        let nb: u64 = cfg.embd / 256u64
+        let rs: u64 = ((nb * 210u64 + 15u64) / 16u64) * 16u64
+        cfg.vocab_size * rs
+    } else {
+        16u64
+    }
+    let down_repack_ok: bool = cfg.ffn > 2048u64 && cfg.embd % 16u64 == 0u64 && cfg.ffn % 256u64 == 0u64
+    let down_all_q6k: bool = true
+    for il in 0..cfg.block_count {
+        if layout.layers[il].ffn_down.kind != 14u32 { down_all_q6k = false }
+    }
+    let down_repacked_bytes: u64 = if down_repack_ok && down_all_q6k {
+        let nb: u64 = cfg.ffn / 256u64
+        let rs: u64 = ((nb * 210u64 + 15u64) / 16u64) * 16u64
+        cfg.block_count * cfg.embd * rs
+    } else {
+        16u64
+    }
+    let sizes: [u64; 32] = [
+        kv_elems * 4u64,
+        kv_elems * 4u64,
+        64u64 * embd_pad * 4u64,
+        64u64 * embd_pad * 4u64,
+        64u64 * embd_pad * 4u64,
+        64u64 * q_pad * 4u64,
+        64u64 * kv_pad * 4u64,
+        64u64 * kv_pad * 4u64,
+        64u64 * q_pad * 4u64,
+        64u64 * q_pad * 4u64,
+        64u64 * ffn_pad * 4u64,
+        64u64 * ffn_pad * 4u64,
+        64u64 * vocab_pad * 4u64,
+        cfg.capacity * half * 4u64,
+        cfg.capacity * half * 4u64,
+        8u64 * cfg.n_heads * (cfg.head_dim + 2u64) * 4u64,
+        128u64 * 4u64,
+        16u64,
+        128u64 * embd_pad * 4u64,
+        128u64 * embd_pad * 4u64,
+        128u64 * embd_pad * 4u64,
+        128u64 * q_pad * 4u64,
+        128u64 * kv_pad * 4u64,
+        128u64 * kv_pad * 4u64,
+        128u64 * q_pad * 4u64,
+        128u64 * ffn_pad * 4u64,
+        128u64 * ffn_pad * 4u64,
+        16u64,
+        4096u64 * 4u64,
+        4096u64 * 4u64,
+        out_repacked_bytes,
+        down_repacked_bytes,
+    ]
+    let bufs: Vec<metal.Buffer> = Vec.with_capacity(32u64)
+    if !alloc_bufs(mut bufs, dev, sizes) {
+        close_bufs(mut bufs)
+        mf.buffer.close()
+        return 0u64
+    }
+    let write_ok: bool = try {
+        bufs[13].write_f32(0u64, cos_v)?
+        bufs[14].write_f32(0u64, sin_v)?
+        true
     } catch {
-        metal.Error { .. } => .None
+        metal.Error { .. } => false
     }
-    match res {
-        .Some(s) => {
-            st.qwen3s.push(s)
-            st.qwen3s.len()
-        },
-        .None => 0u64,
+    if !write_ok {
+        close_bufs(mut bufs)
+        mf.buffer.close()
+        return 0u64
     }
+    let .Some(down_repacked) = pop_buf(mut bufs) else { close_bufs(mut bufs); mf.buffer.close(); return 0u64 }
+    let .Some(out_repacked) = pop_buf(mut bufs) else { close_bufs(mut bufs); mf.buffer.close(); return 0u64 }
+    let .Some(topk_ids) = pop_buf(mut bufs) else { close_bufs(mut bufs); mf.buffer.close(); return 0u64 }
+    let .Some(topk_logits) = pop_buf(mut bufs) else { close_bufs(mut bufs); mf.buffer.close(); return 0u64 }
+    let .Some(topk_meta) = pop_buf(mut bufs) else { close_bufs(mut bufs); mf.buffer.close(); return 0u64 }
+    let .Some(pf_up) = pop_buf(mut bufs) else { close_bufs(mut bufs); mf.buffer.close(); return 0u64 }
+    let .Some(pf_gate) = pop_buf(mut bufs) else { close_bufs(mut bufs); mf.buffer.close(); return 0u64 }
+    let .Some(pf_attn) = pop_buf(mut bufs) else { close_bufs(mut bufs); mf.buffer.close(); return 0u64 }
+    let .Some(pf_v) = pop_buf(mut bufs) else { close_bufs(mut bufs); mf.buffer.close(); return 0u64 }
+    let .Some(pf_k) = pop_buf(mut bufs) else { close_bufs(mut bufs); mf.buffer.close(); return 0u64 }
+    let .Some(pf_q) = pop_buf(mut bufs) else { close_bufs(mut bufs); mf.buffer.close(); return 0u64 }
+    let .Some(pf_proj) = pop_buf(mut bufs) else { close_bufs(mut bufs); mf.buffer.close(); return 0u64 }
+    let .Some(pf_normed) = pop_buf(mut bufs) else { close_bufs(mut bufs); mf.buffer.close(); return 0u64 }
+    let .Some(pf_hidden) = pop_buf(mut bufs) else { close_bufs(mut bufs); mf.buffer.close(); return 0u64 }
+    let .Some(row_idx) = pop_buf(mut bufs) else { close_bufs(mut bufs); mf.buffer.close(); return 0u64 }
+    let .Some(ids) = pop_buf(mut bufs) else { close_bufs(mut bufs); mf.buffer.close(); return 0u64 }
+    let .Some(attn_part) = pop_buf(mut bufs) else { close_bufs(mut bufs); mf.buffer.close(); return 0u64 }
+    let .Some(sin) = pop_buf(mut bufs) else { close_bufs(mut bufs); mf.buffer.close(); return 0u64 }
+    let .Some(cos) = pop_buf(mut bufs) else { close_bufs(mut bufs); mf.buffer.close(); return 0u64 }
+    let .Some(logits) = pop_buf(mut bufs) else { close_bufs(mut bufs); mf.buffer.close(); return 0u64 }
+    let .Some(up) = pop_buf(mut bufs) else { close_bufs(mut bufs); mf.buffer.close(); return 0u64 }
+    let .Some(gate) = pop_buf(mut bufs) else { close_bufs(mut bufs); mf.buffer.close(); return 0u64 }
+    let .Some(attn_out) = pop_buf(mut bufs) else { close_bufs(mut bufs); mf.buffer.close(); return 0u64 }
+    let .Some(q_rope) = pop_buf(mut bufs) else { close_bufs(mut bufs); mf.buffer.close(); return 0u64 }
+    let .Some(v) = pop_buf(mut bufs) else { close_bufs(mut bufs); mf.buffer.close(); return 0u64 }
+    let .Some(k) = pop_buf(mut bufs) else { close_bufs(mut bufs); mf.buffer.close(); return 0u64 }
+    let .Some(q) = pop_buf(mut bufs) else { close_bufs(mut bufs); mf.buffer.close(); return 0u64 }
+    let .Some(proj) = pop_buf(mut bufs) else { close_bufs(mut bufs); mf.buffer.close(); return 0u64 }
+    let .Some(normed) = pop_buf(mut bufs) else { close_bufs(mut bufs); mf.buffer.close(); return 0u64 }
+    let .Some(hidden) = pop_buf(mut bufs) else { close_bufs(mut bufs); mf.buffer.close(); return 0u64 }
+    let .Some(kv_v) = pop_buf(mut bufs) else { close_bufs(mut bufs); mf.buffer.close(); return 0u64 }
+    let .Some(kv_k) = pop_buf(mut bufs) else { close_bufs(mut bufs); mf.buffer.close(); return 0u64 }
+    st.qwen3s.push(Qwen3InferState {
+        cfg,
+        layout,
+        file: mf,
+        kv_k,
+        kv_v,
+        hidden,
+        normed,
+        q,
+        k,
+        v,
+        q_rope,
+        attn_out,
+        proj,
+        gate,
+        up,
+        logits,
+        cos,
+        sin,
+        attn_part,
+        ids,
+        row_idx,
+        pf_hidden,
+        pf_normed,
+        pf_q,
+        pf_k,
+        pf_v,
+        pf_attn,
+        pf_proj,
+        pf_gate,
+        pf_up,
+        topk_meta,
+        topk_logits,
+        topk_ids,
+        out_repacked,
+        out_repacked_ready: false,
+        down_repacked,
+        down_repacked_ready: false,
+    })
+    st.qwen3s.len()
 }
 
 priv fn enc_gemm_quant(
@@ -1135,26 +1309,29 @@ priv fn enc_output_gemv(
     mf: metal.Buffer,
     out_kind: u32,
     eps_bits: u32,
-) -> bool needs { metal.MetalSys } {
+) -> OutGemvResult needs { metal.MetalSys } {
     let cfg: Qwen3InferCfg = st.qwen3s[mi].cfg
     let out_gemv: bool = (out_kind == 12u32 || out_kind == 14u32)
         && cfg.vocab_size % 16u64 == 0u64 && cfg.embd % 256u64 == 0u64
     if out_gemv {
         if out_kind == 14u32 {
-            if !st.qwen3s[mi].out_repacked_ready {
+            let repacked: bool = !st.qwen3s[mi].out_repacked_ready
+            if repacked {
                 if !enc_repack_q6k(enc, st.pipelines, mf, st.qwen3s[mi].layout.output.off, st.qwen3s[mi].out_repacked, 0u64, cfg.vocab_size, cfg.embd / 256u64) {
-                    return false
+                    return OutGemvResult { ok: false, repacked: false }
                 }
-                st.qwen3s[mi].out_repacked_ready = true
             }
-            return enc_gemv_q6k_repacked_norm(enc, st.pipelines, st.qwen3s[mi].out_repacked, st.qwen3s[mi].hidden, st.qwen3s[mi].logits, mf, st.qwen3s[mi].layout.output_norm, cfg.vocab_size, cfg.embd, 0u32, eps_bits)
+            let ok: bool = enc_gemv_q6k_repacked_norm(enc, st.pipelines, st.qwen3s[mi].out_repacked, st.qwen3s[mi].hidden, st.qwen3s[mi].logits, mf, st.qwen3s[mi].layout.output_norm, cfg.vocab_size, cfg.embd, 0u32, eps_bits)
+            return OutGemvResult { ok, repacked }
         }
-        return enc_gemv_q4k_norm(enc, st.pipelines, mf, st.qwen3s[mi].layout.output.off, st.qwen3s[mi].hidden, st.qwen3s[mi].logits, st.qwen3s[mi].layout.output_norm, cfg.vocab_size, cfg.embd, 0u32, eps_bits)
+        let ok: bool = enc_gemv_q4k_norm(enc, st.pipelines, mf, st.qwen3s[mi].layout.output.off, st.qwen3s[mi].hidden, st.qwen3s[mi].logits, st.qwen3s[mi].layout.output_norm, cfg.vocab_size, cfg.embd, 0u32, eps_bits)
+        return OutGemvResult { ok, repacked: false }
     }
     if !enc_rmsnorm(enc, st.pipelines, st.qwen3s[mi].hidden, mf, st.qwen3s[mi].layout.output_norm, st.qwen3s[mi].normed, 1u64, cfg.embd, eps_bits) {
-        return false
+        return OutGemvResult { ok: false, repacked: false }
     }
-    enc_gemm_quant(enc, st.pipelines, out_kind, st.qwen3s[mi].normed, mf, st.qwen3s[mi].layout.output.off, st.qwen3s[mi].logits, 1u64, cfg.vocab_size, cfg.embd)
+    let ok: bool = enc_gemm_quant(enc, st.pipelines, out_kind, st.qwen3s[mi].normed, mf, st.qwen3s[mi].layout.output.off, st.qwen3s[mi].logits, 1u64, cfg.vocab_size, cfg.embd)
+    OutGemvResult { ok, repacked: false }
 }
 
 priv fn enc_gemv_qkv(
@@ -1579,10 +1756,9 @@ priv fn enc_attn_decode(
     capacity: u64,
     n_splits: u64,
 ) -> bool needs { metal.MetalSys } {
-    let fast_g2: bool = n_heads == 2u64 * n_kv_heads && head_dim == 128u64 && n_splits <= 8u64
     let res: bool = try {
         enc.dispatch_bound(
-            if fast_g2 { pipes[P_ATTN_DECODE_G2] } else { pipes[P_ATTN_DECODE] },
+            pipes[P_ATTN_DECODE],
             [
                 q.slot(0u64, 0u64),
                 kv_k.slot(1u64, 0u64),
@@ -1601,7 +1777,7 @@ priv fn enc_attn_decode(
                 n_splits.to_u32(),
             ],
             n_kv_heads, n_splits, 1u64,
-            if fast_g2 { 256u64 } else { 128u64 }, 1u64, 1u64,
+            128u64, 1u64, 1u64,
         )?
         true
     } catch {
@@ -1621,7 +1797,7 @@ priv fn enc_attn_combine(
 ) -> bool needs { metal.MetalSys } {
     let res: bool = try {
         enc.dispatch_bound(
-            if n_splits == 8u64 { pipes[P_ATTN_COMBINE8] } else { pipes[P_ATTN_COMBINE] },
+            pipes[P_ATTN_COMBINE8],
             [part.slot(0u64, 0u64), out.slot(1u64, 0u64)],
             2u64,
             [n_heads.to_u32(), head_dim.to_u32(), n_splits.to_u32()],
@@ -2148,7 +2324,6 @@ priv fn gemma_forward_locked(mut st: InferState, model: u64, tokens: [u64]) -> O
         enc.end()?
         cb.commit()?
         cb.wait()?
-        st.last_gpu_ns = cb.gpu_time_ns()
         enc.close()
         cb.close()
         let out_v: Vec<f32> = Vec.with_capacity(out_dim)
@@ -2289,7 +2464,6 @@ priv fn bert_score_batch_locked(
         enc.end()?
         cb.commit()?
         cb.wait()?
-        st.last_gpu_ns = cb.gpu_time_ns()
         enc.close()
         cb.close()
         let out_v: Vec<f32> = Vec.with_capacity(n_seqs)
@@ -2322,8 +2496,9 @@ priv fn qwen3_decode_encode_locked(
     }
     let q_dim: u64 = cfg.n_heads * cfg.head_dim
     let kv_dim: u64 = cfg.n_kv_heads * cfg.head_dim
+    let did_repack_down: bool = false
+    let out_repacked_this: bool = false
     let res: InferBuf = try {
-        let enc_t0: u64 = std.perf.now_ns()
         let cb = st.queues[0].new_command_buffer()?
         let enc = cb.compute_encoder()?
         let mf: metal.Buffer = st.qwen3s[mi].file.buffer
@@ -2346,7 +2521,7 @@ priv fn qwen3_decode_encode_locked(
                         return InferBuf { handle: 0u64, n: 0u64 }
                     }
                 }
-                st.qwen3s[mi].down_repacked_ready = true
+                did_repack_down = true
             }
         }
         for il in 0..cfg.block_count {
@@ -2458,9 +2633,11 @@ priv fn qwen3_decode_encode_locked(
         }
         if want_logits {
             let out_kind: u32 = st.qwen3s[mi].layout.output.kind
-            if !enc_output_gemv(mut st, mi, enc, mf, out_kind, eps_bits) {
+            let og: OutGemvResult = enc_output_gemv(mut st, mi, enc, mf, out_kind, eps_bits)
+            if !og.ok {
                 return InferBuf { handle: 0u64, n: 0u64 }
             }
+            out_repacked_this = og.repacked
             if topk_delta > 0.0f32 {
                 st.qwen3s[mi].topk_meta.write_f32(0u64, [0.0f32, 0.0f32])?
                 if !enc_topk_max(enc, st.pipelines, st.qwen3s[mi].logits, st.qwen3s[mi].topk_meta, cfg.vocab_size) {
@@ -2473,12 +2650,14 @@ priv fn qwen3_decode_encode_locked(
             }
         }
         enc.end()?
-        st.last_encode_ns = std.perf.now_ns() - enc_t0
-        let w_t0: u64 = std.perf.now_ns()
         cb.commit()?
         cb.wait()?
-        st.last_wait_ns = std.perf.now_ns() - w_t0
-        st.last_gpu_ns = cb.gpu_time_ns()
+        if did_repack_down {
+            st.qwen3s[mi].down_repacked_ready = true
+        }
+        if out_repacked_this {
+            st.qwen3s[mi].out_repacked_ready = true
+        }
         enc.close()
         cb.close()
         if want_logits {
@@ -2490,23 +2669,6 @@ priv fn qwen3_decode_encode_locked(
         metal.Error { .. } => InferBuf { handle: 0u64, n: 0u64 }
     }
     res
-}
-
-priv fn read_buf_vec(b: metal.Buffer, n: u64) -> Option<Vec<f32>> needs { metal.MetalSys } {
-    let out: Vec<f32> = Vec.with_capacity(n)
-    for _ in 0..n {
-        out.push(0.0f32)
-    }
-    if n == 0u64 {
-        return .Some(out)
-    }
-    let ok: bool = try {
-        b.read_f32(0u64, mut out[0..n])?
-        true
-    } catch {
-        metal.Error { .. } => false
-    }
-    if ok { .Some(out) } else { .None }
 }
 
 priv fn qwen3_logits_from_hidden_run_locked(
@@ -2522,6 +2684,7 @@ priv fn qwen3_logits_from_hidden_run_locked(
     if hidden.len() < cfg.embd {
         return InferBuf { handle: 0u64, n: 0u64 }
     }
+    let out_repacked_this: bool = false
     let res: InferBuf = try {
         st.qwen3s[mi].hidden.write_f32(0u64, hidden[0..cfg.embd])?
         let cb = st.queues[0].new_command_buffer()?
@@ -2529,13 +2692,17 @@ priv fn qwen3_logits_from_hidden_run_locked(
         let mf: metal.Buffer = st.qwen3s[mi].file.buffer
         let eps_bits: u32 = std.f32.to_bits(cfg.rms_eps)
         let out_kind: u32 = st.qwen3s[mi].layout.output.kind
-        if !enc_output_gemv(mut st, mi, enc, mf, out_kind, eps_bits) {
+        let og: OutGemvResult = enc_output_gemv(mut st, mi, enc, mf, out_kind, eps_bits)
+        if !og.ok {
             return InferBuf { handle: 0u64, n: 0u64 }
         }
+        out_repacked_this = og.repacked
         enc.end()?
         cb.commit()?
         cb.wait()?
-        st.last_gpu_ns = cb.gpu_time_ns()
+        if out_repacked_this {
+            st.qwen3s[mi].out_repacked_ready = true
+        }
         enc.close()
         cb.close()
         InferBuf { handle: st.qwen3s[mi].logits.handle_raw(), n: cfg.vocab_size }
@@ -2570,9 +2737,10 @@ priv fn qwen3_decode_topk_locked(
     if !meta_ok {
         return .None
     }
-    let count: u64 = std.f32.to_bits(meta_v[1]).to_u64()
+    let raw_count: u64 = std.f32.to_bits(meta_v[1]).to_u64()
     let limit: u64 = if cap < 4096u64 { cap } else { 4096u64 }
-    let n: u64 = if count < limit { count } else { limit }
+    let count: u64 = if raw_count < limit { raw_count } else { limit }
+    let n: u64 = count
     let logits_v: Vec<f32> = Vec.with_capacity(n)
     for _ in 0..n {
         logits_v.push(0.0f32)
@@ -2621,6 +2789,7 @@ priv fn qwen3_prefill_run_locked(
     }
     let q_dim: u64 = cfg.n_heads * cfg.head_dim
     let kv_dim: u64 = cfg.n_kv_heads * cfg.head_dim
+    let out_repacked_this: bool = false
     let res: InferBuf = try {
         let ids_v: Vec<f32> = Vec.with_capacity(m)
         for i in 0..m {
@@ -2689,14 +2858,18 @@ priv fn qwen3_prefill_run_locked(
         }
         if want_logits {
             let out_kind: u32 = st.qwen3s[mi].layout.output.kind
-            if !enc_output_gemv(mut st, mi, enc, mf, out_kind, eps_bits) {
+            let og: OutGemvResult = enc_output_gemv(mut st, mi, enc, mf, out_kind, eps_bits)
+            if !og.ok {
                 return InferBuf { handle: 0u64, n: 0u64 }
             }
+            out_repacked_this = og.repacked
         }
         enc.end()?
         cb.commit()?
         cb.wait()?
-        st.last_gpu_ns = cb.gpu_time_ns()
+        if out_repacked_this {
+            st.qwen3s[mi].out_repacked_ready = true
+        }
         enc.close()
         cb.close()
         if want_logits {
@@ -2775,23 +2948,53 @@ pub layer Infer.Metal: Infer needs { metal.MetalSys } {
     }
 
     fn qwen3_decode_token(model: u64, token_id: u64, pos: u64, mut logits: [f32]) -> bool {
-        let db: InferBuf = std.sync.Shared.with_mutex(state) { mut st =>
-            if !ensure_ready(mut st) { return InferBuf { handle: 0u64, n: 0u64 } }
-            qwen3_decode_encode_locked(mut st, model, token_id, pos, true, 0.0f32)
+        let data: Option<Vec<f32>> = std.sync.Shared.with_mutex(state) { mut st =>
+            if !ensure_ready(mut st) { return .None }
+            let db: InferBuf = qwen3_decode_encode_locked(mut st, model, token_id, pos, true, 0.0f32)
+            if db.handle == 0u64 { return .None }
+            let n: u64 = if db.n < logits.len() { db.n } else { logits.len() }
+            let out: Vec<f32> = Vec.with_capacity(n)
+            for _ in 0..n {
+                out.push(0.0f32)
+            }
+            if !metal.read_f32_raw(db.handle, 0u64, mut out[0..n]) { return .None }
+            .Some(out)
         }
-        if db.handle == 0u64 { return false }
-        let n: u64 = if db.n < logits.len() { db.n } else { logits.len() }
-        metal.read_f32_raw(db.handle, 0u64, mut logits[0..n])
+        match data {
+            .Some(v) => {
+                let n: u64 = if v.len() < logits.len() { v.len() } else { logits.len() }
+                for i in 0..n {
+                    logits[i] = v[i]
+                }
+                true
+            },
+            .None => false,
+        }
     }
 
     fn qwen3_decode_token_hidden(model: u64, token_id: u64, pos: u64, mut hidden: [f32]) -> bool {
-        let db: InferBuf = std.sync.Shared.with_mutex(state) { mut st =>
-            if !ensure_ready(mut st) { return InferBuf { handle: 0u64, n: 0u64 } }
-            qwen3_decode_encode_locked(mut st, model, token_id, pos, false, 0.0f32)
+        let data: Option<Vec<f32>> = std.sync.Shared.with_mutex(state) { mut st =>
+            if !ensure_ready(mut st) { return .None }
+            let db: InferBuf = qwen3_decode_encode_locked(mut st, model, token_id, pos, false, 0.0f32)
+            if db.handle == 0u64 { return .None }
+            let n: u64 = if db.n < hidden.len() { db.n } else { hidden.len() }
+            let out: Vec<f32> = Vec.with_capacity(n)
+            for _ in 0..n {
+                out.push(0.0f32)
+            }
+            if !metal.read_f32_raw(db.handle, 0u64, mut out[0..n]) { return .None }
+            .Some(out)
         }
-        if db.handle == 0u64 { return false }
-        let n: u64 = if db.n < hidden.len() { db.n } else { hidden.len() }
-        metal.read_f32_raw(db.handle, 0u64, mut hidden[0..n])
+        match data {
+            .Some(v) => {
+                let n: u64 = if v.len() < hidden.len() { v.len() } else { hidden.len() }
+                for i in 0..n {
+                    hidden[i] = v[i]
+                }
+                true
+            },
+            .None => false,
+        }
     }
 
     fn qwen3_decode_token_topk(model: u64, token_id: u64, pos: u64, delta: f32, cap: u64, mut out_logits: [f32], mut out_ids: [u32], mut out_count: [u32]) -> bool {
@@ -2801,7 +3004,9 @@ pub layer Infer.Metal: Infer needs { metal.MetalSys } {
         }
         match res {
             .Some(t) => {
-                let n: u64 = if t.count < out_logits.len() { t.count } else { out_logits.len() }
+                let stored: u64 = if t.logits.len() < t.ids.len() { t.logits.len() } else { t.ids.len() }
+                let want: u64 = if t.count < stored { t.count } else { stored }
+                let n: u64 = if want < out_logits.len() { want } else { out_logits.len() }
                 let n2: u64 = if n < out_ids.len() { n } else { out_ids.len() }
                 for i in 0..n {
                     out_logits[i] = t.logits[i]
@@ -2810,7 +3015,7 @@ pub layer Infer.Metal: Infer needs { metal.MetalSys } {
                     out_ids[i] = t.ids[i]
                 }
                 if out_count.len() > 0u64 {
-                    out_count[0] = t.count.to_u32()
+                    out_count[0] = n2.to_u32()
                 }
                 true
             },
@@ -2819,90 +3024,97 @@ pub layer Infer.Metal: Infer needs { metal.MetalSys } {
     }
 
     fn qwen3_read_logits(model: u64, mut logits: [f32]) -> bool {
-        let db: InferBuf = std.sync.Shared.with_mutex(state) { mut st =>
-            if !ensure_ready(mut st) || model == 0u64 || model > st.qwen3s.len() { return InferBuf { handle: 0u64, n: 0u64 } }
+        let data: Option<Vec<f32>> = std.sync.Shared.with_mutex(state) { mut st =>
+            if !ensure_ready(mut st) || model == 0u64 || model > st.qwen3s.len() { return .None }
             let mi: u64 = model - 1u64
-            InferBuf { handle: st.qwen3s[mi].logits.handle_raw(), n: st.qwen3s[mi].cfg.vocab_size }
-        }
-        if db.handle == 0u64 { return false }
-        let n: u64 = if db.n < logits.len() { db.n } else { logits.len() }
-        metal.read_f32_raw(db.handle, 0u64, mut logits[0..n])
-    }
-
-    fn qwen3_prefill_tokens(model: u64, tokens: [u64], pos_start: u64, mut logits: [f32]) -> bool {
-        let db: InferBuf = std.sync.Shared.with_mutex(state) { mut st =>
-            if !ensure_ready(mut st) { return InferBuf { handle: 0u64, n: 0u64 } }
-            qwen3_prefill_run_locked(mut st, model, tokens, pos_start, true)
-        }
-        if db.handle == 0u64 { return false }
-        let n: u64 = if db.n < logits.len() { db.n } else { logits.len() }
-        metal.read_f32_raw(db.handle, 0u64, mut logits[0..n])
-    }
-
-    fn qwen3_prefill_tokens_hidden(model: u64, tokens: [u64], pos_start: u64, mut hidden: [f32]) -> bool {
-        let db: InferBuf = std.sync.Shared.with_mutex(state) { mut st =>
-            if !ensure_ready(mut st) { return InferBuf { handle: 0u64, n: 0u64 } }
-            qwen3_prefill_run_locked(mut st, model, tokens, pos_start, false)
-        }
-        if db.handle == 0u64 { return false }
-        let n: u64 = if db.n < hidden.len() { db.n } else { hidden.len() }
-        metal.read_f32_raw(db.handle, 0u64, mut hidden[0..n])
-    }
-
-    fn qwen3_logits_from_hidden(model: u64, hidden: [f32], mut logits: [f32]) -> bool {
-        let db: InferBuf = std.sync.Shared.with_mutex(state) { mut st =>
-            if !ensure_ready(mut st) { return InferBuf { handle: 0u64, n: 0u64 } }
-            qwen3_logits_from_hidden_run_locked(mut st, model, hidden)
-        }
-        if db.handle == 0u64 { return false }
-        let n: u64 = if db.n < logits.len() { db.n } else { logits.len() }
-        metal.read_f32_raw(db.handle, 0u64, mut logits[0..n])
-    }
-
-    fn last_gpu_ns() -> u64 {
-        std.sync.Shared.with_mutex(state) { mut st => st.last_gpu_ns }
-    }
-
-    fn last_encode_ns() -> u64 {
-        std.sync.Shared.with_mutex(state) { mut st => st.last_encode_ns }
-    }
-
-    fn last_wait_ns() -> u64 {
-        std.sync.Shared.with_mutex(state) { mut st => st.last_wait_ns }
-    }
-
-    fn read_span(arch: u32, model: u64, offset: u64, len: u64, mut dst: [u8]) -> bool {
-        let data: Option<Vec<u8>> = std.sync.Shared.with_mutex(state) { mut st =>
-            if !ensure_ready(mut st) { return .None }
-            let n: u64 = if len < dst.len() { len } else { dst.len() }
-            let out: Vec<u8> = Vec.with_capacity(n)
+            let n: u64 = if st.qwen3s[mi].cfg.vocab_size < logits.len() { st.qwen3s[mi].cfg.vocab_size } else { logits.len() }
+            let out: Vec<f32> = Vec.with_capacity(n)
             for _ in 0..n {
-                out.push(0u8)
+                out.push(0.0f32)
             }
-            let ok: bool = try {
-                if arch == 1u32 {
-                    if model == 0u64 || model > st.gemmas.len() { return .None }
-                    st.gemmas[model - 1u64].file.buffer.read(offset, mut out[0..n])?
-                } else if arch == 2u32 {
-                    if model == 0u64 || model > st.berts.len() { return .None }
-                    st.berts[model - 1u64].file.buffer.read(offset, mut out[0..n])?
-                } else if arch == 3u32 {
-                    if model == 0u64 || model > st.qwen3s.len() { return .None }
-                    st.qwen3s[model - 1u64].file.buffer.read(offset, mut out[0..n])?
-                } else {
-                    return .None
-                }
-                true
-            } catch {
-                metal.Error { .. } => false
-            }
-            if ok { .Some(out) } else { .None }
+            if !metal.read_f32_raw(st.qwen3s[mi].logits.handle_raw(), 0u64, mut out[0..n]) { return .None }
+            .Some(out)
         }
         match data {
             .Some(v) => {
-                let n: u64 = if v.len() < dst.len() { v.len() } else { dst.len() }
+                let n: u64 = if v.len() < logits.len() { v.len() } else { logits.len() }
                 for i in 0..n {
-                    dst[i] = v[i]
+                    logits[i] = v[i]
+                }
+                true
+            },
+            .None => false,
+        }
+    }
+
+    fn qwen3_prefill_tokens(model: u64, tokens: [u64], pos_start: u64, mut logits: [f32]) -> bool {
+        let data: Option<Vec<f32>> = std.sync.Shared.with_mutex(state) { mut st =>
+            if !ensure_ready(mut st) { return .None }
+            let db: InferBuf = qwen3_prefill_run_locked(mut st, model, tokens, pos_start, true)
+            if db.handle == 0u64 { return .None }
+            let n: u64 = if db.n < logits.len() { db.n } else { logits.len() }
+            let out: Vec<f32> = Vec.with_capacity(n)
+            for _ in 0..n {
+                out.push(0.0f32)
+            }
+            if !metal.read_f32_raw(db.handle, 0u64, mut out[0..n]) { return .None }
+            .Some(out)
+        }
+        match data {
+            .Some(v) => {
+                let n: u64 = if v.len() < logits.len() { v.len() } else { logits.len() }
+                for i in 0..n {
+                    logits[i] = v[i]
+                }
+                true
+            },
+            .None => false,
+        }
+    }
+
+    fn qwen3_prefill_tokens_hidden(model: u64, tokens: [u64], pos_start: u64, mut hidden: [f32]) -> bool {
+        let data: Option<Vec<f32>> = std.sync.Shared.with_mutex(state) { mut st =>
+            if !ensure_ready(mut st) { return .None }
+            let db: InferBuf = qwen3_prefill_run_locked(mut st, model, tokens, pos_start, false)
+            if db.handle == 0u64 { return .None }
+            let n: u64 = if db.n < hidden.len() { db.n } else { hidden.len() }
+            let out: Vec<f32> = Vec.with_capacity(n)
+            for _ in 0..n {
+                out.push(0.0f32)
+            }
+            if !metal.read_f32_raw(db.handle, 0u64, mut out[0..n]) { return .None }
+            .Some(out)
+        }
+        match data {
+            .Some(v) => {
+                let n: u64 = if v.len() < hidden.len() { v.len() } else { hidden.len() }
+                for i in 0..n {
+                    hidden[i] = v[i]
+                }
+                true
+            },
+            .None => false,
+        }
+    }
+
+    fn qwen3_logits_from_hidden(model: u64, hidden: [f32], mut logits: [f32]) -> bool {
+        let data: Option<Vec<f32>> = std.sync.Shared.with_mutex(state) { mut st =>
+            if !ensure_ready(mut st) { return .None }
+            let db: InferBuf = qwen3_logits_from_hidden_run_locked(mut st, model, hidden)
+            if db.handle == 0u64 { return .None }
+            let n: u64 = if db.n < logits.len() { db.n } else { logits.len() }
+            let out: Vec<f32> = Vec.with_capacity(n)
+            for _ in 0..n {
+                out.push(0.0f32)
+            }
+            if !metal.read_f32_raw(db.handle, 0u64, mut out[0..n]) { return .None }
+            .Some(out)
+        }
+        match data {
+            .Some(v) => {
+                let n: u64 = if v.len() < logits.len() { v.len() } else { logits.len() }
+                for i in 0..n {
+                    logits[i] = v[i]
                 }
                 true
             },

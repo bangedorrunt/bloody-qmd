@@ -792,14 +792,18 @@ pub fn score_pairs_batch(model: BertModel, query: str, docs: [str]) -> Option<Ve
 }
 
 /// Run the BERT graph over token IDs and return the raw `RANK` logit.
-/// `par` selects row-parallel matmuls (requires `std.tasks.Tasks`).
-pub fn score_tokens_impl(model: BertModel, tokens: [u64], par: bool) -> f32 needs { std.tasks.Tasks, qmd.infer.Infer } fails { qmd.error.Error } {
+/// `par` selects row-parallel matmuls (requires `std.tasks.Tasks`). Uses the
+/// Metal engine when the shape fits, otherwise falls back to the pure-Blood
+/// CPU graph (reloading the full model when the mmap model has no layers).
+pub fn score_tokens_impl(model: BertModel, tokens: [u64], par: bool) -> f32 needs { std.tasks.Tasks, std.sys.Fs, qmd.infer.Infer } fails { qmd.error.Error } {
     let seq_len: u64 = tokens.len()
     if seq_len == 0u64 {
         fail qmd.error.Error.Model("empty token sequence")
     }
-    let embd: u64 = model.cfg.embd
-    if model.infer_model > 0u64 && seq_len <= model.max_tokens {
+    let has_gpu: bool = model.infer_model > 0u64
+    let shape_fits: bool = seq_len <= model.max_tokens
+    let logits_v: Vec<f32> = qmd.embed_graph.zeros_f32(1u64)
+    let gpu_ok: bool = if has_gpu && shape_fits {
         let pos_ids: Vec<f32> = qmd.embed_graph.zeros_f32(seq_len)
         let row_start: Vec<f32> = qmd.embed_graph.zeros_f32(seq_len)
         let row_end: Vec<f32> = qmd.embed_graph.zeros_f32(seq_len)
@@ -807,16 +811,31 @@ pub fn score_tokens_impl(model: BertModel, tokens: [u64], par: bool) -> f32 need
             pos_ids[t] = t.to_f32()
             row_end[t] = seq_len.to_f32()
         }
-        let logits_v: Vec<f32> = qmd.embed_graph.zeros_f32(1u64)
         let ld: [f32] = logits_v.slice_mut(0u64, 1u64)
-        if qmd.infer.Infer.bert_score_batch(model.infer_model, tokens, pos_ids, row_start, row_end, [0u64], mut ld) {
-            return logits_v[0]
-        }
-        fail qmd.error.Error.Model("infer bert forward failed")
+        qmd.infer.Infer.bert_score_batch(model.infer_model, tokens, pos_ids, row_start, row_end, [0u64], mut ld)
+    } else {
+        false
     }
-    if model.infer_model > 0u64 {
-        fail qmd.error.Error.Model("sequence exceeds model token limit")
+    let has_layers: bool = model.layers.len() > 0u64
+    let can_load: bool = has_gpu && model.path.len() > 0u64
+    let route: qmd.infer.FallbackRoute = qmd.infer.fallback_route(has_gpu, shape_fits, gpu_ok, has_layers, can_load)
+    match route {
+        .Gpu => logits_v[0],
+        .Cpu => score_tokens_cpu(model, tokens, par)?,
+        .LoadCpu => {
+            let cpu_res: Result<BertModel, qmd.error.Error> = try { .Ok(load_bert_full_with(model.path)?) } catch { e => .Err(e) }
+            match cpu_res {
+                .Ok(cpu) => score_tokens_cpu(cpu, tokens, par)?,
+                .Err(e) => fail qmd.error.Error.Model("rerank CPU fallback failed: ${qmd.error.Error.message(e)}"),
+            }
+        },
+        .Error => fail qmd.error.Error.Model("sequence exceeds model token limit and CPU fallback unavailable"),
     }
+}
+
+priv fn score_tokens_cpu(model: BertModel, tokens: [u64], par: bool) -> f32 needs { std.tasks.Tasks } fails { qmd.error.Error } {
+    let seq_len: u64 = tokens.len()
+    let embd: u64 = model.cfg.embd
     let ffn: u64 = model.cfg.ffn
     let n_heads: u64 = model.cfg.n_heads
     let head_dim: u64 = model.cfg.head_dim
@@ -1049,31 +1068,31 @@ pub fn score_tokens_impl(model: BertModel, tokens: [u64], par: bool) -> f32 need
 }
 
 /// Run the graph sequentially (no task pool) and return the raw logit.
-pub fn score_tokens(model: BertModel, tokens: [u64]) -> f32 needs { qmd.infer.Infer } fails { qmd.error.Error } {
+pub fn score_tokens(model: BertModel, tokens: [u64]) -> f32 needs { std.sys.Fs, qmd.infer.Infer } fails { qmd.error.Error } {
     provide { std.tasks.Tasks.Deterministic } {
         score_tokens_impl(model, tokens, false)?
     }
 }
 
 /// Run the graph with row-parallel matmuls and return the raw logit.
-pub fn score_tokens_par(model: BertModel, tokens: [u64]) -> f32 needs { std.tasks.Tasks, qmd.infer.Infer } fails { qmd.error.Error } {
+pub fn score_tokens_par(model: BertModel, tokens: [u64]) -> f32 needs { std.tasks.Tasks, std.sys.Fs, qmd.infer.Infer } fails { qmd.error.Error } {
     score_tokens_impl(model, tokens, true)?
 }
 
 /// Score a query/document pair with an explicit token limit (0 = no
 /// truncation). Returns the raw `RANK` logit.
-pub fn score_pair_with_max(model: BertModel, query: str, doc: str, max_tokens: u64) -> f32 needs { qmd.infer.Infer } fails { qmd.error.Error } {
+pub fn score_pair_with_max(model: BertModel, query: str, doc: str, max_tokens: u64) -> f32 needs { std.sys.Fs, qmd.infer.Infer } fails { qmd.error.Error } {
     let tokens: Vec<u64> = tokenize_pair_with_max(model, query, doc, max_tokens)?
     score_tokens(model, tokens)?
 }
 
 /// Score a query/document pair using the model's token limit.
-pub fn score_pair(model: BertModel, query: str, doc: str) -> f32 needs { qmd.infer.Infer } fails { qmd.error.Error } {
+pub fn score_pair(model: BertModel, query: str, doc: str) -> f32 needs { std.sys.Fs, qmd.infer.Infer } fails { qmd.error.Error } {
     score_pair_with_max(model, query, doc, model.max_tokens)?
 }
 
 /// Score a query/document pair with row-parallel matmuls.
-pub fn score_pair_par(model: BertModel, query: str, doc: str) -> f32 needs { std.tasks.Tasks, qmd.infer.Infer } fails { qmd.error.Error } {
+pub fn score_pair_par(model: BertModel, query: str, doc: str) -> f32 needs { std.tasks.Tasks, std.sys.Fs, qmd.infer.Infer } fails { qmd.error.Error } {
     let tokens: Vec<u64> = tokenize_pair_with_max(model, query, doc, model.max_tokens)?
     score_tokens_par(model, tokens)?
 }
@@ -1084,13 +1103,13 @@ pub fn score_prob(logit: f32) -> f32 {
 }
 
 /// Score a query/document pair and return the relevance probability.
-pub fn score_pair_prob(model: BertModel, query: str, doc: str) -> f32 needs { qmd.infer.Infer } fails { qmd.error.Error } {
+pub fn score_pair_prob(model: BertModel, query: str, doc: str) -> f32 needs { std.sys.Fs, qmd.infer.Infer } fails { qmd.error.Error } {
     score_prob(score_pair(model, query, doc)?)
 }
 
 /// Score a query/document pair with row-parallel matmuls and return the
 /// relevance probability.
-pub fn score_pair_prob_par(model: BertModel, query: str, doc: str) -> f32 needs { std.tasks.Tasks, qmd.infer.Infer } fails { qmd.error.Error } {
+pub fn score_pair_prob_par(model: BertModel, query: str, doc: str) -> f32 needs { std.tasks.Tasks, std.sys.Fs, qmd.infer.Infer } fails { qmd.error.Error } {
     score_prob(score_pair_par(model, query, doc)?)
 }
 

@@ -171,7 +171,7 @@ pub fn rerank_with_model_impl(
     query: str,
     candidates: Vec<RerankCandidate>,
     par: bool,
-) -> Vec<Scored> needs { std.tasks.Tasks, qmd.infer.Infer } fails { qmd.error.Error } {
+) -> Vec<Scored> needs { std.tasks.Tasks, std.sys.Fs, qmd.infer.Infer } fails { qmd.error.Error } {
     let n: u64 = candidates.len()
     let keys: Vec<str> = Vec.with_capacity(n)
     let docs: Vec<str> = Vec.with_capacity(n)
@@ -206,7 +206,7 @@ pub fn rerank_with_model(
     model: qmd.rerank_graph.BertModel,
     query: str,
     candidates: Vec<RerankCandidate>,
-) -> Vec<Scored> needs { qmd.infer.Infer } fails { qmd.error.Error } {
+) -> Vec<Scored> needs { std.sys.Fs, qmd.infer.Infer } fails { qmd.error.Error } {
     provide { std.tasks.Tasks.Deterministic } {
         rerank_with_model_impl(model, query, candidates, false)?
     }
@@ -217,19 +217,19 @@ pub fn rerank_with_model_par(
     model: qmd.rerank_graph.BertModel,
     query: str,
     candidates: Vec<RerankCandidate>,
-) -> Vec<Scored> needs { std.tasks.Tasks, qmd.infer.Infer } fails { qmd.error.Error } {
+) -> Vec<Scored> needs { std.tasks.Tasks, std.sys.Fs, qmd.infer.Infer } fails { qmd.error.Error } {
     rerank_with_model_impl(model, query, candidates, true)?
 }
 
 /// GGUF-backed rerank engine using the sequential BERT graph.
-pub layer GgufRerankSeq(engine: qmd.rerank_graph.BertModel): RerankEngine needs { qmd.infer.Infer } {
+pub layer GgufRerankSeq(engine: qmd.rerank_graph.BertModel): RerankEngine needs { std.sys.Fs, qmd.infer.Infer } {
     fn rerank(query: str, candidates: Vec<RerankCandidate>) -> Vec<Scored> fails { qmd.error.Error } {
         qmd.rerank.rerank_with_model(engine, query, candidates)?
     }
 }
 
 /// GGUF-backed rerank engine using row-parallel matmuls.
-pub layer GgufRerank(engine: qmd.rerank_graph.BertModel): RerankEngine needs { std.tasks.Tasks, qmd.infer.Infer } {
+pub layer GgufRerank(engine: qmd.rerank_graph.BertModel): RerankEngine needs { std.tasks.Tasks, std.sys.Fs, qmd.infer.Infer } {
     fn rerank(query: str, candidates: Vec<RerankCandidate>) -> Vec<Scored> fails { qmd.error.Error } {
         qmd.rerank.rerank_with_model_par(engine, query, candidates)?
     }
