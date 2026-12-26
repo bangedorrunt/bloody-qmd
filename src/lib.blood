@@ -23,8 +23,8 @@ namespace qmd
 // - `qmd.sha256`       pure SHA-256 (content hashes, model pins)
 // - `qmd.verify.*`     pkg/verify models over the pure code
 
-/// Library version, matching the Rust reference (`qmd` v1.3.0).
-pub const VERSION: str = "1.3.0"
+/// Library version of this fork (the Rust reference is `qmd` v1.3.0).
+pub const VERSION: str = "1.4.0"
 
 /// Return the library version string.
 pub fn version() -> str { VERSION }

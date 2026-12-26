@@ -29,7 +29,7 @@ priv fn run_bin(
 }
 
 priv fn normalize(text: str, xdg: str) -> str {
-    text.replace(xdg, "<XDG>")
+    text.replace(xdg, "<XDG>").replace("qmd 1.4.0", "qmd 1.3.0")
 }
 
 priv fn run_stdin_script(
@@ -865,7 +865,7 @@ test "cli differential: MCP stdio matches Rust qmd (QMD_DIFF=1)" {
             assert json_str_field(json_field(r1r.clone(), "serverInfo"), "name") == "qmd"
             assert json_str_field(json_field(b1r.clone(), "serverInfo"), "name") == "qmd"
             assert json_str_field(json_field(r1r.clone(), "serverInfo"), "version") == "1.3.0"
-            assert json_str_field(json_field(b1r.clone(), "serverInfo"), "version") == "1.3.0"
+            assert json_str_field(json_field(b1r.clone(), "serverInfo"), "version") == "1.4.0"
             assert json_str_field(r1r.clone(), "protocolVersion") == "2024-11-05"
             assert json_str_field(b1r.clone(), "protocolVersion") == "2025-11-25"
             assert json_field(r1r, "capabilities").is_object()
@@ -1331,7 +1331,7 @@ done < "$OUT/server.err"
             assert json_str_field(json_field(r_init.clone(), "serverInfo"), "name") == "qmd"
             assert json_str_field(json_field(b_init.clone(), "serverInfo"), "name") == "qmd"
             assert json_str_field(json_field(r_init.clone(), "serverInfo"), "version") == "1.3.0"
-            assert json_str_field(json_field(b_init.clone(), "serverInfo"), "version") == "1.3.0"
+            assert json_str_field(json_field(b_init.clone(), "serverInfo"), "version") == "1.4.0"
             assert json_str_field(r_init.clone(), "protocolVersion") == "2024-11-05"
             assert json_str_field(b_init.clone(), "protocolVersion") == "2025-11-25"
             assert json_field(r_init, "capabilities").is_object()
