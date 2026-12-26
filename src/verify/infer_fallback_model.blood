@@ -1,0 +1,312 @@
+namespace qmd.verify.infer_fallback_model
+
+// Abstract fallback-routing state machine for the qmd inference graphs:
+// configure the five routing facts (has_gpu, shape_fits, gpu_ok, has_layers,
+// can_load), then Run to pick one of Gpu / Cpu / LoadCpu / Error. Invariants:
+// Gpu is chosen exactly when the GPU path is registered, the shape fits, and
+// the GPU forward succeeded; otherwise existing CPU layers win over a reload;
+// a reload is chosen only when no CPU layers exist and a model path is
+// available; Error is returned only when no route can run; idle state is
+// clean.
+
+@derive(Eq, Ord, Hash, Copy)
+pub struct InferFallbackState {
+    pub phase: u8
+    pub has_gpu: bool
+    pub shape_fits: bool
+    pub gpu_ok: bool
+    pub has_layers: bool
+    pub can_load: bool
+    pub route: u8
+}
+
+@derive(Eq, Ord, Hash, Copy)
+pub enum InferFallbackAct {
+    SetHasGpu { on: bool }
+    SetShapeFits { on: bool }
+    SetGpuOk { on: bool }
+    SetHasLayers { on: bool }
+    SetCanLoad { on: bool }
+    Run
+}
+
+/// `bug` 0 honest; 1 Gpu whenever has_gpu; 2 Error when !shape_fits;
+/// 3 Cpu when !has_layers; 4 LoadCpu when has_layers; 5 Error when can_load;
+/// 6 Gpu when !has_gpu; 7 Error when has_layers; 8 LoadCpu when !can_load.
+@derive(Copy)
+pub struct InferFallbackModel {
+    pub bug: u8
+}
+
+priv fn initial_state() -> InferFallbackState {
+    InferFallbackState {
+        phase: 0u8,
+        has_gpu: false,
+        shape_fits: false,
+        gpu_ok: false,
+        has_layers: false,
+        can_load: false,
+        route: 0u8,
+    }
+}
+
+priv fn action_name(a: InferFallbackAct) -> str {
+    match a {
+        InferFallbackAct.SetHasGpu { on } => "set-has-gpu ${on}",
+        InferFallbackAct.SetShapeFits { on } => "set-shape-fits ${on}",
+        InferFallbackAct.SetGpuOk { on } => "set-gpu-ok ${on}",
+        InferFallbackAct.SetHasLayers { on } => "set-has-layers ${on}",
+        InferFallbackAct.SetCanLoad { on } => "set-can-load ${on}",
+        InferFallbackAct.Run => "run",
+    }
+}
+
+impl verify.Named<InferFallbackAct> for InferFallbackModel {
+    fn action_name(_m: Self, a: InferFallbackAct) -> str { action_name(a) }
+}
+
+priv fn model_route(m: InferFallbackModel, s: InferFallbackState) -> u8 {
+    let ready: bool = s.has_gpu && s.shape_fits && s.gpu_ok
+    if m.bug == 1u8 && s.has_gpu { return 1u8 }
+    if m.bug == 6u8 && !s.has_gpu && s.shape_fits && s.gpu_ok { return 1u8 }
+    if ready { return 1u8 }
+    if m.bug == 2u8 && !s.shape_fits { return 4u8 }
+    if m.bug == 3u8 && !s.has_layers { return 2u8 }
+    if m.bug == 4u8 && s.has_layers { return 3u8 }
+    if m.bug == 5u8 && s.can_load { return 4u8 }
+    if m.bug == 7u8 && s.has_layers { return 4u8 }
+    if m.bug == 8u8 && !s.can_load { return 3u8 }
+    if s.has_layers { return 2u8 }
+    if s.can_load { return 3u8 }
+    4u8
+}
+
+priv fn model_step(m: InferFallbackModel, s: InferFallbackState, a: InferFallbackAct) -> Option<InferFallbackState> {
+    match a {
+        InferFallbackAct.SetHasGpu { on } => {
+            if s.phase != 0u8 { return .None }
+            .Some(InferFallbackState { has_gpu: on, ..s })
+        },
+        InferFallbackAct.SetShapeFits { on } => {
+            if s.phase != 0u8 { return .None }
+            .Some(InferFallbackState { shape_fits: on, ..s })
+        },
+        InferFallbackAct.SetGpuOk { on } => {
+            if s.phase != 0u8 { return .None }
+            .Some(InferFallbackState { gpu_ok: on, ..s })
+        },
+        InferFallbackAct.SetHasLayers { on } => {
+            if s.phase != 0u8 { return .None }
+            .Some(InferFallbackState { has_layers: on, ..s })
+        },
+        InferFallbackAct.SetCanLoad { on } => {
+            if s.phase != 0u8 { return .None }
+            .Some(InferFallbackState { can_load: on, ..s })
+        },
+        InferFallbackAct.Run => {
+            if s.phase != 0u8 { return .None }
+            let route: u8 = model_route(m, s)
+            .Some(InferFallbackState { phase: 1u8, route, ..s })
+        },
+    }
+}
+
+priv fn model_check(s: InferFallbackState, mut broken: Vec<verify.FailureId>) {
+    let ready: bool = s.has_gpu && s.shape_fits && s.gpu_ok
+    if s.phase == 1u8 {
+        if s.route == 0u8 || s.route > 4u8 {
+            broken.push(verify.FailureId.invariant("route-total", verify.FailureKind.Custom("no-route")))
+        }
+        if s.route == 1u8 && !ready {
+            broken.push(verify.FailureId.invariant("gpu-only-when-ready", verify.FailureKind.Custom("gpu-not-ready")))
+        }
+        if ready && s.route != 1u8 {
+            broken.push(verify.FailureId.invariant("gpu-when-ready", verify.FailureKind.Custom("skipped-gpu")))
+        }
+        if s.route == 2u8 && (!s.has_layers || ready) {
+            broken.push(verify.FailureId.invariant("cpu-when-layers", verify.FailureKind.Custom("cpu-without-layers")))
+        }
+        if s.route == 3u8 && (s.has_layers || !s.can_load || ready) {
+            broken.push(verify.FailureId.invariant("load-when-needed", verify.FailureKind.Custom("bad-reload")))
+        }
+        if s.route == 4u8 && (ready || s.has_layers || s.can_load) {
+            broken.push(verify.FailureId.invariant("error-only-when-stuck", verify.FailureKind.Custom("spurious-error")))
+        }
+    }
+    if s.phase == 0u8 && s.route != 0u8 {
+        broken.push(verify.FailureId.invariant("idle-clean", verify.FailureKind.Custom("configured-with-route")))
+    }
+}
+
+impl verify.Model<InferFallbackState, InferFallbackAct> for InferFallbackModel {
+    fn init(_m: Self, mut out: Vec<InferFallbackState>) {
+        out.push(initial_state())
+    }
+
+    fn actions(_m: Self, s: InferFallbackState, mut out: Vec<InferFallbackAct>) {
+        if s.phase == 0u8 {
+            out.push(InferFallbackAct.SetHasGpu { on: true })
+            out.push(InferFallbackAct.SetHasGpu { on: false })
+            out.push(InferFallbackAct.SetShapeFits { on: true })
+            out.push(InferFallbackAct.SetShapeFits { on: false })
+            out.push(InferFallbackAct.SetGpuOk { on: true })
+            out.push(InferFallbackAct.SetGpuOk { on: false })
+            out.push(InferFallbackAct.SetHasLayers { on: true })
+            out.push(InferFallbackAct.SetHasLayers { on: false })
+            out.push(InferFallbackAct.SetCanLoad { on: true })
+            out.push(InferFallbackAct.SetCanLoad { on: false })
+            out.push(InferFallbackAct.Run)
+        }
+    }
+
+    fn step(m: Self, s: InferFallbackState, a: InferFallbackAct) -> Option<InferFallbackState> {
+        model_step(m, s, a)
+    }
+
+    fn check(_m: Self, s: InferFallbackState, mut broken: Vec<verify.FailureId>) {
+        model_check(s, mut broken)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// SUT wrapping the real qmd.infer.fallback_route decision
+// ---------------------------------------------------------------------------
+
+pub struct InferFallbackSut {
+    pub phase: u8
+    pub has_gpu: bool
+    pub shape_fits: bool
+    pub gpu_ok: bool
+    pub has_layers: bool
+    pub can_load: bool
+    pub route: u8
+}
+
+priv fn new_sut() -> InferFallbackSut {
+    InferFallbackSut {
+        phase: 0u8,
+        has_gpu: false,
+        shape_fits: false,
+        gpu_ok: false,
+        has_layers: false,
+        can_load: false,
+        route: 0u8,
+    }
+}
+
+priv fn reset_sut(mut sut: InferFallbackSut) {
+    sut.phase = 0u8
+    sut.has_gpu = false
+    sut.shape_fits = false
+    sut.gpu_ok = false
+    sut.has_layers = false
+    sut.can_load = false
+    sut.route = 0u8
+}
+
+priv fn route_code(r: qmd.infer.FallbackRoute) -> u8 {
+    match r {
+        qmd.infer.FallbackRoute.Gpu => 1u8,
+        qmd.infer.FallbackRoute.Cpu => 2u8,
+        qmd.infer.FallbackRoute.LoadCpu => 3u8,
+        qmd.infer.FallbackRoute.Error => 4u8,
+    }
+}
+
+priv fn buggy_route(bug: u8, s: InferFallbackSut) -> u8 {
+    let ready: bool = s.has_gpu && s.shape_fits && s.gpu_ok
+    if bug == 1u8 && s.has_gpu { return 1u8 }
+    if bug == 6u8 && !s.has_gpu && s.shape_fits && s.gpu_ok { return 1u8 }
+    if ready { return 1u8 }
+    if bug == 2u8 && !s.shape_fits { return 4u8 }
+    if bug == 3u8 && !s.has_layers { return 2u8 }
+    if bug == 4u8 && s.has_layers { return 3u8 }
+    if bug == 5u8 && s.can_load { return 4u8 }
+    if bug == 7u8 && s.has_layers { return 4u8 }
+    if bug == 8u8 && !s.can_load { return 3u8 }
+    if s.has_layers { return 2u8 }
+    if s.can_load { return 3u8 }
+    4u8
+}
+
+priv fn apply_sut(mut sut: InferFallbackSut, a: InferFallbackAct, bug: u8) fails { verify.Refused } {
+    match a {
+        InferFallbackAct.SetHasGpu { on } => {
+            if sut.phase != 0u8 { fail verify.Refused {} }
+            sut.has_gpu = on
+        },
+        InferFallbackAct.SetShapeFits { on } => {
+            if sut.phase != 0u8 { fail verify.Refused {} }
+            sut.shape_fits = on
+        },
+        InferFallbackAct.SetGpuOk { on } => {
+            if sut.phase != 0u8 { fail verify.Refused {} }
+            sut.gpu_ok = on
+        },
+        InferFallbackAct.SetHasLayers { on } => {
+            if sut.phase != 0u8 { fail verify.Refused {} }
+            sut.has_layers = on
+        },
+        InferFallbackAct.SetCanLoad { on } => {
+            if sut.phase != 0u8 { fail verify.Refused {} }
+            sut.can_load = on
+        },
+        InferFallbackAct.Run => {
+            if sut.phase != 0u8 { fail verify.Refused {} }
+            let route: u8 = if bug == 0u8 {
+                route_code(qmd.infer.fallback_route(sut.has_gpu, sut.shape_fits, sut.gpu_ok, sut.has_layers, sut.can_load))
+            } else {
+                buggy_route(bug, sut)
+            }
+            sut.route = route
+            sut.phase = 1u8
+        },
+    }
+}
+
+priv fn observe_sut(sut: InferFallbackSut) -> InferFallbackState {
+    InferFallbackState {
+        phase: sut.phase,
+        has_gpu: sut.has_gpu,
+        shape_fits: sut.shape_fits,
+        gpu_ok: sut.gpu_ok,
+        has_layers: sut.has_layers,
+        can_load: sut.can_load,
+        route: sut.route,
+    }
+}
+
+impl verify.Sut<InferFallbackState, InferFallbackAct> for InferFallbackSut {
+    fn reset(mut sut: Self) {
+        reset_sut(mut sut)
+    }
+
+    fn apply(mut sut: Self, a: InferFallbackAct) fails { verify.Refused } {
+        apply_sut(mut sut, a, 0u8)?
+    }
+
+    fn observe(sut: Self) -> InferFallbackState {
+        observe_sut(sut)
+    }
+}
+
+/// Deliberately broken SUT over the routing facts: `bug` mirrors the model
+/// bug codes.
+pub struct BrokenInferFallbackSut {
+    pub sut: InferFallbackSut,
+    pub bug: u8,
+}
+
+impl verify.Sut<InferFallbackState, InferFallbackAct> for BrokenInferFallbackSut {
+    fn reset(mut sut: Self) {
+        reset_sut(mut sut.sut)
+    }
+
+    fn apply(mut sut: Self, a: InferFallbackAct) fails { verify.Refused } {
+        apply_sut(mut sut.sut, a, sut.bug)?
+    }
+
+    fn observe(sut: Self) -> InferFallbackState {
+        observe_sut(sut.sut)
+    }
+}

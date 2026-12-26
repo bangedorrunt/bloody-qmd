@@ -85,7 +85,7 @@ pub fn load_default_gguf() -> qmd.embed_graph.GemmaModel needs { std.sys.Env, st
 }
 
 /// GGUF-backed embedding engine using the sequential graph.
-pub layer GgufEmbeddingSeq(engine: qmd.embed_graph.GemmaModel): EmbeddingEngine needs { qmd.infer.Infer } {
+pub layer GgufEmbeddingSeq(engine: qmd.embed_graph.GemmaModel): EmbeddingEngine needs { std.sys.Fs, qmd.infer.Infer } {
     fn embed_document(text: str, title: Option<str>) -> Vec<f32> fails { qmd.error.Error } {
         qmd.embed_graph.embed_document(engine, text, title)?
     }
@@ -96,7 +96,7 @@ pub layer GgufEmbeddingSeq(engine: qmd.embed_graph.GemmaModel): EmbeddingEngine 
 }
 
 /// GGUF-backed embedding engine using row-parallel matmuls.
-pub layer GgufEmbedding(engine: qmd.embed_graph.GemmaModel): EmbeddingEngine needs { std.tasks.Tasks, qmd.infer.Infer } {
+pub layer GgufEmbedding(engine: qmd.embed_graph.GemmaModel): EmbeddingEngine needs { std.tasks.Tasks, std.sys.Fs, qmd.infer.Infer } {
     fn embed_document(text: str, title: Option<str>) -> Vec<f32> fails { qmd.error.Error } {
         qmd.embed_graph.embed_document_par(engine, text, title)?
     }

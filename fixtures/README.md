@@ -126,3 +126,31 @@ shift scores slightly). Do not commit the cached models or the F32 copy.
   and top-10 logits at the last prompt position. The tests compare prompt
   tokens, greedy/sampled tokens and text exactly, and top logits within 1.0
   (measured max diff ~0.33).
+
+## `infer/`
+
+Tiny synthetic GGUF models whose shapes and quantization kinds are accepted by
+the Metal inference engine (`src/infer.blood`), generated deterministically by
+`scripts/gen_infer_fixtures.py` (run from the repository root). They mirror
+the tokenizer metadata of the existing tiny fixtures and let the ungated
+`src/infer_tests.blood` regression tests exercise the `InferHost` paths.
+
+- `tiny_gemma_metal.gguf`: 1-layer `gemma-embedding` (embd 64, FFN 64, 1 head,
+  head_dim 64, context 64, Q8_0 matrices, F32 norms, SPM vocab 268). Loads as
+  a Metal mmap model (`infer_model > 0`, `max_tokens = 64`); sequences longer
+  than 64 tokens exercise the CPU reload fallback.
+- `tiny_bert_metal.gguf`: 1-layer `bert` (embd 64, FFN 64, 1 head, head_dim
+  64, context 8192, position table 1300 rows, F32 weights, UGM vocab 105).
+  Loads as a Metal mmap model with `max_tokens = 1224`; 1225-token sequences
+  exercise the CPU fallback past the GPU sequence budget.
+- `tiny_bert_f16_metal.gguf`: the same BERT shape with F16 weight matrices
+  (kind 1), context 64. Metal registration rejects F16, so `load_bert_with`
+  falls back to the full CPU model (`infer_model == 0`, `layers.len() == 1`).
+- `tiny_qwen3_metal.gguf`: 1-layer `qwen3` (embd 512, FFN 2304, 4 query heads
+  / 2 KV heads, head_dim 128, context 4096, vocab 320 with the 268-token
+  tokenizer, Q8_0 token embedding, Q4_K attention/FFN matrices, Q6_K output
+  and `ffn_down`). Output row 0 is huge positive and all other rows are zero,
+  so token 0 (`<|im_end|>`) is the greedy argmax; token rows 1..8 have
+  distinct directions so their logits differ by more than 10%. Requests whose
+  capacity exceeds the 2048-position GPU KV cache exercise the CPU reload
+  fallback, and the Q6_K tensors exercise lazy repacking.

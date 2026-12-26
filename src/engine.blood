@@ -179,7 +179,7 @@ pub layer NoopTransport: qmd.models.engine.Transport {
 }
 
 /// Embedding facade layer: local GGUF (row-parallel), remote HTTP, or no-op.
-pub layer FacadeEmbedding(source: EmbedSource): qmd.embed.EmbeddingEngine needs { qmd.models.engine.Transport, std.tasks.Tasks, qmd.infer.Infer } {
+pub layer FacadeEmbedding(source: EmbedSource): qmd.embed.EmbeddingEngine needs { qmd.models.engine.Transport, std.tasks.Tasks, std.sys.Fs, qmd.infer.Infer } {
     fn embed_document(text: str, title: Option<str>) -> Vec<f32> fails { qmd.error.Error } {
         match source {
             EmbedSource.Local(model) => qmd.embed_graph.embed_document_par(model, text, title)?,
@@ -204,7 +204,7 @@ pub layer FacadeEmbedding(source: EmbedSource): qmd.embed.EmbeddingEngine needs 
 }
 
 /// Rerank facade layer: local GGUF BERT (row-parallel) or no-op.
-pub layer FacadeRerank(source: RerankSource): qmd.rerank.RerankEngine needs { std.tasks.Tasks, qmd.infer.Infer } {
+pub layer FacadeRerank(source: RerankSource): qmd.rerank.RerankEngine needs { std.tasks.Tasks, std.sys.Fs, qmd.infer.Infer } {
     fn rerank(query: str, candidates: Vec<qmd.rerank.RerankCandidate>) -> Vec<qmd.rerank.Scored> fails { qmd.error.Error } {
         match source {
             RerankSource.Local(model) => qmd.rerank.rerank_with_model_par(model, query, candidates)?,

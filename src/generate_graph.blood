@@ -853,7 +853,9 @@ pub fn forward_token_impl(
 
 /// Run the decode loop over pre-tokenized prompt tokens. `n_ctx` is the
 /// context limit (positions); `max_tokens` caps generated tokens. Stops on
-/// EOG or when the context limit is reached.
+/// EOG or when the context limit is reached. Uses the Metal engine when the
+/// capacity fits its KV cache, otherwise falls back to the pure-Blood CPU
+/// graph (reloading the full model when the mmap model has no layers).
 pub fn generate_tokens_impl(
     model: Qwen3Model,
     prompt_tokens: [u64],
@@ -861,7 +863,7 @@ pub fn generate_tokens_impl(
     n_ctx: u64,
     cfg: qmd.sampler.SamplerConfig,
     par: bool,
-) -> GenResult needs { std.tasks.Tasks, qmd.infer.Infer } fails { qmd.error.Error } {
+) -> GenResult needs { std.tasks.Tasks, std.sys.Fs, qmd.infer.Infer } fails { qmd.error.Error } {
     let prompt_len: u64 = prompt_tokens.len()
     if prompt_len == 0u64 {
         fail qmd.error.Error.Model("empty prompt token sequence")
@@ -878,7 +880,9 @@ pub fn generate_tokens_impl(
         return GenResult { tokens: [], text: "", prompt_len, stopped_eog: false, steps: 0u64 }
     }
     let capacity: u64 = std.num.min(ctx_limit, prompt_len + max_tokens)
-    if model.infer_model > 0u64 && capacity <= GPU_KV_CAPACITY {
+    let has_gpu: bool = model.infer_model > 0u64
+    let shape_fits: bool = capacity <= GPU_KV_CAPACITY
+    if has_gpu && shape_fits {
         let logits: Vec<f32> = qmd.embed_graph.zeros_f32(model.cfg.vocab_size)
         let rng: qmd.sampler.Mt19937 = qmd.sampler.mt19937_new(cfg.seed.to_u32())
         let out_tokens: Vec<u64> = []
@@ -955,9 +959,38 @@ pub fn generate_tokens_impl(
         }
         return GenResult { tokens: out_tokens, text, prompt_len, stopped_eog, steps }
     }
-    if model.infer_model > 0u64 {
-        fail qmd.error.Error.Model("context length exceeds GPU KV capacity")
+    let has_layers: bool = model.layers.len() > 0u64
+    let can_load: bool = has_gpu && model.path.len() > 0u64
+    let route: qmd.infer.FallbackRoute = qmd.infer.fallback_route(has_gpu, shape_fits, false, has_layers, can_load)
+    match route {
+        .Gpu => fail qmd.error.Error.Model("infer generation route unavailable"),
+        .Cpu => generate_tokens_cpu(model, prompt_tokens, max_tokens, n_ctx, cfg, par)?,
+        .LoadCpu => {
+            let cpu_res: Result<Qwen3Model, qmd.error.Error> = try { .Ok(load_qwen3_full_with(model.path)?) } catch { e => .Err(e) }
+            match cpu_res {
+                .Ok(cpu) => generate_tokens_cpu(cpu, prompt_tokens, max_tokens, n_ctx, cfg, par)?,
+                .Err(e) => fail qmd.error.Error.Model("generation CPU fallback failed: ${qmd.error.Error.message(e)}"),
+            }
+        },
+        .Error => fail qmd.error.Error.Model("context length exceeds GPU KV capacity and CPU fallback unavailable"),
     }
+}
+
+priv fn generate_tokens_cpu(
+    model: Qwen3Model,
+    prompt_tokens: [u64],
+    max_tokens: u64,
+    n_ctx: u64,
+    cfg: qmd.sampler.SamplerConfig,
+    par: bool,
+) -> GenResult needs { std.tasks.Tasks, qmd.infer.Infer } fails { qmd.error.Error } {
+    let prompt_len: u64 = prompt_tokens.len()
+    let ctx_limit: u64 = if model.cfg.context_length > 0u64 {
+        std.num.min(n_ctx, model.cfg.context_length)
+    } else {
+        n_ctx
+    }
+    let capacity: u64 = std.num.min(ctx_limit, prompt_len + max_tokens)
     let mut_cache: KvCache = kv_cache_new(model.cfg.block_count, model.cfg.n_kv_heads, model.cfg.head_dim, capacity)
     let rope: qmd.embed_graph.RopeTable = qmd.embed_graph.build_rope_table(model.cfg.rope_base, capacity, model.cfg.head_dim)
     let rng: qmd.sampler.Mt19937 = qmd.sampler.mt19937_new(cfg.seed.to_u32())
@@ -1011,7 +1044,7 @@ pub fn generate_text_impl(
     max_tokens: u64,
     cfg: qmd.sampler.SamplerConfig,
     par: bool,
-) -> GenResult needs { std.tasks.Tasks, qmd.infer.Infer } fails { qmd.error.Error } {
+) -> GenResult needs { std.tasks.Tasks, std.sys.Fs, qmd.infer.Infer } fails { qmd.error.Error } {
     let tokens: Vec<u64> = qmd.tokenizer.tokenize(model.vocab, prompt, qmd.tokenizer.TokenizeOptions.default())
     if tokens.len() == 0u64 {
         fail qmd.error.Error.Model("empty prompt token sequence")
@@ -1025,7 +1058,7 @@ pub fn generate_text(
     prompt: str,
     max_tokens: u64,
     cfg: qmd.sampler.SamplerConfig,
-) -> GenResult needs { qmd.infer.Infer } fails { qmd.error.Error } {
+) -> GenResult needs { std.sys.Fs, qmd.infer.Infer } fails { qmd.error.Error } {
     provide { std.tasks.Tasks.Deterministic } {
         generate_text_impl(model, prompt, max_tokens, cfg, false)?
     }
@@ -1037,11 +1070,11 @@ pub fn generate_text_par(
     prompt: str,
     max_tokens: u64,
     cfg: qmd.sampler.SamplerConfig,
-) -> GenResult needs { std.tasks.Tasks, qmd.infer.Infer } fails { qmd.error.Error } {
+) -> GenResult needs { std.tasks.Tasks, std.sys.Fs, qmd.infer.Infer } fails { qmd.error.Error } {
     generate_text_impl(model, prompt, max_tokens, cfg, true)?
 }
 
 /// Greedy sequential generation (argmax, no RNG draws).
-pub fn generate_greedy(model: Qwen3Model, prompt: str, max_tokens: u64) -> GenResult needs { qmd.infer.Infer } fails { qmd.error.Error } {
+pub fn generate_greedy(model: Qwen3Model, prompt: str, max_tokens: u64) -> GenResult needs { std.sys.Fs, qmd.infer.Infer } fails { qmd.error.Error } {
     generate_text(model, prompt, max_tokens, qmd.sampler.SamplerConfig.greedy())?
 }

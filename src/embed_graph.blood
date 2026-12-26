@@ -441,7 +441,7 @@ pub fn resolve_max_tokens(model_limit: u64, hardware_limit: u64, override: Optio
                 std.Malformed { .. } => .None,
             }
             match parsed {
-                .Some(v) => v,
+                .Some(v) => if v > 0u64 && model_limit > 0u64 { std.num.min(v, model_limit) } else { v },
                 .None => default_max_tokens(model_limit, hardware_limit),
             }
         },
@@ -823,20 +823,43 @@ pub fn apply_dense_head(model: GemmaModel, pooled: [f32]) -> Vec<f32> fails { qm
 }
 
 /// Run the EmbeddingGemma graph over token IDs. `par` selects row-parallel
-/// matmuls (requires `std.tasks.Tasks`).
-pub fn embed_tokens_impl(model: GemmaModel, tokens: [u64], par: bool, two_pass: bool) -> Vec<f32> needs { std.tasks.Tasks, qmd.infer.Infer } fails { qmd.error.Error } {
+/// matmuls (requires `std.tasks.Tasks`). Uses the Metal engine when the shape
+/// fits, otherwise falls back to the pure-Blood CPU graph (reloading the full
+/// model from disk when the mmap model carries no CPU layers).
+pub fn embed_tokens_impl(model: GemmaModel, tokens: [u64], par: bool, two_pass: bool) -> Vec<f32> needs { std.tasks.Tasks, std.sys.Fs, qmd.infer.Infer } fails { qmd.error.Error } {
     let seq_len: u64 = tokens.len()
     if seq_len == 0u64 {
         fail qmd.error.Error.Model("empty token sequence")
     }
-    if model.infer_model > 0u64 && seq_len <= model.max_tokens {
-        let out_dim: u64 = if model.dense_2 is .Some(_) { model.cfg.dense_3_out } else { model.cfg.embd }
-        let out_v: Vec<f32> = zeros_f32(out_dim)
+    let has_gpu: bool = model.infer_model > 0u64
+    let shape_fits: bool = seq_len <= model.max_tokens
+    let out_dim: u64 = if model.dense_2 is .Some(_) { model.cfg.dense_3_out } else { model.cfg.embd }
+    let out_v: Vec<f32> = zeros_f32(out_dim)
+    let gpu_ok: bool = if has_gpu && shape_fits {
         let od: [f32] = out_v.slice_mut(0u64, out_dim)
-        if qmd.infer.Infer.gemma_forward(model.infer_model, tokens, mut od) {
-            return out_v
-        }
+        qmd.infer.Infer.gemma_forward(model.infer_model, tokens, mut od)
+    } else {
+        false
     }
+    let has_layers: bool = model.layers.len() > 0u64
+    let can_load: bool = has_gpu && model.path.len() > 0u64
+    let route: qmd.infer.FallbackRoute = qmd.infer.fallback_route(has_gpu, shape_fits, gpu_ok, has_layers, can_load)
+    match route {
+        .Gpu => out_v,
+        .Cpu => embed_tokens_cpu(model, tokens, par, two_pass)?,
+        .LoadCpu => {
+            let cpu_res: Result<GemmaModel, qmd.error.Error> = try { .Ok(load_gemma_full_with(model.path)?) } catch { e => .Err(e) }
+            match cpu_res {
+                .Ok(cpu) => embed_tokens_cpu(cpu, tokens, par, two_pass)?,
+                .Err(e) => fail qmd.error.Error.Model("embedding CPU fallback failed: ${qmd.error.Error.message(e)}"),
+            }
+        },
+        .Error => fail qmd.error.Error.Model("embedding sequence exceeds model token limit and CPU fallback unavailable"),
+    }
+}
+
+priv fn embed_tokens_cpu(model: GemmaModel, tokens: [u64], par: bool, two_pass: bool) -> Vec<f32> needs { std.tasks.Tasks } fails { qmd.error.Error } {
+    let seq_len: u64 = tokens.len()
     let embd: u64 = model.cfg.embd
     let ffn: u64 = model.cfg.ffn
     let n_heads: u64 = model.cfg.n_heads
@@ -1146,30 +1169,30 @@ pub fn embed_tokens_impl(model: GemmaModel, tokens: [u64], par: bool, two_pass: 
 }
 
 /// Run the graph sequentially (no task pool).
-pub fn embed_tokens(model: GemmaModel, tokens: [u64]) -> Vec<f32> needs { qmd.infer.Infer } fails { qmd.error.Error } {
+pub fn embed_tokens(model: GemmaModel, tokens: [u64]) -> Vec<f32> needs { std.sys.Fs, qmd.infer.Infer } fails { qmd.error.Error } {
     provide { std.tasks.Tasks.Deterministic } {
         embed_tokens_impl(model, tokens, false, true)?
     }
 }
 
 /// Run the graph with row-parallel matmuls.
-pub fn embed_tokens_par(model: GemmaModel, tokens: [u64]) -> Vec<f32> needs { std.tasks.Tasks, qmd.infer.Infer } fails { qmd.error.Error } {
+pub fn embed_tokens_par(model: GemmaModel, tokens: [u64]) -> Vec<f32> needs { std.tasks.Tasks, std.sys.Fs, qmd.infer.Infer } fails { qmd.error.Error } {
     embed_tokens_impl(model, tokens, true, true)?
 }
 
 /// Embed pre-formatted text with an explicit token limit.
-pub fn embed_formatted_with_max(model: GemmaModel, text: str, max_tokens: u64) -> Vec<f32> needs { qmd.infer.Infer } fails { qmd.error.Error } {
+pub fn embed_formatted_with_max(model: GemmaModel, text: str, max_tokens: u64) -> Vec<f32> needs { std.sys.Fs, qmd.infer.Infer } fails { qmd.error.Error } {
     let tokens: Vec<u64> = tokenize_for_embed(model, text, max_tokens)?
     embed_tokens(model, tokens)?
 }
 
 /// Embed pre-formatted text using the model's token limit.
-pub fn embed_formatted(model: GemmaModel, text: str) -> Vec<f32> needs { qmd.infer.Infer } fails { qmd.error.Error } {
+pub fn embed_formatted(model: GemmaModel, text: str) -> Vec<f32> needs { std.sys.Fs, qmd.infer.Infer } fails { qmd.error.Error } {
     embed_formatted_with_max(model, text, model.max_tokens)?
 }
 
 /// Embed pre-formatted text with row-parallel matmuls.
-pub fn embed_formatted_par(model: GemmaModel, text: str) -> Vec<f32> needs { std.tasks.Tasks, qmd.infer.Infer } fails { qmd.error.Error } {
+pub fn embed_formatted_par(model: GemmaModel, text: str) -> Vec<f32> needs { std.tasks.Tasks, std.sys.Fs, qmd.infer.Infer } fails { qmd.error.Error } {
     let tokens: Vec<u64> = tokenize_for_embed(model, text, model.max_tokens)?
     embed_tokens_par(model, tokens)?
 }
@@ -1177,7 +1200,7 @@ pub fn embed_formatted_par(model: GemmaModel, text: str) -> Vec<f32> needs { std
 /// Embed a document with the qmd document prefix (single-pass Q8_0
 /// activations: document vectors only need cosine parity, not query-score
 /// parity, so the cheaper kernel is used).
-pub fn embed_document(model: GemmaModel, text: str, title: Option<str>) -> Vec<f32> needs { qmd.infer.Infer } fails { qmd.error.Error } {
+pub fn embed_document(model: GemmaModel, text: str, title: Option<str>) -> Vec<f32> needs { std.sys.Fs, qmd.infer.Infer } fails { qmd.error.Error } {
     let formatted: str = qmd.embed.fmt_document(text, title)
     let tokens: Vec<u64> = tokenize_for_embed(model, formatted, model.max_tokens)?
     provide { std.tasks.Tasks.Deterministic } {
@@ -1186,21 +1209,21 @@ pub fn embed_document(model: GemmaModel, text: str, title: Option<str>) -> Vec<f
 }
 
 /// Embed a query with the qmd query prefix.
-pub fn embed_query(model: GemmaModel, query: str) -> Vec<f32> needs { qmd.infer.Infer } fails { qmd.error.Error } {
+pub fn embed_query(model: GemmaModel, query: str) -> Vec<f32> needs { std.sys.Fs, qmd.infer.Infer } fails { qmd.error.Error } {
     let formatted: str = qmd.embed.fmt_query(query)
     embed_formatted(model, formatted)?
 }
 
 /// Embed a document with row-parallel matmuls (single-pass Q8_0
 /// activations; see `embed_document`).
-pub fn embed_document_par(model: GemmaModel, text: str, title: Option<str>) -> Vec<f32> needs { std.tasks.Tasks, qmd.infer.Infer } fails { qmd.error.Error } {
+pub fn embed_document_par(model: GemmaModel, text: str, title: Option<str>) -> Vec<f32> needs { std.tasks.Tasks, std.sys.Fs, qmd.infer.Infer } fails { qmd.error.Error } {
     let formatted: str = qmd.embed.fmt_document(text, title)
     let tokens: Vec<u64> = tokenize_for_embed(model, formatted, model.max_tokens)?
     embed_tokens_impl(model, tokens, true, false)?
 }
 
 /// Embed a query with row-parallel matmuls.
-pub fn embed_query_par(model: GemmaModel, query: str) -> Vec<f32> needs { std.tasks.Tasks, qmd.infer.Infer } fails { qmd.error.Error } {
+pub fn embed_query_par(model: GemmaModel, query: str) -> Vec<f32> needs { std.tasks.Tasks, std.sys.Fs, qmd.infer.Infer } fails { qmd.error.Error } {
     let formatted: str = qmd.embed.fmt_query(query)
     embed_formatted_par(model, formatted)?
 }

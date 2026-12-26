@@ -1,0 +1,157 @@
+namespace qmd.verify.infer_fallback_model
+
+test "infer fallback model: exhaustive exploration and conformance over real fallback_route" {
+    let model = InferFallbackModel { bug: 0 }
+    let sp = verify.spec<InferFallbackModel, InferFallbackState, InferFallbackAct>(model)
+    let found = sp.try_explore(.{ name: "infer_fallback_model", deadlock: false })
+    if found.verdict is verify.Proof.Proved { stats: verify.ProofStats.Graph { states, edges, .. } } {
+        assert states > 0u64 && edges > 0u64
+    } else {
+        assert false
+    }
+    let sut = new_sut()
+    let proof = sp.try_conform(found.space, mut sut, .{ name: "infer_fallback_model" })
+    if proof is verify.Proof.Proved { .. } {
+        assert true
+    } else {
+        assert false
+    }
+}
+
+test "infer fallback model: planted gpu-without-shape bug is caught" {
+    let mutant = verify.spec<InferFallbackModel, InferFallbackState, InferFallbackAct>(InferFallbackModel { bug: 1 })
+    let proof = mutant.try_explore(.{ name: "infer_fallback_mutant_gpu_shape" }).verdict
+    let verdict = verify.breaks("gpu-without-shape", proof, op: .Some("gpu-only-when-ready"), kind: .Some(verify.FailureKind.Custom("gpu-not-ready")))
+    verdict.assert_caught()
+}
+
+test "infer fallback model: planted error-when-shape-misses bug is caught" {
+    let mutant = verify.spec<InferFallbackModel, InferFallbackState, InferFallbackAct>(InferFallbackModel { bug: 2 })
+    let proof = mutant.try_explore(.{ name: "infer_fallback_mutant_shape_error" }).verdict
+    let verdict = verify.breaks("error-when-shape-misses", proof, op: .Some("error-only-when-stuck"), kind: .Some(verify.FailureKind.Custom("spurious-error")))
+    verdict.assert_caught()
+}
+
+test "infer fallback model: planted cpu-without-layers bug is caught" {
+    let mutant = verify.spec<InferFallbackModel, InferFallbackState, InferFallbackAct>(InferFallbackModel { bug: 3 })
+    let proof = mutant.try_explore(.{ name: "infer_fallback_mutant_cpu_empty" }).verdict
+    let verdict = verify.breaks("cpu-without-layers", proof, op: .Some("cpu-when-layers"), kind: .Some(verify.FailureKind.Custom("cpu-without-layers")))
+    verdict.assert_caught()
+}
+
+test "infer fallback model: planted reload-with-layers bug is caught" {
+    let mutant = verify.spec<InferFallbackModel, InferFallbackState, InferFallbackAct>(InferFallbackModel { bug: 4 })
+    let proof = mutant.try_explore(.{ name: "infer_fallback_mutant_reload_layers" }).verdict
+    let verdict = verify.breaks("reload-with-layers", proof, op: .Some("load-when-needed"), kind: .Some(verify.FailureKind.Custom("bad-reload")))
+    verdict.assert_caught()
+}
+
+test "infer fallback model: planted error-when-loadable bug is caught" {
+    let mutant = verify.spec<InferFallbackModel, InferFallbackState, InferFallbackAct>(InferFallbackModel { bug: 5 })
+    let proof = mutant.try_explore(.{ name: "infer_fallback_mutant_error_load" }).verdict
+    let verdict = verify.breaks("error-when-loadable", proof, op: .Some("error-only-when-stuck"), kind: .Some(verify.FailureKind.Custom("spurious-error")))
+    verdict.assert_caught()
+}
+
+test "infer fallback model: planted gpu-without-registration bug is caught" {
+    let mutant = verify.spec<InferFallbackModel, InferFallbackState, InferFallbackAct>(InferFallbackModel { bug: 6 })
+    let proof = mutant.try_explore(.{ name: "infer_fallback_mutant_gpu_none" }).verdict
+    let verdict = verify.breaks("gpu-without-registration", proof, op: .Some("gpu-only-when-ready"), kind: .Some(verify.FailureKind.Custom("gpu-not-ready")))
+    verdict.assert_caught()
+}
+
+test "infer fallback model: planted error-with-layers bug is caught" {
+    let mutant = verify.spec<InferFallbackModel, InferFallbackState, InferFallbackAct>(InferFallbackModel { bug: 7 })
+    let proof = mutant.try_explore(.{ name: "infer_fallback_mutant_error_layers" }).verdict
+    let verdict = verify.breaks("error-with-layers", proof, op: .Some("error-only-when-stuck"), kind: .Some(verify.FailureKind.Custom("spurious-error")))
+    verdict.assert_caught()
+}
+
+test "infer fallback model: planted reload-without-path bug is caught" {
+    let mutant = verify.spec<InferFallbackModel, InferFallbackState, InferFallbackAct>(InferFallbackModel { bug: 8 })
+    let proof = mutant.try_explore(.{ name: "infer_fallback_mutant_reload_none" }).verdict
+    let verdict = verify.breaks("reload-without-path", proof, op: .Some("load-when-needed"), kind: .Some(verify.FailureKind.Custom("bad-reload")))
+    verdict.assert_caught()
+}
+
+test "infer fallback model: honest proof survives the mutation gate" {
+    let honest = verify.spec<InferFallbackModel, InferFallbackState, InferFallbackAct>(InferFallbackModel { bug: 0 })
+    let proof = honest.try_explore(.{ name: "infer_fallback_honest" }).verdict
+    let verdict = verify.breaks("honest", proof, .{})
+    match verdict {
+        .Survived { .. } => assert true,
+        _ => assert false,
+    }
+}
+
+test "infer fallback model: conformance catches a broken SUT that ignores shape_fits" {
+    let sp = verify.spec<InferFallbackModel, InferFallbackState, InferFallbackAct>(InferFallbackModel { bug: 0 })
+    let found = sp.try_explore(.{ name: "infer_fallback_sut_gpu_shape" })
+    let broken = BrokenInferFallbackSut { sut: new_sut(), bug: 1 }
+    let proof = sp.try_conform(found.space, mut broken, .{ name: "infer_fallback_sut_gpu_shape" })
+    let verdict = verify.breaks("sut-gpu-shape", proof, op: .Some("run"), kind: .Some(verify.FailureKind.ConformDrift))
+    verdict.assert_caught()
+}
+
+test "infer fallback model: conformance catches a broken SUT that errors when shape misses" {
+    let sp = verify.spec<InferFallbackModel, InferFallbackState, InferFallbackAct>(InferFallbackModel { bug: 0 })
+    let found = sp.try_explore(.{ name: "infer_fallback_sut_shape_error" })
+    let broken = BrokenInferFallbackSut { sut: new_sut(), bug: 2 }
+    let proof = sp.try_conform(found.space, mut broken, .{ name: "infer_fallback_sut_shape_error" })
+    let verdict = verify.breaks("sut-shape-error", proof, op: .Some("run"), kind: .Some(verify.FailureKind.ConformDrift))
+    verdict.assert_caught()
+}
+
+test "infer fallback model: conformance catches a broken SUT that uses empty CPU layers" {
+    let sp = verify.spec<InferFallbackModel, InferFallbackState, InferFallbackAct>(InferFallbackModel { bug: 0 })
+    let found = sp.try_explore(.{ name: "infer_fallback_sut_cpu_empty" })
+    let broken = BrokenInferFallbackSut { sut: new_sut(), bug: 3 }
+    let proof = sp.try_conform(found.space, mut broken, .{ name: "infer_fallback_sut_cpu_empty" })
+    let verdict = verify.breaks("sut-cpu-empty", proof, op: .Some("run"), kind: .Some(verify.FailureKind.ConformDrift))
+    verdict.assert_caught()
+}
+
+test "infer fallback model: conformance catches a broken SUT that reloads with layers" {
+    let sp = verify.spec<InferFallbackModel, InferFallbackState, InferFallbackAct>(InferFallbackModel { bug: 0 })
+    let found = sp.try_explore(.{ name: "infer_fallback_sut_reload_layers" })
+    let broken = BrokenInferFallbackSut { sut: new_sut(), bug: 4 }
+    let proof = sp.try_conform(found.space, mut broken, .{ name: "infer_fallback_sut_reload_layers" })
+    let verdict = verify.breaks("sut-reload-layers", proof, op: .Some("run"), kind: .Some(verify.FailureKind.ConformDrift))
+    verdict.assert_caught()
+}
+
+test "infer fallback model: conformance catches a broken SUT that errors when loadable" {
+    let sp = verify.spec<InferFallbackModel, InferFallbackState, InferFallbackAct>(InferFallbackModel { bug: 0 })
+    let found = sp.try_explore(.{ name: "infer_fallback_sut_error_load" })
+    let broken = BrokenInferFallbackSut { sut: new_sut(), bug: 5 }
+    let proof = sp.try_conform(found.space, mut broken, .{ name: "infer_fallback_sut_error_load" })
+    let verdict = verify.breaks("sut-error-load", proof, op: .Some("run"), kind: .Some(verify.FailureKind.ConformDrift))
+    verdict.assert_caught()
+}
+
+test "infer fallback model: conformance catches a broken SUT that uses GPU without registration" {
+    let sp = verify.spec<InferFallbackModel, InferFallbackState, InferFallbackAct>(InferFallbackModel { bug: 0 })
+    let found = sp.try_explore(.{ name: "infer_fallback_sut_gpu_none" })
+    let broken = BrokenInferFallbackSut { sut: new_sut(), bug: 6 }
+    let proof = sp.try_conform(found.space, mut broken, .{ name: "infer_fallback_sut_gpu_none" })
+    let verdict = verify.breaks("sut-gpu-none", proof, op: .Some("run"), kind: .Some(verify.FailureKind.ConformDrift))
+    verdict.assert_caught()
+}
+
+test "infer fallback model: conformance catches a broken SUT that errors with layers" {
+    let sp = verify.spec<InferFallbackModel, InferFallbackState, InferFallbackAct>(InferFallbackModel { bug: 0 })
+    let found = sp.try_explore(.{ name: "infer_fallback_sut_error_layers" })
+    let broken = BrokenInferFallbackSut { sut: new_sut(), bug: 7 }
+    let proof = sp.try_conform(found.space, mut broken, .{ name: "infer_fallback_sut_error_layers" })
+    let verdict = verify.breaks("sut-error-layers", proof, op: .Some("run"), kind: .Some(verify.FailureKind.ConformDrift))
+    verdict.assert_caught()
+}
+
+test "infer fallback model: conformance catches a broken SUT that reloads without a path" {
+    let sp = verify.spec<InferFallbackModel, InferFallbackState, InferFallbackAct>(InferFallbackModel { bug: 0 })
+    let found = sp.try_explore(.{ name: "infer_fallback_sut_reload_none" })
+    let broken = BrokenInferFallbackSut { sut: new_sut(), bug: 8 }
+    let proof = sp.try_conform(found.space, mut broken, .{ name: "infer_fallback_sut_reload_none" })
+    let verdict = verify.breaks("sut-reload-none", proof, op: .Some("run"), kind: .Some(verify.FailureKind.ConformDrift))
+    verdict.assert_caught()
+}

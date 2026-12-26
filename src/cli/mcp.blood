@@ -4,9 +4,9 @@ namespace qmd.cli.mcp
 // Tool names, descriptions, input schemas, and payloads match the Rust qmd
 // v1.3.0 MCP server; the protocol envelope is provided by blood-mcp.
 
-pub const VERSION: str = "1.4.0"
+pub const VERSION: str = "1.4.1"
 
-pub const HEALTH_JSON: str = "{\"service\":\"qmd-mcp\",\"status\":\"ok\",\"version\":\"1.4.0\"}"
+pub const HEALTH_JSON: str = "{\"service\":\"qmd-mcp\",\"status\":\"ok\",\"version\":\"1.4.1\"}"
 
 const STDIO_SEARCH_SCHEMA: str = "{\"properties\":{\"collection\":{\"description\":\"Collection name to search in\",\"type\":\"string\"},\"limit\":{\"default\":10,\"description\":\"Maximum results to return\",\"type\":\"number\"},\"query\":{\"description\":\"Search query text\",\"type\":\"string\"}},\"required\":[\"query\"],\"type\":\"object\"}"
 const STDIO_GET_SCHEMA: str = "{\"properties\":{\"docid\":{\"description\":\"Document ID or path to retrieve\",\"type\":\"string\"},\"full\":{\"default\":false,\"description\":\"Return full content or preview\",\"type\":\"boolean\"}},\"required\":[\"docid\"],\"type\":\"object\"}"
@@ -405,7 +405,7 @@ pub shareable service McpEmbed {
     fn embed_query(query: str) -> Vec<f32> fails { qmd.error.Error };
 }
 
-pub layer LocalMcpEmbed(model: qmd.embed_graph.GemmaModel): McpEmbed needs { qmd.infer.Infer } {
+pub layer LocalMcpEmbed(model: qmd.embed_graph.GemmaModel): McpEmbed needs { std.sys.Fs, qmd.infer.Infer } {
     fn embed_query(query: str) -> Vec<f32> fails { qmd.error.Error } {
         qmd.embed_graph.embed_query(model, query)?
     }

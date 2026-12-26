@@ -31,7 +31,7 @@ the built-in `pkg/walk` package), CSV output via `pkg/csv`, the
 ingest deactivation cliff guard warning, missing-embedding model errors for
 HTTP `qmd_query`/`qmd_vsearch`, FTS5 query errors for empty/punctuation/raw MCP searches, and
 two `pkg/verify` models (CLI parsing/help dispatch and MCP dispatch/health
-routing). The offline gates (`blood check`, `blood test` — 493 tests, plus the
+routing). The offline gates (`blood check`, `blood test` — 521 tests, plus the
 23 `metal` package tests via `cd metal && blood test`, `blood lint`, `blood
 build`) are green; the gated real-model parity tests pass. The GGUF models run on the Apple Metal GPU
 through the `blood-metal` `metal` package. The engine is the zero-copy mmap
@@ -75,11 +75,11 @@ behavior.
 export PATH="$HOME/.blood/bin:$PATH"
 
 blood check          # type/ownership/effect check
-blood test           # 493 tests (unit, property, fixture, model conformance, mutation, CLI/MCP, GPU)
+blood test           # 521 tests (unit, property, fixture, model conformance, mutation, CLI/MCP, GPU)
 (cd metal && blood test)  # 23 metal package tests (separate workspace)
 blood lint src cli/src   # exit 0 (advice only)
 blood build          # builds ./qmd
-./qmd --version      # qmd 1.4.0
+./qmd --version      # qmd 1.4.1
 blood bench          # -O3 microbenchmarks (dot, matvec, quant matvec, batch matmul)
 blood test --release src/bench_par_tests.blood   # threading benchmark/correctness
 QMD_BENCH=1 blood test --release src/bench_embed_tests.blood   # 512-token embedding benchmark
@@ -172,11 +172,12 @@ do not invent new behavior.
 | `src/rerank_graph_tests.blood` | BERT graph component tests, tiny-model fixture parity, gated real-model parity vs HF (subset by default, full with `QMD_PARITY_FULL=1`), loader/env tests, and GGUF rerank service tests. |
 | `src/bench_rerank_tests.blood` | Gated (`QMD_BENCH=1`) 20-candidate rerank latency benchmark (sequential vs row-parallel). |
 | `src/generate_graph_tests.blood` | Qwen3 graph component tests (KV cache, causal attention, per-head RMSNorm, RoPE, context limit, EOG stop), tiny-model fixture parity, gated real-model parity vs Rust llama.cpp (`QMD_PARITY_REAL=1` subset, `QMD_PARITY_FULL=1` full corpus), loader/env tests, and GGUF generation service tests. |
-| `src/bench_generate_tests.blood` | Gated (`QMD_BENCH=1`) 300-token end-to-end generation and decode latency benchmark. |
+| `src/bench_generate_tests.blood` | Gated (`QMD_BENCH=1`) 300-token sequential vs row-parallel timing, end-to-end generation, and decode latency benchmark. |
 | `src/bench_load_tests.blood` | Gated (`QMD_BENCH=1`) model load timing for the embed, rerank, and generate GGUF models. |
 | `src/bench_run.blood` | Benchmark runner helper used by the gated bench tests. |
-| `src/infer.blood` | Zero-copy mmap inference engine (`Infer` service): `Infer.Metal` (51 MSL pipelines, lazy Q6_K repack, fused QKV/gate-up/SwiGLU GEMVs, fused QK-norm+RoPE+KV-write decode attention) and `Infer.Cpu` stub; `InferHost` bundle; Qwen3, Gemma-embedding, and BERT graphs. |
-| `src/infer_msl.blood` | Metal Shading Language source for the mmap engine (51 kernels): quantized GEMV/GEMM (Q4_K/Q6_K/Q8_0, f32 MMA), fused decode kernels, tiled multi-row BERT attention, and Gemma bidirectional attention. |
+| `src/infer.blood` | Zero-copy mmap inference engine (`Infer` service): `Infer.Metal` (47 MSL pipelines, lazy Q6_K repack, fused QKV/gate-up/SwiGLU GEMVs, fused QK-norm+RoPE+KV-write decode attention) and `Infer.Cpu` stub; `InferHost` bundle; Qwen3, Gemma-embedding, and BERT graphs. |
+| `src/infer_msl.blood` | Metal Shading Language source for the mmap engine (47 kernels): quantized GEMV/GEMM (Q4_K/Q6_K/Q8_0, f32 MMA), fused decode kernels, tiled multi-row BERT attention, and Gemma bidirectional attention. |
+| `src/infer_tests.blood` | Metal inference regression tests over tiny Metal-compatible fixtures: F16 registration rejection and CPU fallback, Gemma/BERT/Qwen3 GPU paths, CPU fallback past `max_tokens` / KV capacity / GPU failure, top-k buffer clamp, `repack_q6k_rows` >128 blocks, concurrent decode reads, `fallback_route` truth table, and max-token clamping. |
 | `metal/` | `metal` package (blood-metal, pinned Git dependency `a72b44b` path `metal`): typed Apple Metal compute wrappers (`metal.blood`, `compute.blood`, `sys.blood`) and the Objective-C shim (`shim/metal_shim.{h,m}`); the only FFI exception (`allow_ffi: true`). Adds `Device.map_file` for zero-copy GGUF mmap buffers. Its own workspace (`metal/workspace.blood`) runs the 23 metal tests via `cd metal && blood test`. |
 | `src/cli/mcp_compat.blood` | Rust-compatible MCP mode (`QMD_MCP_MODE=rust`): stateless JSON stdio/HTTP servers matching Rust qmd's wire behavior (no session id, GET/DELETE 405, `/health`, exact payloads). |
 | `src/cli/mcp_compat_tests.blood` | Tests for the Rust-compatible MCP mode (stdio byte-exact responses, HTTP statuses/headers/bodies, chunked/keep-alive, tools). |
@@ -289,12 +290,25 @@ mutants (wrong stdio/HTTP tool classes, HTTP-only tools exposed on stdio,
 alias misrouted, health method misrouted) are caught, five broken SUTs prove
 conformance drift is caught, and the honest proof survives.
 
+`src/verify/infer_fallback_model.blood` models the graph fallback router
+(`qmd.infer.fallback_route`): configure `has_gpu`, `shape_fits`, `gpu_ok`,
+`has_layers`, and `can_load`, then `Run` to pick `Gpu`, `Cpu`, `LoadCpu`, or
+`Error`. Invariants require `Gpu` exactly when the GPU path is registered, the
+shape fits, and the GPU forward succeeded; existing CPU layers win over a
+reload; a reload needs a model path; and `Error` is only for the stuck case.
+`InferFallbackSut` conforms the model to the real `fallback_route`; eight
+planted-bug mutants (GPU without shape/registration, error when shape misses,
+empty CPU layers, reload with layers, error when loadable, error with layers,
+reload without a path) are caught, eight broken SUTs prove conformance drift
+is caught, and the honest proof survives.
+
 `src/verify/chunk_model_tests.blood` contains 11 model tests,
 `src/verify/store_model_tests.blood` contains 15,
 `src/verify/search_model_tests.blood` contains 14,
 `src/verify/generate_model_tests.blood` contains 18,
-`src/verify/cli_model_tests.blood` contains 15, and
-`src/verify/mcp_model_tests.blood` contains 21. Input-shaped logic (parsers,
+`src/verify/cli_model_tests.blood` contains 15,
+`src/verify/mcp_model_tests.blood` contains 21, and
+`src/verify/infer_fallback_model_tests.blood` contains 18. Input-shaped logic (parsers,
 heuristics, formatting, tokenizers) uses property tests and fixtures in the
 sibling test files. `src/store_tests.blood` includes a BM25 fixture whose scores
 are checked against SQLite FTS5's `bm25()` reference values.
@@ -708,7 +722,7 @@ runs, then fixed the real behavior gaps it found:
   - blood-mcp implements MCP 2025-11-25 (and 2026-07-28) while Rust qmd
     answers 2024-11-05; `initialize` requires a `protocolVersion` param,
     capabilities include `logging` and `tools.listChanged:false`, and
-    `serverInfo` name matches (`qmd`; the fork reports version `1.4.0`, Rust
+    `serverInfo` name matches (`qmd`; the fork reports version `1.4.1`, Rust
     `1.3.0`).
   - Stdio notifications (no `id`) get no response; `notifications/initialized`
     with an `id` is an unknown method (`-32601 method not found`). Rust
@@ -1025,6 +1039,9 @@ Metal kernels:
   (`attention_decode_g2_rope`) with 8-split combine (`attention_combine8`);
   specialized `attention_bert_r4` (head_dim 64, 4 rows per warp) and
   vectorized `attention_bidir_g3` for Gemma.
+- **General-shape fallbacks**: `attention_bidir`, `attention_bert`,
+  `gemv_q6k_4`, and `gemv_q6k_norm_4` remain for shapes the specialized
+  kernels do not cover; the cached models take the specialized paths.
 - **Sampler**: the top-k scan is parallelized across the task pool
   (`sample_token_par`); on the decode path `topk_max`/`topk_collect` return
   the logits within 12.0 of the max for the CPU sampler.
@@ -1047,6 +1064,13 @@ threads), suite v26 interleaved medians were:
 | CLI `embed` (200 docs) | 4172.55 ms | 3707.79 ms | 0.89x | Blood |
 | CLI `vsearch` (200 docs) | 225.65 ms | 114.01 ms | 0.51x | Blood |
 | CLI `query` (cached expansion) | 1039.41 ms | 788.53 ms | 0.76x | Blood |
+
+The Rust column is from suite v26 (Rust qmd v1.3.0 binary, since removed), so
+it cannot be re-measured. A fresh 15-sample interleaved run of Blood 1.4.0 vs
+Blood 1.3.0 measured startup 1.01x, `status` 1.00x, `get` 1.02x, `ls` 1.00x,
+`search` 1.02x, `add` 0.98x, `update` 1.01x, `index` 0.99x, `embed` 0.86x,
+`vsearch` 0.54x, and `query` 0.77x (new/old); the three CLI rows where Rust
+was ahead are within 0–2% noise, not a 1.4.0 regression.
 
 Blood engine medians (current load): embed 512-token doc 23.41 ms, short
 query 3.52 ms, rerank 20 candidates 96.04 ms, generate 300 tokens 1392.4 ms

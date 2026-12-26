@@ -1,6 +1,6 @@
 namespace qmd.bench_generate_tests
 
-test "bench_generate: 300 tokens end-to-end and decode" {
+test "bench_generate: 300 tokens sequential vs row-parallel and decode" {
     provide { qmd.infer.InferHost, std.sys.SystemFs, std.sys.SystemEnv, std.tasks.PoolTasks } {
         let gate: Option<str> = std.sys.Env.var("QMD_BENCH")
         if gate != .Some("1") {
@@ -19,7 +19,53 @@ test "bench_generate: 300 tokens end-to-end and decode" {
         let toks: Vec<u64> = qmd.tokenizer.tokenize(model.vocab, prompt, qmd.tokenizer.TokenizeOptions.default())
         let n_prompt: u64 = toks.len()
         let n_gen: u64 = 300u64
+        let capacity: u64 = n_prompt + n_gen
+        let rope: qmd.embed_graph.RopeTable = qmd.embed_graph.build_rope_table(model.cfg.rope_base, capacity, model.cfg.head_dim)
         let logits: Vec<f32> = qmd.embed_graph.zeros_f32(model.cfg.vocab_size)
+        let hidden: Vec<f32> = qmd.embed_graph.zeros_f32(model.cfg.embd)
+
+        let cache_seq: qmd.generate_graph.KvCache = qmd.generate_graph.kv_cache_new(
+            model.cfg.block_count,
+            model.cfg.n_kv_heads,
+            model.cfg.head_dim,
+            capacity,
+        )
+        let t0: u64 = std.perf.now_ns()
+        {
+            let hd: [f32] = hidden.slice_mut(0u64, model.cfg.embd)
+            assert qmd.generate_graph.forward_prefill_impl(model, toks, 0u64, mut hd)
+        }
+        let tok_fixed: u64 = toks[n_prompt - 1u64]
+        for step in 0..n_gen {
+            let ld: [f32] = logits.slice_mut(0u64, model.cfg.vocab_size)
+            assert qmd.generate_graph.forward_token_impl(model, mut cache_seq, tok_fixed, n_prompt + step, rope, false, mut ld)
+        }
+        let t1: u64 = std.perf.now_ns()
+        let seq_logits: Vec<f32> = logits.clone()
+
+        let cache_par: qmd.generate_graph.KvCache = qmd.generate_graph.kv_cache_new(
+            model.cfg.block_count,
+            model.cfg.n_kv_heads,
+            model.cfg.head_dim,
+            capacity,
+        )
+        let t2: u64 = std.perf.now_ns()
+        {
+            let hd: [f32] = hidden.slice_mut(0u64, model.cfg.embd)
+            assert qmd.generate_graph.forward_prefill_impl(model, toks, 0u64, mut hd)
+        }
+        let t2b: u64 = std.perf.now_ns()
+        for step in 0..n_gen {
+            let ld: [f32] = logits.slice_mut(0u64, model.cfg.vocab_size)
+            assert qmd.generate_graph.forward_token_impl(model, mut cache_par, tok_fixed, n_prompt + step, rope, true, mut ld)
+        }
+        let t3: u64 = std.perf.now_ns()
+        let max_diff: f32 = 0.0f32
+        for i in 0..model.cfg.vocab_size {
+            let d: f32 = std.f32.abs(logits[i] - seq_logits[i])
+            if d > max_diff { max_diff = d }
+        }
+        assert max_diff < 1e-2f32
 
         let t4: u64 = std.perf.now_ns()
         let res: qmd.generate_graph.GenResult = qmd.generate_graph.generate_text_par(
@@ -52,8 +98,15 @@ test "bench_generate: 300 tokens end-to-end and decode" {
         let td1: u64 = std.perf.now_ns()
         let dec300_ms: f64 = (td1 - td0).to_f64() / 1_000_000.0
 
+        let seq_ms: f64 = (t1 - t0).to_f64() / 1_000_000.0
+        let par_ms: f64 = (t3 - t2).to_f64() / 1_000_000.0
+        let prefill_ms: f64 = (t2b - t2).to_f64() / 1_000_000.0
+        let decode_ms: f64 = (t3 - t2b).to_f64() / 1_000_000.0
         let e2e_ms: f64 = (t5 - t4).to_f64() / 1_000_000.0
-        let msg: str = "threads=${width}\nend-to-end generate_text_par (default sampler, ${res.tokens.len()} tokens): ${e2e_ms} ms (sample ${sample_ms} ms, piece ${piece_ms} ms, dec300 ${dec300_ms} ms, ${pcs.len()} chars)\n"
+        let speedup: f64 = seq_ms / par_ms
+        let seq_tps: f64 = n_gen.to_f64() / (seq_ms / 1000.0)
+        let par_tps: f64 = n_gen.to_f64() / (par_ms / 1000.0)
+        let msg: str = "threads=${width}\n300 tokens (prompt ${n_prompt} tokens, decode incl. logits): sequential ${seq_ms} ms (${seq_tps} tok/s), row-parallel ${par_ms} ms (${par_tps} tok/s), prefill ${prefill_ms} ms, decode ${decode_ms} ms, speedup ${speedup}x, max logit diff ${max_diff}\nend-to-end generate_text_par (default sampler, ${res.tokens.len()} tokens): ${e2e_ms} ms (sample ${sample_ms} ms, piece ${piece_ms} ms, dec300 ${dec300_ms} ms, ${pcs.len()} chars; token lookup fused on GPU)\n"
         std.sys.write_text("/tmp/qmd_generate_bench.txt", msg)?
         let _x = dbg(msg)
     }
