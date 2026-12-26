@@ -76,7 +76,7 @@ blood check          # type/ownership/effect check
 blood test           # 516 tests (unit, property, fixture, model conformance, mutation, CLI/MCP, GPU, metal)
 blood lint src cli/src   # exit 0 (advice only)
 blood build          # builds ./qmd
-./qmd --version      # qmd 1.3.0
+./qmd --version      # qmd 1.4.0
 blood bench          # -O3 microbenchmarks (dot, matvec, quant matvec, batch matmul)
 blood test --release src/bench_par_tests.blood   # threading benchmark/correctness
 QMD_BENCH=1 blood test --release src/bench_embed_tests.blood   # 512-token embedding benchmark
@@ -705,7 +705,8 @@ runs, then fixed the real behavior gaps it found:
   - blood-mcp implements MCP 2025-11-25 (and 2026-07-28) while Rust qmd
     answers 2024-11-05; `initialize` requires a `protocolVersion` param,
     capabilities include `logging` and `tools.listChanged:false`, and
-    `serverInfo` matches (`qmd` 1.3.0).
+    `serverInfo` name matches (`qmd`; the fork reports version `1.4.0`, Rust
+    `1.3.0`).
   - Stdio notifications (no `id`) get no response; `notifications/initialized`
     with an `id` is an unknown method (`-32601 method not found`). Rust
     replies to every line, including notifications.
