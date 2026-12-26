@@ -48,7 +48,7 @@ behavior.
 
 ## Requirements
 
-- Blood 0.0.21 (`export PATH="$HOME/.blood/bin:$PATH"`).
+- Blood 0.0.23 (`export PATH="$HOME/.blood/bin:$PATH"`).
 - No other runtime dependencies. `pkg/yaml`, `pkg/verify`, `pkg/bsqlite`,
   `pkg/fuzzy`, `pkg/http`, `pkg/gguf`, `pkg/walk`, `pkg/csv`, `pkg/toml`, the
   `metal` package (blood-metal, pinned Git dependency
@@ -76,7 +76,7 @@ export PATH="$HOME/.blood/bin:$PATH"
 blood check          # type/ownership/effect check
 blood test           # 498 tests (unit, property, fixture, model conformance, mutation, CLI/MCP, GPU)
 (cd metal && blood test)  # 23 metal package tests (separate workspace)
-blood lint src cli/src   # 0 warnings (advice only)
+blood lint src cli/src   # exit 0 (advice only)
 blood build          # builds ./qmd
 ./qmd --version      # qmd 1.3.0
 blood bench          # -O3 microbenchmarks (dot, matvec, quant matvec, batch matmul)

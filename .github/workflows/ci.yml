@@ -21,6 +21,8 @@ jobs:
         run: |
           curl -fsSL https://raw.githubusercontent.com/anomalyco/blood/HEAD/tools/install/install.sh | sh
           echo "$HOME/.blood/bin" >> "$GITHUB_PATH"
+          "$HOME/.blood/bin/blood" toolchain install 0.0.23
+          "$HOME/.blood/bin/blood" toolchain default 0.0.23
 
       - name: Fetch dependencies
         run: blood pkg fetch

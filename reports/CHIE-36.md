@@ -13,7 +13,7 @@ index (`reports/quality-parity.md`).
 
 **What shipped**
 
-- `metal/` workspace member (blood-metal 0.0.21, `allow_ffi`) and
+- `metal/` workspace member (blood-metal, `allow_ffi`) and
   `src/gpu.blood`, `src/gpu_msl.blood`, `src/gpu_model_msl.blood`,
   `src/gpu_tests.blood`, `src/gpu_bench_tests.blood`:
   - Qwen3 decode: Q4_K/Q6_K gemv and gemm, fused rmsnorm gemv
