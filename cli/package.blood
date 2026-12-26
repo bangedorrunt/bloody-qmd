@@ -5,7 +5,7 @@ Package {
     entry: "qmd.main"
     deps: [
         Dep { name: "qmd", source: .Path { path: ".." }, caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio] }
-        Dep { name: "metal", source: .Git { url: "https://github.com/bangedorrunt/bloody-qmd.git", rev: "ca99d9cc43fc50edbca92facbc2590419e508cfa", path: "metal" }, allow_ffi: true }
+        Dep { name: "metal", source: .Path { path: "../metal" }, allow_ffi: true }
         Dep { name: "mcp", source: .Git { url: "https://github.com/bangedorrunt/blood-mcp.git", rev: "e48473ef16a32a9a0170008708982534a6f87d1c" }, caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio] }
     ]
     ffi: Ffi {}

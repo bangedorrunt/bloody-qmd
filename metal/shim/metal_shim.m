@@ -5,10 +5,15 @@
 #import <Metal/Metal.h>
 #import <dispatch/dispatch.h>
 
+#include <errno.h>
+#include <fcntl.h>
 #include <stdbool.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <string.h>
+#include <sys/mman.h>
+#include <sys/stat.h>
+#include <unistd.h>
 
 #include "metal_shim.h"
 
@@ -209,6 +214,64 @@ int32_t bm_device_new_buffer_no_copy(uint64_t device, uint64_t ptr, uint64_t len
             return BM_ERR_API;
         }
         *out_buffer = bm_keep(buf);
+    }
+    return BM_OK;
+}
+
+int32_t bm_map_file(uint64_t device, const uint8_t *path, size_t path_len, uint64_t *out_buffer, uint64_t *out_len) {
+    if (out_buffer == NULL || out_len == NULL) {
+        bm_set_error("bm_map_file: null out parameter");
+        return BM_ERR_INVALID;
+    }
+    *out_buffer = 0;
+    *out_len = 0;
+    if (path == NULL || path_len == 0) {
+        bm_set_error("bm_map_file: empty path");
+        return BM_ERR_INVALID;
+    }
+    @autoreleasepool {
+        id<MTLDevice> dev = (__bridge id<MTLDevice>)(void *)(uintptr_t)device;
+        if (dev == nil) {
+            bm_set_error("invalid device handle");
+            return BM_ERR_INVALID;
+        }
+        char p[4096];
+        if (path_len >= sizeof p) {
+            bm_set_error("bm_map_file: path too long");
+            return BM_ERR_RANGE;
+        }
+        memcpy(p, path, path_len);
+        p[path_len] = 0;
+        int fd = open(p, O_RDONLY | O_CLOEXEC);
+        if (fd < 0) {
+            bm_set_error(strerror(errno));
+            return BM_ERR_API;
+        }
+        struct stat st;
+        if (fstat(fd, &st) != 0 || st.st_size <= 0) {
+            close(fd);
+            bm_set_error("bm_map_file: cannot stat file");
+            return BM_ERR_API;
+        }
+        size_t page = (size_t)getpagesize();
+        size_t map_len = ((size_t)st.st_size + page - 1) & ~(page - 1);
+        void *m = mmap(NULL, map_len, PROT_READ, MAP_SHARED, fd, 0);
+        close(fd);
+        if (m == MAP_FAILED) {
+            bm_set_error(strerror(errno));
+            return BM_ERR_API;
+        }
+        id<MTLBuffer> buf = [dev newBufferWithBytesNoCopy:m
+                                                   length:map_len
+                                                  options:MTLResourceStorageModeShared
+                                              deallocator:^(void *ptr, NSUInteger len) { munmap(ptr, len); }];
+        if (buf == nil) {
+            munmap(m, map_len);
+            bm_set_error("bm_map_file: newBufferWithBytesNoCopy failed");
+            return BM_ERR_API;
+        }
+        *out_buffer = bm_keep(buf);
+        *out_len = (uint64_t)st.st_size;
     }
     return BM_OK;
 }

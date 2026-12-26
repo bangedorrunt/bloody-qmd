@@ -31,12 +31,14 @@ the built-in `pkg/walk` package), CSV output via `pkg/csv`, the
 ingest deactivation cliff guard warning, missing-embedding model errors for
 HTTP `qmd_query`/`qmd_vsearch`, FTS5 query errors for empty/punctuation/raw MCP searches, and
 two `pkg/verify` models (CLI parsing/help dispatch and MCP dispatch/health
-routing). The offline gates (`blood check`, `blood test` — 498 tests, `blood lint`,
-`blood build`, plus the 23 `metal` package tests via `cd metal && blood test`) are green; the expanded differential CLI/MCP test against the
-Rust `qmd` binary and the gated real-model parity test pass. The GGUF models
-run on the Apple Metal GPU through the `blood-metal` `metal` package (pure
-Blood MSL kernels in `src/gpu_msl.blood` / `src/gpu_model_msl.blood`, host
-layer in `src/gpu.blood`), with the CPU kernels as fallback. The CHIE-42
+routing). The offline gates (`blood check`, `blood test` — 516 tests including
+the `metal` package tests, `blood lint`, `blood build`) are green; the gated
+real-model parity tests pass. The GGUF models run on the Apple Metal GPU
+through the `blood-metal` `metal` package. The engine is the zero-copy mmap
+`Infer` service (`src/infer.blood` + `src/infer_msl.blood`): weights stay in
+the mapped GGUF file, kernels dequantize on the fly, and Q6_K output/FFN rows
+are lazily repacked for decode. The pure-Blood CPU kernels remain for small
+or non-Metal shapes. The CHIE-42
 parity audit findings are fixed (large-DB snapshot verification, YAML config
 round-trip, live context on reads, FTS sanitization, MCP Rust-compatible mode,
 etc.). Protocol-level differences between blood-mcp's MCP 2025-11-25/2026-07-28
@@ -82,7 +84,6 @@ blood test --release src/bench_par_tests.blood   # threading benchmark/correctne
 QMD_BENCH=1 blood test --release src/bench_embed_tests.blood   # 512-token embedding benchmark
 QMD_BENCH=1 blood test --release src/bench_rerank_tests.blood  # 20-candidate rerank benchmark
 QMD_BENCH=1 blood test --release src/bench_generate_tests.blood --timeout=600  # 300-token generation benchmark
-QMD_BENCH=1 blood test --release src/gpu_bench_tests.blood --timeout=180  # Metal GPU kernel/decode benchmark
 QMD_BENCH=1 blood test --release src/bench_load_tests.blood --timeout=300  # model load benchmark
 python3 scripts/quality_eval.py --blood ./qmd --rust ~/.cargo/bin/qmd  # search/get/rerank quality vs Rust on real index copies
 QMD_PARITY_FULL=1 blood test --release src/embed_graph_tests.blood -k 'embed_graph parity: full'   # full real-model parity
@@ -170,15 +171,12 @@ do not invent new behavior.
 | `src/rerank_graph_tests.blood` | BERT graph component tests, tiny-model fixture parity, gated real-model parity vs HF (subset by default, full with `QMD_PARITY_FULL=1`), loader/env tests, and GGUF rerank service tests. |
 | `src/bench_rerank_tests.blood` | Gated (`QMD_BENCH=1`) 20-candidate rerank latency benchmark (sequential vs row-parallel). |
 | `src/generate_graph_tests.blood` | Qwen3 graph component tests (KV cache, causal attention, per-head RMSNorm, RoPE, context limit, EOG stop), tiny-model fixture parity, gated real-model parity vs Rust llama.cpp (`QMD_PARITY_REAL=1` subset, `QMD_PARITY_FULL=1` full corpus), loader/env tests, and GGUF generation service tests. |
-| `src/bench_generate_tests.blood` | Gated (`QMD_BENCH=1`) 300-token generation latency benchmark (sequential vs row-parallel) and end-to-end query expansion timing. |
+| `src/bench_generate_tests.blood` | Gated (`QMD_BENCH=1`) 300-token end-to-end generation and decode latency benchmark. |
 | `src/bench_load_tests.blood` | Gated (`QMD_BENCH=1`) model load timing for the embed, rerank, and generate GGUF models. |
 | `src/bench_run.blood` | Benchmark runner helper used by the gated bench tests. |
-| `src/gpu.blood` | Metal GPU host layer: device/queue/pipeline setup, weight upload, command encoding helpers (`dispatch_bound`), Qwen3 decode/prefill, Gemma embedding, BERT rerank, and the CPU fallback layer. |
-| `src/gpu_msl.blood` | Metal Shading Language source for quantized GEMV/GEMM, attention, norm, RoPE, SwiGLU, and fused decode kernels. |
-| `src/gpu_model_msl.blood` | Metal Shading Language source for the model graphs (quantized GEMM tiles, BERT/Gemma/Qwen3 batch kernels, MMA peak). |
-| `src/gpu_tests.blood` | GPU kernel correctness tests (quantized GEMV/GEMM vs CPU, attention, norms, graph parity). |
-| `src/gpu_bench_tests.blood` | Gated (`QMD_BENCH=1`) GPU kernel bandwidth, MMA peak, and decode timing benchmark. |
-| `metal/` | `metal` package (blood-metal, pinned Git dependency `251e212` path `metal`): typed Apple Metal compute wrappers (`metal.blood`, `compute.blood`, `sys.blood`) and the Objective-C shim (`shim/metal_shim.{h,m}`); the only FFI exception (`allow_ffi: true`). Its own workspace (`metal/workspace.blood`) runs the 23 metal tests via `cd metal && blood test`. |
+| `src/infer.blood` | Zero-copy mmap inference engine (`Infer` service): `Infer.Metal` (51 MSL pipelines, lazy Q6_K repack, fused QKV/gate-up/SwiGLU GEMVs, fused QK-norm+RoPE+KV-write decode attention) and `Infer.Cpu` stub; `InferHost` bundle; Qwen3, Gemma-embedding, and BERT graphs. |
+| `src/infer_msl.blood` | Metal Shading Language source for the mmap engine (52 kernels): quantized GEMV/GEMM (Q4_K/Q6_K/Q8_0, f32 MMA), fused decode kernels, tiled multi-row BERT attention, and Gemma bidirectional attention. |
+| `metal/` | `metal` package (blood-metal, local workspace member `metal/`): typed Apple Metal compute wrappers (`metal.blood`, `compute.blood`, `sys.blood`) and the Objective-C shim (`shim/metal_shim.{h,m}`); the only FFI exception (`allow_ffi: true`). Adds `Device.map_file` for zero-copy GGUF mmap buffers. Its tests run with the root workspace (`blood test`). |
 | `src/cli/mcp_compat.blood` | Rust-compatible MCP mode (`QMD_MCP_MODE=rust`): stateless JSON stdio/HTTP servers matching Rust qmd's wire behavior (no session id, GET/DELETE 405, `/health`, exact payloads). |
 | `src/cli/mcp_compat_tests.blood` | Tests for the Rust-compatible MCP mode (stdio byte-exact responses, HTTP statuses/headers/bodies, chunked/keep-alive, tools). |
 | `src/verify/migration_model.blood` | `pkg/verify` model of the Rust-index migration state machine (backup, row copy, vectors table, version). |
@@ -1002,70 +1000,56 @@ removed.
 ## Performance: Metal GPU kernels and benchmark suite (CHIE-36)
 
 The pure-Blood GGUF graphs run on the Apple Metal GPU through the
-`blood-metal` `metal` package (`src/gpu.blood`, `src/gpu_msl.blood`,
-`src/gpu_model_msl.blood`), with a pure-Blood CPU fallback for non-Apple or
-unsupported shapes. The CPU path also keeps the fused quantized kernels
-(`src/quant.blood`): Q8_0 `i8x16.sdot` dots, Q4_K/Q6_K unpacked once at load
-into int8 values plus per-group f32 scales, and row-split/token-tiled matmuls.
+`blood-metal` `metal` package. The engine is the zero-copy mmap `Infer`
+service (`src/infer.blood`, `src/infer_msl.blood`): weights stay in the mapped
+GGUF file and kernels dequantize on the fly, with a pure-Blood CPU fallback
+for non-Apple or unsupported shapes. The CPU path keeps the fused quantized
+kernels (`src/quant.blood`): Q8_0 `i8x16.sdot` dots, Q4_K/Q6_K unpacked once
+at load into int8 values plus per-group f32 scales, and row-split/token-tiled
+matmuls.
 
-GPU kernels:
+Metal kernels:
 
-- **Qwen3 decode**: fused rmsnorm+gemv pairs (`gemv_q4k_pair_q6k_norm8` for
-  q+k+v in one kernel, `gemv_q4k_pair_norm16_swiglu` for gate+up with fused
-  SwiGLU and xsum), split-K down gemv with reduce, qk norm+rope+kv, 8-split
-  attention with combine (pos >= 32) and single-kernel attention (pos < 32),
-  and the Q6_K output gemv. Q4_K nibble dequantization uses a half2 bit trick
-  (`as_type<half2>(0x64006400 | packed) - half2(1024.0h)` then `float2`),
-  which is ~14% faster than the fp32 bit trick; Q6_K uses the exact IEEE bit
-  trick (`as_type<float>(0x4B000000 | byte) - 8388608.0f`).
-- **Qwen3 prefill**: fp16 `simdgroup_matrix<half>` mixed-precision GEMMs
-  (`gemm_q4k_f16_m32n64_k64`, `gemm_q6k_f16_m32n64_db`,
-  `gemm_q4k_f16_n64`) with fp32 accumulation, batched attention,
-  norm/rope/copy-kv, SwiGLU and residual add.
-- **Gemma embed**: f16 GEMM, batched attention, mean pool, gather.
-- **BERT rerank**: f32 GEMM, tiled attention, GELU, gather.
+- **Zero-copy weights**: `Device.map_file` maps the GGUF file and wraps it in
+  a `newBufferWithBytesNoCopy` buffer; no weight upload or dequantization at
+  load.
+- **GEMM**: f32 MMA Q4_K/Q6_K/Q8_0 GEMMs (128x64 and 64x64 tiles for small
+  batches) and f32 GEMM for the BERT/Gemma graphs.
+- **Decode GEMVs**: fused QKV (`gemv_qkv_4`), gate+up+SwiGLU
+  (`gemv_gate_up_swiglu_4`), Q4_K/Q6_K GEMVs, and norm-fused Q6_K GEMVs;
+  Q6_K output and all 28 `ffn_down` tensors are lazily repacked
+  (`repack_q6k_rows`) for a faster decode GEMV.
+- **Attention**: fused QK-norm+RoPE+KV-write decode attention
+  (`attention_decode_g2_rope`) with 8-split combine (`attention_combine8`);
+  specialized `attention_bert_r4` (head_dim 64, 4 rows per warp) and
+  vectorized `attention_bidir_g3` for Gemma.
 - **Sampler**: the top-k scan is parallelized across the task pool
-  (`sample_token_par`); each worker keeps a local min-heap and the main thread
-  merges them with the same total order, so the sampled token matches the
-  sequential `sample_token` exactly. On the GPU decode path, `topk_max` and
-  `topk_collect` kernels run in the same command buffer as the output gemv
-  and return the logits within 12.0 of the max (typically 4-150 candidates),
-  which the CPU samples with the same heap/top-p chain.
-- Fixed threadgroup memory race in `attention_decode` and `attention_batch`
-  (missing barrier before `sh[]` reuse); generate bench max logit diff 0.0.
+  (`sample_token_par`); on the decode path `topk_max`/`topk_collect` return
+  the logits within 12.0 of the max for the CPU sampler.
 
 `scripts/bench_vs_rust.py` runs the same corpus and cached GGUF models through
 both CLIs and the engines, alternating Rust and Blood samples and reporting
 medians. On the M4 Max (32-core GPU, 14 CPU cores, shared with other crew
-threads, load average 4-6), suite v19 interleaved medians were:
+threads), suite v26 interleaved medians were:
 
 | Benchmark | Rust qmd v1.3.0 | Blood | Blood/Rust | Winner |
 | --- | ---: | ---: | ---: | --- |
-| CLI startup (`--version`) | 5.20 ms | 3.82 ms | 0.74x | Blood |
-| CLI `status` | 7.75 ms | 5.94 ms | 0.77x | Blood |
-| CLI `get` | 6.60 ms | 5.30 ms | 0.80x | Blood |
-| CLI `ls` | 6.75 ms | 5.06 ms | 0.75x | Blood |
-| CLI `search` | 6.65 ms | 6.34 ms | 0.95x | Blood |
-| CLI `add` (200 docs, fresh index) | 91.97 ms | 49.41 ms | 0.54x | Blood |
-| CLI `update` (no-op) | 12.11 ms | 10.95 ms | 0.90x | Blood |
-| CLI `index` (no-op) | 12.55 ms | 11.68 ms | 0.93x | Blood |
-| CLI `embed` (200 docs) | 7658.10 ms | 4210.17 ms | 0.55x | Blood |
-| CLI `vsearch` (200 docs) | 238.18 ms | 213.22 ms | 0.90x | Blood |
-| CLI `query` (cached expansion) | 1255.41 ms | 1034.68 ms | 0.82x | Blood |
-| Engine embed, 512-token doc | 38.60 ms | 26.64 ms | 0.69x | Blood |
-| Engine embed, short query | 8.09 ms | 4.87 ms | 0.60x | Blood |
-| Engine rerank, 20 candidates | 473.08 ms | 103.38 ms | 0.22x | Blood |
-| Engine generate, 300 tokens | 1471.01 ms | 1423.27 ms | 0.97x | Blood |
+| CLI startup (`--version`) | 3.54 ms | 3.28 ms | 0.93x | Blood |
+| CLI `status` | 4.93 ms | 5.19 ms | 1.05x | Rust |
+| CLI `get` | 4.29 ms | 4.53 ms | 1.06x | Rust |
+| CLI `ls` | 4.57 ms | 4.49 ms | 0.98x | Blood |
+| CLI `search` | 4.89 ms | 4.94 ms | 1.01x | Rust |
+| CLI `add` (200 docs, fresh index) | 56.03 ms | 41.51 ms | 0.74x | Blood |
+| CLI `update` (no-op) | 15.07 ms | 10.83 ms | 0.72x | Blood |
+| CLI `index` (no-op) | 13.67 ms | 10.09 ms | 0.74x | Blood |
+| CLI `embed` (200 docs) | 4172.55 ms | 3707.79 ms | 0.89x | Blood |
+| CLI `vsearch` (200 docs) | 225.65 ms | 114.01 ms | 0.51x | Blood |
+| CLI `query` (cached expansion) | 1039.41 ms | 788.53 ms | 0.76x | Blood |
 
-Blood wins all 15 benchmarks. `generate_300` is 0.97x: prefill is at parity
-(~28.5 ms for 55 tokens on both sides; Rust's `prefill_ms` of ~2.9 ms in the
-harness is the async CPU encode time, with the GPU wait appearing in the first
-sample), and decode is ~4.2 ms/token GPU time (~4.6 ms/token wall including
-the CPU encode, commit/wait latency and sampling). The decode is ALU-bound on
-dequantization (the Q6_K output gemv alone is ~0.67 ms/token at ~100% of the
-GPU's fp32 ALU peak), and each kernel dispatch in the command buffer adds
-~5 us of pipeline drain, which is why the q+k+v fusion and 8-split attention
-matter.
+Blood engine medians (current load): embed 512-token doc 23.41 ms, short
+query 3.52 ms, rerank 20 candidates 96.04 ms, generate 300 tokens 1392.4 ms
+(interleaved A/B against the previous engine: 1383.9 ms vs 1430.0 ms, ~3.2%
+faster), model load 109.5 ms (embed) / 71.6 ms (rerank) / 74.7 ms (generate).
 
 ## Seams for next threads
 

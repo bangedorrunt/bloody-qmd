@@ -73,7 +73,7 @@ pub struct Qwen3Model {
     pub output: Option<qmd.embed_graph.TensorSpan>
     pub output_fast: Option<qmd.quant.FastWeight>
     pub layers: Vec<Qwen3LayerSpans>
-    pub gpu_model: u64
+    pub infer_model: u64
 }
 
 /// KV cache for one sequence: `[layer][pos][kv_head][head_dim]` in f32.
@@ -165,15 +165,131 @@ priv fn prepare_span(all: [u8], span: qmd.embed_graph.TensorSpan, in_dim: u64, o
     qmd.quant.prepare_weight(span.ggml_type, bytes, in_dim, out_dim)
 }
 
-priv fn prepare_span_gpu(all: [u8], span: qmd.embed_graph.TensorSpan, in_dim: u64, out_dim: u64, gpu_ok: bool) -> qmd.quant.FastWeight {
-    if gpu_ok && (span.ggml_type == 12u32 || span.ggml_type == 14u32) {
-        return qmd.quant.FastWeight { kind: span.ggml_type, in_dim, out_dim, q: [], scales: [], mins: [] }
+/// Load a Qwen3 GGUF model from `path`.
+priv fn try_load_qwen3_mmap(path: str) -> Option<Qwen3Model> needs { std.sys.Fs, qmd.infer.Infer } fails { qmd.error.Error } {
+    if !qmd.infer.Infer.available() {
+        return .None
     }
-    prepare_span(all, span, in_dim, out_dim)
+    let header: qmd.gguf_loader.Header = qmd.gguf_loader.load_header_with(path)?
+    let arch: str = header.meta.arch.clone()
+    if arch != "qwen3" {
+        fail qmd.error.Error.Model("unsupported architecture: ${arch}")
+    }
+    let hbytes: Vec<u8> = qmd.gguf_loader.read_header_bytes_with(path, header)?
+    let vocab: qmd.tokenizer.Vocab = qmd.tokenizer.load_vocab(hbytes, header.info)?
+    let embd: u64 = header.meta.embedding_length
+    let heads: u64 = header.meta.head_count
+    let heads_kv: u64 = header.meta.head_count_kv
+    let head_dim: u64 = if header.meta.key_length > 0u64 {
+        header.meta.key_length
+    } else if heads > 0u64 {
+        embd / heads
+    } else {
+        0u64
+    }
+    let token_embd: qmd.embed_graph.TensorSpan = require_span(header, "token_embd.weight")?
+    let vocab_size: u64 = if token_embd.n_dims >= 2u32 { token_embd.dims[1] } else { 0u64 }
+    let cfg: Qwen3Config = Qwen3Config {
+        block_count: header.meta.block_count,
+        embd,
+        ffn: header.meta.feed_forward_length,
+        n_heads: heads,
+        n_kv_heads: heads_kv,
+        head_dim,
+        context_length: header.meta.context_length,
+        rope_base: header.meta.rope_freq_base,
+        rms_eps: header.meta.rms_epsilon,
+        vocab_size,
+    }
+    if cfg.block_count == 0u64 || cfg.embd == 0u64 || cfg.ffn == 0u64 || cfg.n_heads == 0u64
+        || cfg.n_kv_heads == 0u64 || cfg.head_dim == 0u64 || cfg.vocab_size == 0u64
+        || cfg.n_heads % cfg.n_kv_heads != 0u64 || cfg.n_heads * cfg.head_dim != cfg.embd {
+        fail qmd.error.Error.Model("invalid qwen3 dimensions")
+    }
+    let output_norm_span: qmd.embed_graph.TensorSpan = require_span(header, "output_norm.weight")?
+    let output: Option<qmd.embed_graph.TensorSpan> = span_of(header, "output.weight")
+    let layers_layout: Vec<qmd.infer.Qwen3InferLayer> = Vec.with_capacity(cfg.block_count)
+    for il in 0..cfg.block_count {
+        let p: str = "blk.${il}."
+        let attn_norm_span: qmd.embed_graph.TensorSpan = require_span(header, "${p}attn_norm.weight")?
+        let attn_q_norm_span: qmd.embed_graph.TensorSpan = require_span(header, "${p}attn_q_norm.weight")?
+        let attn_k_norm_span: qmd.embed_graph.TensorSpan = require_span(header, "${p}attn_k_norm.weight")?
+        let ffn_norm_span: qmd.embed_graph.TensorSpan = require_span(header, "${p}ffn_norm.weight")?
+        let aq: qmd.embed_graph.TensorSpan = require_span(header, "${p}attn_q.weight")?
+        let ak: qmd.embed_graph.TensorSpan = require_span(header, "${p}attn_k.weight")?
+        let av: qmd.embed_graph.TensorSpan = require_span(header, "${p}attn_v.weight")?
+        let ao: qmd.embed_graph.TensorSpan = require_span(header, "${p}attn_output.weight")?
+        let fg: qmd.embed_graph.TensorSpan = require_span(header, "${p}ffn_gate.weight")?
+        let fu: qmd.embed_graph.TensorSpan = require_span(header, "${p}ffn_up.weight")?
+        let fd: qmd.embed_graph.TensorSpan = require_span(header, "${p}ffn_down.weight")?
+        layers_layout.push(qmd.infer.Qwen3InferLayer {
+            attn_norm: attn_norm_span.offset,
+            attn_q: qmd.infer.WRef { off: aq.offset, kind: aq.ggml_type },
+            attn_k: qmd.infer.WRef { off: ak.offset, kind: ak.ggml_type },
+            attn_v: qmd.infer.WRef { off: av.offset, kind: av.ggml_type },
+            attn_output: qmd.infer.WRef { off: ao.offset, kind: ao.ggml_type },
+            attn_q_norm: attn_q_norm_span.offset,
+            attn_k_norm: attn_k_norm_span.offset,
+            ffn_norm: ffn_norm_span.offset,
+            ffn_gate: qmd.infer.WRef { off: fg.offset, kind: fg.ggml_type },
+            ffn_up: qmd.infer.WRef { off: fu.offset, kind: fu.ggml_type },
+            ffn_down: qmd.infer.WRef { off: fd.offset, kind: fd.ggml_type },
+        })
+    }
+    let max_tokens: u64 = default_n_ctx(cfg.context_length)
+    let out_wref: qmd.infer.WRef = match output {
+        .Some(os) => qmd.infer.WRef { off: os.offset, kind: os.ggml_type },
+        .None => qmd.infer.WRef { off: token_embd.offset, kind: token_embd.ggml_type },
+    }
+    let layout: qmd.infer.Qwen3InferLayout = qmd.infer.Qwen3InferLayout {
+        token_embd: qmd.infer.WRef { off: token_embd.offset, kind: token_embd.ggml_type },
+        output_norm: output_norm_span.offset,
+        output: out_wref,
+        layers: layers_layout,
+    }
+    let icfg: qmd.infer.Qwen3InferCfg = qmd.infer.Qwen3InferCfg {
+        block_count: cfg.block_count,
+        embd: cfg.embd,
+        ffn: cfg.ffn,
+        n_heads: cfg.n_heads,
+        n_kv_heads: cfg.n_kv_heads,
+        head_dim: cfg.head_dim,
+        vocab_size: cfg.vocab_size,
+        capacity: GPU_KV_CAPACITY,
+        rms_eps: cfg.rms_eps,
+        rope_base: cfg.rope_base,
+    }
+    let im: u64 = qmd.infer.Infer.qwen3_register(path, icfg, layout)
+    if im == 0u64 {
+        return .None
+    }
+    let file: qmd.gguf_loader.ModelFile = qmd.gguf_loader.ModelFile { path: path.clone(), header, data: hbytes }
+    .Some(Qwen3Model {
+        path: path.clone(),
+        file,
+        vocab,
+        cfg,
+        max_tokens,
+        token_embd,
+        output_norm: [],
+        output,
+        output_fast: .None,
+        layers: [],
+        infer_model: im,
+    })
 }
 
-/// Load a Qwen3 GGUF model from `path`.
-pub fn load_qwen3_with(path: str) -> Qwen3Model needs { std.sys.Fs, qmd.gpu.Gpu } fails { qmd.error.Error } {
+/// Load a Qwen3 GGUF model, preferring the zero-copy mmap engine.
+pub fn load_qwen3_with(path: str) -> Qwen3Model needs { std.sys.Fs, qmd.infer.Infer } fails { qmd.error.Error } {
+    match try_load_qwen3_mmap(path)? {
+        .Some(m) => return m,
+        .None => (),
+    }
+    load_qwen3_full_with(path)?
+}
+
+/// Load a Qwen3 GGUF model into memory for the pure-Blood CPU path.
+priv fn load_qwen3_full_with(path: str) -> Qwen3Model needs { std.sys.Fs } fails { qmd.error.Error } {
     let file: qmd.gguf_loader.ModelFile = qmd.gguf_loader.load_with(path)?
     let arch: str = file.header.meta.arch.clone()
     if arch != "qwen3" {
@@ -210,7 +326,6 @@ pub fn load_qwen3_with(path: str) -> Qwen3Model needs { std.sys.Fs, qmd.gpu.Gpu 
         fail qmd.error.Error.Model("invalid qwen3 dimensions")
     }
     let all: [u8] = file.data.view_of()
-    let gpu_ok: bool = qmd.gpu.Gpu.available()
     let output_norm_span: qmd.embed_graph.TensorSpan = require_span(file.header, "output_norm.weight")?
     let output: Option<qmd.embed_graph.TensorSpan> = span_of(file.header, "output.weight")
     let layers: Vec<Qwen3LayerSpans> = Vec.with_capacity(cfg.block_count)
@@ -239,22 +354,21 @@ pub fn load_qwen3_with(path: str) -> Qwen3Model needs { std.sys.Fs, qmd.gpu.Gpu 
             ffn_gate: fg_span,
             ffn_up: fu_span,
             ffn_down: fd_span,
-            attn_q_fast: prepare_span_gpu(all, aq_span, embd, cfg.n_heads * cfg.head_dim, gpu_ok),
-            attn_k_fast: prepare_span_gpu(all, ak_span, embd, cfg.n_kv_heads * cfg.head_dim, gpu_ok),
-            attn_v_fast: prepare_span_gpu(all, av_span, embd, cfg.n_kv_heads * cfg.head_dim, gpu_ok),
-            attn_output_fast: prepare_span_gpu(all, ao_span, cfg.n_heads * cfg.head_dim, embd, gpu_ok),
-            ffn_gate_fast: prepare_span_gpu(all, fg_span, embd, cfg.ffn, gpu_ok),
-            ffn_up_fast: prepare_span_gpu(all, fu_span, embd, cfg.ffn, gpu_ok),
-            ffn_down_fast: prepare_span_gpu(all, fd_span, cfg.ffn, embd, gpu_ok),
+            attn_q_fast: prepare_span(all, aq_span, embd, cfg.n_heads * cfg.head_dim),
+            attn_k_fast: prepare_span(all, ak_span, embd, cfg.n_kv_heads * cfg.head_dim),
+            attn_v_fast: prepare_span(all, av_span, embd, cfg.n_kv_heads * cfg.head_dim),
+            attn_output_fast: prepare_span(all, ao_span, cfg.n_heads * cfg.head_dim, embd),
+            ffn_gate_fast: prepare_span(all, fg_span, embd, cfg.ffn),
+            ffn_up_fast: prepare_span(all, fu_span, embd, cfg.ffn),
+            ffn_down_fast: prepare_span(all, fd_span, cfg.ffn, embd),
         })
     }
     let max_tokens: u64 = default_n_ctx(cfg.context_length)
     let output_norm: Vec<f32> = load_f32_tensor(all, output_norm_span, "output_norm.weight")?
     let output_fast: Option<qmd.quant.FastWeight> = match output {
-        .Some(os) => .Some(prepare_span_gpu(all, os, embd, vocab_size, gpu_ok)),
+        .Some(os) => .Some(prepare_span(all, os, embd, vocab_size)),
         .None => .None,
     }
-    let gpu_model: u64 = register_qwen3_gpu(cfg, all, token_embd, output, output_norm, output_fast, layers, embd, vocab_size)
     Qwen3Model {
         path: path.clone(),
         file,
@@ -266,86 +380,13 @@ pub fn load_qwen3_with(path: str) -> Qwen3Model needs { std.sys.Fs, qmd.gpu.Gpu 
         output,
         output_fast,
         layers,
-        gpu_model,
+        infer_model: 0u64,
     }
 }
 
 /// GPU KV cache capacity used by the Metal decode path; requests that need
 /// more positions fall back to the pure-Blood graph.
 pub const GPU_KV_CAPACITY: u64 = 2048u64
-
-priv fn register_qwen3_gpu(
-    cfg: Qwen3Config,
-    all: [u8],
-    token_embd: qmd.embed_graph.TensorSpan,
-    output: Option<qmd.embed_graph.TensorSpan>,
-    output_norm: Vec<f32>,
-    output_fast: Option<qmd.quant.FastWeight>,
-    layers: Vec<Qwen3LayerSpans>,
-    embd: u64,
-    vocab_size: u64,
-) -> u64 needs { qmd.gpu.Gpu } {
-    if !qmd.gpu.Gpu.available() {
-        return 0u64
-    }
-    let handles: Vec<u64> = Vec.with_capacity(cfg.block_count * 11u64 + 2u64)
-    for il in 0..cfg.block_count {
-        let layer = layers[il]
-        let spans: [qmd.embed_graph.TensorSpan; 7] = [layer.attn_q, layer.attn_k, layer.attn_v, layer.attn_output, layer.ffn_gate, layer.ffn_up, layer.ffn_down]
-        let fasts: [qmd.quant.FastWeight; 7] = [layer.attn_q_fast, layer.attn_k_fast, layer.attn_v_fast, layer.attn_output_fast, layer.ffn_gate_fast, layer.ffn_up_fast, layer.ffn_down_fast]
-        for j in 0..7u64 {
-            let sp = spans[j]
-            let fw = fasts[j]
-            let w: [u8] = all[sp.offset..sp.offset + sp.len]
-            let h: u64 = if fw.kind == 8u32 {
-                qmd.gpu.Gpu.upload(8u32, fw.in_dim, fw.out_dim, w, fw.scales, [])
-            } else if fw.kind == 12u32 || fw.kind == 14u32 {
-                qmd.gpu.Gpu.upload(fw.kind, fw.in_dim, fw.out_dim, w, [], [])
-            } else {
-                0u64
-            }
-            handles.push(h)
-        }
-    }
-    for il in 0..cfg.block_count {
-        let layer = layers[il]
-        handles.push(qmd.gpu.Gpu.upload_vec(layer.attn_norm))
-        handles.push(qmd.gpu.Gpu.upload_vec(layer.attn_q_norm))
-        handles.push(qmd.gpu.Gpu.upload_vec(layer.attn_k_norm))
-        handles.push(qmd.gpu.Gpu.upload_vec(layer.ffn_norm))
-    }
-    handles.push(qmd.gpu.Gpu.upload_vec(output_norm))
-    let out_span: qmd.embed_graph.TensorSpan = match output {
-        .Some(s) => s,
-        .None => token_embd,
-    }
-    let out_fast: qmd.quant.FastWeight = match output_fast {
-        .Some(f) => f,
-        .None => prepare_span_gpu(all, out_span, embd, vocab_size, true),
-    }
-    let out_w: [u8] = all[out_span.offset..out_span.offset + out_span.len]
-    let out_h: u64 = if out_fast.kind == 8u32 {
-        qmd.gpu.Gpu.upload(8u32, out_fast.in_dim, out_fast.out_dim, out_w, out_fast.scales, [])
-    } else if out_fast.kind == 12u32 || out_fast.kind == 14u32 {
-        qmd.gpu.Gpu.upload(out_fast.kind, out_fast.in_dim, out_fast.out_dim, out_w, [], [])
-    } else {
-        0u64
-    }
-    handles.push(out_h)
-    let gcfg = qmd.gpu.Qwen3GpuCfg {
-        block_count: cfg.block_count,
-        embd: cfg.embd,
-        ffn: cfg.ffn,
-        n_heads: cfg.n_heads,
-        n_kv_heads: cfg.n_kv_heads,
-        head_dim: cfg.head_dim,
-        vocab_size: cfg.vocab_size,
-        capacity: GPU_KV_CAPACITY,
-        rms_eps: cfg.rms_eps,
-        rope_base: cfg.rope_base,
-    }
-    qmd.gpu.Gpu.qwen3_register(gcfg, handles)
-}
 
 /// Allocate a zero-filled KV cache with `capacity` positions.
 pub fn kv_cache_new(n_layers: u64, n_kv_heads: u64, head_dim: u64, capacity: u64) -> KvCache {
@@ -567,11 +608,14 @@ pub fn compute_logits_impl(
     hidden: [f32],
     mut logits: [f32],
     par: bool,
-) -> bool needs { std.tasks.Tasks } {
+) -> bool needs { std.tasks.Tasks, qmd.infer.Infer } {
     let embd: u64 = model.cfg.embd
     let vocab: u64 = model.cfg.vocab_size
     if hidden.len() < embd || logits.len() < vocab {
         return false
+    }
+    if model.infer_model > 0u64 {
+        return qmd.infer.Infer.qwen3_logits_from_hidden(model.infer_model, hidden, mut logits)
     }
     let normed: Vec<f32> = qmd.embed_graph.zeros_f32(embd)
     {
@@ -602,7 +646,7 @@ pub fn forward_token_hidden_impl(
     rope: qmd.embed_graph.RopeTable,
     par: bool,
     mut hidden_out: [f32],
-) -> bool needs { std.tasks.Tasks, qmd.gpu.Gpu } {
+) -> bool needs { std.tasks.Tasks, qmd.infer.Infer } {
     let cfg: Qwen3Config = model.cfg
     let embd: u64 = cfg.embd
     let ffn: u64 = cfg.ffn
@@ -616,19 +660,19 @@ pub fn forward_token_hidden_impl(
         || cache.head_dim != head_dim || hidden_out.len() < embd {
         return false
     }
-    let all: [u8] = model.file.data.view_of()
-    if model.gpu_model > 0u64 {
-        let emb: Vec<f32> = qmd.embed_graph.zeros_f32(embd)
-        let ed: [f32] = emb.slice_mut(0u64, embd)
-        if qmd.rerank_graph.lookup_row(all, model.token_embd, token_id, embd, mut ed) {
-            if qmd.gpu.Gpu.qwen3_decode_hidden(model.gpu_model, emb, pos, mut hidden_out) {
-                if pos + 1u64 > cache.len {
-                    cache.len = pos + 1u64
-                }
-                return true
-            }
+    if model.infer_model > 0u64 {
+        if pos >= GPU_KV_CAPACITY {
+            return false
         }
+        if qmd.infer.Infer.qwen3_decode_token_hidden(model.infer_model, token_id, pos, mut hidden_out) {
+            if pos + 1u64 > cache.len {
+                cache.len = pos + 1u64
+            }
+            return true
+        }
+        return false
     }
+    let all: [u8] = model.file.data.view_of()
     let hidden: Vec<f32> = qmd.embed_graph.zeros_f32(embd)
     {
         let hd: [f32] = hidden.slice_mut(0u64, embd)
@@ -767,20 +811,12 @@ pub fn forward_prefill_impl(
     tokens: [u64],
     pos_start: u64,
     mut hidden_out: [f32],
-) -> bool needs { qmd.gpu.Gpu } {
+) -> bool needs { qmd.infer.Infer } {
     let m: u64 = tokens.len()
-    if model.gpu_model == 0u64 || m == 0u64 || m > 128u64 || pos_start + m > GPU_KV_CAPACITY {
+    if model.infer_model == 0u64 || m == 0u64 || m > 128u64 || pos_start + m > GPU_KV_CAPACITY {
         return false
     }
-    let all: [u8] = model.file.data.view_of()
-    let emb_all: Vec<f32> = qmd.embed_graph.zeros_f32(m * model.cfg.embd)
-    for i in 0..m {
-        let ed: [f32] = emb_all.slice_mut(i * model.cfg.embd, (i + 1u64) * model.cfg.embd)
-        if !qmd.rerank_graph.lookup_row(all, model.token_embd, tokens[i], model.cfg.embd, mut ed) {
-            return false
-        }
-    }
-    qmd.gpu.Gpu.qwen3_prefill_hidden(model.gpu_model, emb_all, m, pos_start, mut hidden_out)
+    qmd.infer.Infer.qwen3_prefill_tokens_hidden(model.infer_model, tokens, pos_start, mut hidden_out)
 }
 
 /// Run one token at `pos` and return the logits.
@@ -792,19 +828,18 @@ pub fn forward_token_impl(
     rope: qmd.embed_graph.RopeTable,
     par: bool,
     mut logits: [f32],
-) -> bool needs { std.tasks.Tasks, qmd.gpu.Gpu } {
-    if model.gpu_model > 0u64 && pos < GPU_KV_CAPACITY {
-        let all: [u8] = model.file.data.view_of()
-        let emb: Vec<f32> = qmd.embed_graph.zeros_f32(model.cfg.embd)
-        let ed: [f32] = emb.slice_mut(0u64, model.cfg.embd)
-        if qmd.rerank_graph.lookup_row(all, model.token_embd, token_id, model.cfg.embd, mut ed) {
-            if qmd.gpu.Gpu.qwen3_decode(model.gpu_model, emb, pos, mut logits) {
-                if pos + 1u64 > cache.len {
-                    cache.len = pos + 1u64
-                }
-                return true
-            }
+) -> bool needs { std.tasks.Tasks, qmd.infer.Infer } {
+    if model.infer_model > 0u64 {
+        if pos >= GPU_KV_CAPACITY {
+            return false
         }
+        if qmd.infer.Infer.qwen3_decode_token(model.infer_model, token_id, pos, mut logits) {
+            if pos + 1u64 > cache.len {
+                cache.len = pos + 1u64
+            }
+            return true
+        }
+        return false
     }
     let hidden: Vec<f32> = qmd.embed_graph.zeros_f32(model.cfg.embd)
     {
@@ -826,7 +861,7 @@ pub fn generate_tokens_impl(
     n_ctx: u64,
     cfg: qmd.sampler.SamplerConfig,
     par: bool,
-) -> GenResult needs { std.tasks.Tasks, qmd.gpu.Gpu } fails { qmd.error.Error } {
+) -> GenResult needs { std.tasks.Tasks, qmd.infer.Infer } fails { qmd.error.Error } {
     let prompt_len: u64 = prompt_tokens.len()
     if prompt_len == 0u64 {
         fail qmd.error.Error.Model("empty prompt token sequence")
@@ -843,9 +878,7 @@ pub fn generate_tokens_impl(
         return GenResult { tokens: [], text: "", prompt_len, stopped_eog: false, steps: 0u64 }
     }
     let capacity: u64 = std.num.min(ctx_limit, prompt_len + max_tokens)
-    if model.gpu_model > 0u64 && capacity <= GPU_KV_CAPACITY {
-        let all: [u8] = model.file.data.view_of()
-        let emb: Vec<f32> = qmd.embed_graph.zeros_f32(model.cfg.embd)
+    if model.infer_model > 0u64 && capacity <= GPU_KV_CAPACITY {
         let logits: Vec<f32> = qmd.embed_graph.zeros_f32(model.cfg.vocab_size)
         let rng: qmd.sampler.Mt19937 = qmd.sampler.mt19937_new(cfg.seed.to_u32())
         let out_tokens: Vec<u64> = []
@@ -853,33 +886,16 @@ pub fn generate_tokens_impl(
         let stopped_eog: bool = false
         let steps: u64 = 0u64
         let prefill_ok: bool = if prompt_len <= 128u64 {
-            let emb_all: Vec<f32> = qmd.embed_graph.zeros_f32(prompt_len * model.cfg.embd)
-            let built: bool = true
-            for i in 0..prompt_len {
-                let ed: [f32] = emb_all.slice_mut(i * model.cfg.embd, (i + 1u64) * model.cfg.embd)
-                if !qmd.rerank_graph.lookup_row(all, model.token_embd, prompt_tokens[i], model.cfg.embd, mut ed) {
-                    built = false
-                    break
-                }
-            }
-            if built {
-                let ld: [f32] = logits.slice_mut(0u64, model.cfg.vocab_size)
-                qmd.gpu.Gpu.qwen3_prefill(model.gpu_model, emb_all, prompt_len, 0u64, mut ld)
-            } else {
-                false
-            }
+            let ld: [f32] = logits.slice_mut(0u64, model.cfg.vocab_size)
+            qmd.infer.Infer.qwen3_prefill_tokens(model.infer_model, prompt_tokens, 0u64, mut ld)
         } else {
             false
         }
         if !prefill_ok {
             for i in 0..prompt_len {
-                let ed: [f32] = emb.slice_mut(0u64, model.cfg.embd)
-                if !qmd.rerank_graph.lookup_row(all, model.token_embd, prompt_tokens[i], model.cfg.embd, mut ed) {
-                    fail qmd.error.Error.Model("token embedding lookup failed")
-                }
                 let ld: [f32] = logits.slice_mut(0u64, model.cfg.vocab_size)
-                if !qmd.gpu.Gpu.qwen3_decode(model.gpu_model, emb, i, mut ld) {
-                    fail qmd.error.Error.Model("gpu prefill failed at position ${i}")
+                if !qmd.infer.Infer.qwen3_decode_token(model.infer_model, prompt_tokens[i], i, mut ld) {
+                    fail qmd.error.Error.Model("infer prefill failed at position ${i}")
                 }
             }
         }
@@ -891,6 +907,7 @@ pub fn generate_tokens_impl(
         }
         let cand_count: Vec<u32> = [0u32]
         let have_cands: bool = false
+        let use_topk: bool = par
         for _step in 0..max_tokens {
             if gpos >= ctx_limit {
                 break
@@ -909,31 +926,37 @@ pub fn generate_tokens_impl(
             }
             out_tokens.push(token)
             text.push(qmd.tokenizer.token_to_piece(model.vocab, token, true))
-            let ed: [f32] = emb.slice_mut(0u64, model.cfg.embd)
-            if !qmd.rerank_graph.lookup_row(all, model.token_embd, token, model.cfg.embd, mut ed) {
-                fail qmd.error.Error.Model("token embedding lookup failed")
-            }
-            if par {
-                let ok: bool = qmd.gpu.Gpu.qwen3_decode_topk(model.gpu_model, emb, gpos, 12.0f32, 4096u64, mut cand_logits, mut cand_ids, mut cand_count)
+            if use_topk {
+                let ok: bool = qmd.infer.Infer.qwen3_decode_token_topk(model.infer_model, token, gpos, 12.0f32, 4096u64, mut cand_logits, mut cand_ids, mut cand_count)
                 let cnt: u64 = cand_count[0].to_u64()
                 if ok && cnt >= 1u64 && cnt <= 4096u64 {
                     have_cands = true
+                } else if ok {
+                    let ld: [f32] = logits.slice_mut(0u64, model.cfg.vocab_size)
+                    if !qmd.infer.Infer.qwen3_read_logits(model.infer_model, mut ld) {
+                        fail qmd.error.Error.Model("infer logits read failed at position ${gpos}")
+                    }
+                    have_cands = false
+                    use_topk = false
                 } else {
                     let ld: [f32] = logits.slice_mut(0u64, model.cfg.vocab_size)
-                    if !qmd.gpu.Gpu.qwen3_read_logits(model.gpu_model, mut ld) {
-                        fail qmd.error.Error.Model("gpu decode failed at position ${gpos}")
+                    if !qmd.infer.Infer.qwen3_decode_token(model.infer_model, token, gpos, mut ld) {
+                        fail qmd.error.Error.Model("infer decode failed at position ${gpos}")
                     }
                     have_cands = false
                 }
             } else {
                 let ld: [f32] = logits.slice_mut(0u64, model.cfg.vocab_size)
-                if !qmd.gpu.Gpu.qwen3_decode(model.gpu_model, emb, gpos, mut ld) {
-                    fail qmd.error.Error.Model("gpu decode failed at position ${gpos}")
+                if !qmd.infer.Infer.qwen3_decode_token(model.infer_model, token, gpos, mut ld) {
+                    fail qmd.error.Error.Model("infer decode failed at position ${gpos}")
                 }
             }
             gpos += 1u64
         }
         return GenResult { tokens: out_tokens, text, prompt_len, stopped_eog, steps }
+    }
+    if model.infer_model > 0u64 {
+        fail qmd.error.Error.Model("context length exceeds GPU KV capacity")
     }
     let mut_cache: KvCache = kv_cache_new(model.cfg.block_count, model.cfg.n_kv_heads, model.cfg.head_dim, capacity)
     let rope: qmd.embed_graph.RopeTable = qmd.embed_graph.build_rope_table(model.cfg.rope_base, capacity, model.cfg.head_dim)
@@ -988,7 +1011,7 @@ pub fn generate_text_impl(
     max_tokens: u64,
     cfg: qmd.sampler.SamplerConfig,
     par: bool,
-) -> GenResult needs { std.tasks.Tasks, qmd.gpu.Gpu } fails { qmd.error.Error } {
+) -> GenResult needs { std.tasks.Tasks, qmd.infer.Infer } fails { qmd.error.Error } {
     let tokens: Vec<u64> = qmd.tokenizer.tokenize(model.vocab, prompt, qmd.tokenizer.TokenizeOptions.default())
     if tokens.len() == 0u64 {
         fail qmd.error.Error.Model("empty prompt token sequence")
@@ -1002,7 +1025,7 @@ pub fn generate_text(
     prompt: str,
     max_tokens: u64,
     cfg: qmd.sampler.SamplerConfig,
-) -> GenResult needs { qmd.gpu.Gpu } fails { qmd.error.Error } {
+) -> GenResult needs { qmd.infer.Infer } fails { qmd.error.Error } {
     provide { std.tasks.Tasks.Deterministic } {
         generate_text_impl(model, prompt, max_tokens, cfg, false)?
     }
@@ -1014,11 +1037,11 @@ pub fn generate_text_par(
     prompt: str,
     max_tokens: u64,
     cfg: qmd.sampler.SamplerConfig,
-) -> GenResult needs { std.tasks.Tasks, qmd.gpu.Gpu } fails { qmd.error.Error } {
+) -> GenResult needs { std.tasks.Tasks, qmd.infer.Infer } fails { qmd.error.Error } {
     generate_text_impl(model, prompt, max_tokens, cfg, true)?
 }
 
 /// Greedy sequential generation (argmax, no RNG draws).
-pub fn generate_greedy(model: Qwen3Model, prompt: str, max_tokens: u64) -> GenResult needs { qmd.gpu.Gpu } fails { qmd.error.Error } {
+pub fn generate_greedy(model: Qwen3Model, prompt: str, max_tokens: u64) -> GenResult needs { qmd.infer.Infer } fails { qmd.error.Error } {
     generate_text(model, prompt, max_tokens, qmd.sampler.SamplerConfig.greedy())?
 }

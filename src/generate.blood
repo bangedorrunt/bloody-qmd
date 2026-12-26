@@ -72,7 +72,7 @@ pub layer NoopGeneration: GenerationEngine {
 /// Honors `QMD_GENERATE_MODEL` (filename override), `QMD_MAX_TOKENS` (context
 /// limit override, clamped to the model context length), and the model cache
 /// path helpers in `qmd.model`.
-pub fn load_default_gguf() -> qmd.generate_graph.Qwen3Model needs { std.sys.Env, std.sys.Fs, qmd.gpu.Gpu } fails { qmd.error.Error } {
+pub fn load_default_gguf() -> qmd.generate_graph.Qwen3Model needs { std.sys.Env, std.sys.Fs, qmd.infer.Infer } fails { qmd.error.Error } {
     let model_name: str = match std.sys.Env.var("QMD_GENERATE_MODEL") {
         .Some(v) => v,
         .None => qmd.model.GENERATE.filename.clone(),
@@ -92,7 +92,7 @@ pub fn generate_with_model(
     max_tokens: u64,
     cfg: qmd.sampler.SamplerConfig,
     par: bool,
-) -> qmd.generate_graph.GenResult needs { std.tasks.Tasks, qmd.gpu.Gpu } fails { qmd.error.Error } {
+) -> qmd.generate_graph.GenResult needs { std.tasks.Tasks, qmd.infer.Infer } fails { qmd.error.Error } {
     qmd.generate_graph.generate_text_impl(model, prompt, max_tokens, cfg, par)?
 }
 
@@ -101,7 +101,7 @@ pub fn generate_text_with_model(
     model: qmd.generate_graph.Qwen3Model,
     prompt: str,
     max_tokens: u64,
-) -> str needs { qmd.gpu.Gpu } fails { qmd.error.Error } {
+) -> str needs { qmd.infer.Infer } fails { qmd.error.Error } {
     let res: qmd.generate_graph.GenResult = qmd.generate_graph.generate_text(
         model,
         prompt,
@@ -116,7 +116,7 @@ pub fn generate_text_with_model_par(
     model: qmd.generate_graph.Qwen3Model,
     prompt: str,
     max_tokens: u64,
-) -> str needs { std.tasks.Tasks, qmd.gpu.Gpu } fails { qmd.error.Error } {
+) -> str needs { std.tasks.Tasks, qmd.infer.Infer } fails { qmd.error.Error } {
     let res: qmd.generate_graph.GenResult = qmd.generate_graph.generate_text_par(
         model,
         prompt,
@@ -132,7 +132,7 @@ pub fn expand_query_with_model(
     model: qmd.generate_graph.Qwen3Model,
     query: str,
     include_lexical: bool,
-) -> Vec<qmd.search.Query> needs { qmd.gpu.Gpu } fails { qmd.error.Error } {
+) -> Vec<qmd.search.Query> needs { qmd.infer.Infer } fails { qmd.error.Error } {
     provide { std.tasks.Tasks.Deterministic } {
         expand_query_with_model_par(model, query, include_lexical)?
     }
@@ -143,7 +143,7 @@ pub fn expand_query_with_model_par(
     model: qmd.generate_graph.Qwen3Model,
     query: str,
     include_lexical: bool,
-) -> Vec<qmd.search.Query> needs { std.tasks.Tasks, qmd.gpu.Gpu } fails { qmd.error.Error } {
+) -> Vec<qmd.search.Query> needs { std.tasks.Tasks, qmd.infer.Infer } fails { qmd.error.Error } {
     let prompt: str = expand_prompt(query)
     let res: qmd.generate_graph.GenResult = qmd.generate_graph.generate_text_impl(
         model,
@@ -156,7 +156,7 @@ pub fn expand_query_with_model_par(
 }
 
 /// GGUF-backed generation engine using the sequential Qwen3 graph.
-pub layer GgufGenerationSeq(engine: qmd.generate_graph.Qwen3Model): GenerationEngine needs { qmd.gpu.Gpu } {
+pub layer GgufGenerationSeq(engine: qmd.generate_graph.Qwen3Model): GenerationEngine needs { qmd.infer.Infer } {
     fn generate(prompt: str, max_tokens: u64) -> str fails { qmd.error.Error } {
         qmd.generate.generate_text_with_model(engine, prompt, max_tokens)?
     }
@@ -167,7 +167,7 @@ pub layer GgufGenerationSeq(engine: qmd.generate_graph.Qwen3Model): GenerationEn
 }
 
 /// GGUF-backed generation engine using row-parallel matmuls.
-pub layer GgufGeneration(engine: qmd.generate_graph.Qwen3Model): GenerationEngine needs { std.tasks.Tasks, qmd.gpu.Gpu } {
+pub layer GgufGeneration(engine: qmd.generate_graph.Qwen3Model): GenerationEngine needs { std.tasks.Tasks, qmd.infer.Infer } {
     fn generate(prompt: str, max_tokens: u64) -> str fails { qmd.error.Error } {
         qmd.generate.generate_text_with_model_par(engine, prompt, max_tokens)?
     }

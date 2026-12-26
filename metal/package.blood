@@ -17,7 +17,7 @@ Package {
         }
     }
     batches: [
-        Batch { name: "metal", include: ["*.blood"], exclude: ["*_tests.blood"] }
-        Batch { name: "tests", marks: [.Test, .Leaf], include: ["*_tests.blood"] }
+        Batch { name: "metal", include: ["metal/*.blood"], exclude: ["metal/*_tests.blood"] }
+        Batch { name: "tests", marks: [.Test, .Leaf], include: ["metal/*_tests.blood"] }
     ]
 }

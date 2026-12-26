@@ -86,7 +86,7 @@ pub struct GemmaModel {
     pub dense_2_fast: Option<qmd.quant.FastWeight>
     pub dense_3_fast: Option<qmd.quant.FastWeight>
     pub layers: Vec<LayerSpans>
-    pub gpu_model: u64
+    pub infer_model: u64
 }
 
 /// Precomputed NEOX RoPE cos/sin table for one base and sequence length.
@@ -486,86 +486,100 @@ priv fn prepare_span(all: [u8], span: TensorSpan, in_dim: u64, out_dim: u64) -> 
     qmd.quant.prepare_weight(span.ggml_type, bytes, in_dim, out_dim)
 }
 
-priv fn upload_gemma_span(all: [u8], span: TensorSpan, in_dim: u64, out_dim: u64) -> u64 needs { qmd.gpu.Gpu } {
-    let w: [u8] = all[span.offset..span.offset + span.len]
-    qmd.gpu.Gpu.upload_f16(span.ggml_type, in_dim, out_dim, w)
-}
-
-priv fn register_gemma_gpu(model: GemmaModel) -> u64 needs { qmd.gpu.Gpu } {
-    if !qmd.gpu.Gpu.available() {
-        return 0u64
+priv fn try_load_gemma_mmap(path: str) -> Option<GemmaModel> needs { std.sys.Fs, qmd.infer.Infer } fails { qmd.error.Error } {
+    if !qmd.infer.Infer.available() {
+        return .None
     }
-    let cfg: GemmaConfig = model.cfg
-    let q_dim: u64 = cfg.n_heads * cfg.head_dim
-    let kv_dim: u64 = cfg.n_kv_heads * cfg.head_dim
-    if cfg.embd % 64u64 != 0u64 || cfg.ffn % 64u64 != 0u64 || q_dim % 64u64 != 0u64 || kv_dim % 64u64 != 0u64
-        || cfg.head_dim % 32u64 != 0u64 || cfg.head_dim < 32u64 || cfg.head_dim > 256u64
-        || (model.dense_2 is .Some(_) && (cfg.dense_2_in % 64u64 != 0u64 || cfg.dense_2_out % 64u64 != 0u64 || cfg.dense_3_in % 64u64 != 0u64 || cfg.dense_3_out % 64u64 != 0u64)) {
-        return 0u64
+    let header: qmd.gguf_loader.Header = qmd.gguf_loader.load_header_with(path)?
+    let arch: str = header.meta.arch.clone()
+    if arch != "gemma-embedding" {
+        fail qmd.error.Error.Model("unsupported architecture: ${arch}")
     }
-    let all: [u8] = model.file.data.view_of()
-    let spans: Vec<qmd.gpu.UploadF16Span> = Vec.with_capacity(3u64 + cfg.block_count * 7u64)
-    spans.push(qmd.gpu.UploadF16Span { offset: model.token_embd.offset, len: model.token_embd.len, kind: model.token_embd.ggml_type, in_dim: cfg.embd, out_dim: model.token_embd.dims[1] })
-    match model.dense_2 {
-        .Some(d2) => spans.push(qmd.gpu.UploadF16Span { offset: d2.offset, len: d2.len, kind: d2.ggml_type, in_dim: cfg.dense_2_in, out_dim: cfg.dense_2_out }),
-        .None => (),
+    let hbytes: Vec<u8> = qmd.gguf_loader.read_header_bytes_with(path, header)?
+    let vocab: qmd.tokenizer.Vocab = qmd.tokenizer.load_vocab(hbytes, header.info)?
+    let embd: u64 = header.meta.embedding_length
+    let heads: u64 = header.meta.head_count
+    let heads_kv: u64 = header.meta.head_count_kv
+    let head_dim: u64 = if header.meta.key_length > 0u64 {
+        header.meta.key_length
+    } else if heads > 0u64 {
+        embd / heads
+    } else {
+        0u64
     }
-    match model.dense_3 {
-        .Some(d3) => spans.push(qmd.gpu.UploadF16Span { offset: d3.offset, len: d3.len, kind: d3.ggml_type, in_dim: cfg.dense_3_in, out_dim: cfg.dense_3_out }),
-        .None => (),
+    let cfg: GemmaConfig = GemmaConfig {
+        block_count: header.meta.block_count,
+        embd,
+        ffn: header.meta.feed_forward_length,
+        n_heads: heads,
+        n_kv_heads: heads_kv,
+        head_dim,
+        context_length: header.meta.context_length,
+        rope_base: header.meta.rope_freq_base,
+        rope_base_swa: header.meta.rope_freq_base_swa,
+        rms_eps: header.meta.rms_epsilon,
+        sliding_window: header.meta.sliding_window,
+        dense_2_in: header.meta.dense_2_feat_in,
+        dense_2_out: header.meta.dense_2_feat_out,
+        dense_3_in: header.meta.dense_3_feat_in,
+        dense_3_out: header.meta.dense_3_feat_out,
     }
+    if cfg.block_count == 0u64 || cfg.embd == 0u64 || cfg.n_heads == 0u64 || cfg.n_kv_heads == 0u64
+        || cfg.head_dim == 0u64 || cfg.ffn == 0u64 || cfg.n_heads % cfg.n_kv_heads != 0u64 {
+        fail qmd.error.Error.Model("invalid gemma-embedding dimensions")
+    }
+    let token_embd: TensorSpan = require_span(header, "token_embd.weight")?
+    let output_norm_span: TensorSpan = require_span(header, "output_norm.weight")?
+    let dense_2: Option<TensorSpan> = span_of(header, "dense_2.weight")
+    let dense_3: Option<TensorSpan> = span_of(header, "dense_3.weight")
+    let layers_layout: Vec<qmd.infer.GemmaInferLayer> = Vec.with_capacity(cfg.block_count)
     for il in 0..cfg.block_count {
-        let layer = model.layers[il]
-        spans.push(qmd.gpu.UploadF16Span { offset: layer.attn_q.offset, len: layer.attn_q.len, kind: layer.attn_q.ggml_type, in_dim: cfg.embd, out_dim: q_dim })
-        spans.push(qmd.gpu.UploadF16Span { offset: layer.attn_k.offset, len: layer.attn_k.len, kind: layer.attn_k.ggml_type, in_dim: cfg.embd, out_dim: kv_dim })
-        spans.push(qmd.gpu.UploadF16Span { offset: layer.attn_v.offset, len: layer.attn_v.len, kind: layer.attn_v.ggml_type, in_dim: cfg.embd, out_dim: kv_dim })
-        spans.push(qmd.gpu.UploadF16Span { offset: layer.attn_output.offset, len: layer.attn_output.len, kind: layer.attn_output.ggml_type, in_dim: q_dim, out_dim: cfg.embd })
-        spans.push(qmd.gpu.UploadF16Span { offset: layer.ffn_gate.offset, len: layer.ffn_gate.len, kind: layer.ffn_gate.ggml_type, in_dim: cfg.embd, out_dim: cfg.ffn })
-        spans.push(qmd.gpu.UploadF16Span { offset: layer.ffn_up.offset, len: layer.ffn_up.len, kind: layer.ffn_up.ggml_type, in_dim: cfg.embd, out_dim: cfg.ffn })
-        spans.push(qmd.gpu.UploadF16Span { offset: layer.ffn_down.offset, len: layer.ffn_down.len, kind: layer.ffn_down.ggml_type, in_dim: cfg.ffn, out_dim: cfg.embd })
+        let p: str = "blk.${il}."
+        let attn_norm_span: TensorSpan = require_span(header, "${p}attn_norm.weight")?
+        let attn_q_norm_span: TensorSpan = require_span(header, "${p}attn_q_norm.weight")?
+        let attn_k_norm_span: TensorSpan = require_span(header, "${p}attn_k_norm.weight")?
+        let post_attention_norm_span: TensorSpan = require_span(header, "${p}post_attention_norm.weight")?
+        let ffn_norm_span: TensorSpan = require_span(header, "${p}ffn_norm.weight")?
+        let post_ffw_norm_span: TensorSpan = require_span(header, "${p}post_ffw_norm.weight")?
+        let aq: TensorSpan = require_span(header, "${p}attn_q.weight")?
+        let ak: TensorSpan = require_span(header, "${p}attn_k.weight")?
+        let av: TensorSpan = require_span(header, "${p}attn_v.weight")?
+        let ao: TensorSpan = require_span(header, "${p}attn_output.weight")?
+        let fg: TensorSpan = require_span(header, "${p}ffn_gate.weight")?
+        let fu: TensorSpan = require_span(header, "${p}ffn_up.weight")?
+        let fd: TensorSpan = require_span(header, "${p}ffn_down.weight")?
+        layers_layout.push(qmd.infer.GemmaInferLayer {
+            attn_norm: attn_norm_span.offset,
+            attn_q: qmd.infer.WRef { off: aq.offset, kind: aq.ggml_type },
+            attn_k: qmd.infer.WRef { off: ak.offset, kind: ak.ggml_type },
+            attn_v: qmd.infer.WRef { off: av.offset, kind: av.ggml_type },
+            attn_output: qmd.infer.WRef { off: ao.offset, kind: ao.ggml_type },
+            attn_q_norm: attn_q_norm_span.offset,
+            attn_k_norm: attn_k_norm_span.offset,
+            post_attention_norm: post_attention_norm_span.offset,
+            ffn_norm: ffn_norm_span.offset,
+            ffn_gate: qmd.infer.WRef { off: fg.offset, kind: fg.ggml_type },
+            ffn_up: qmd.infer.WRef { off: fu.offset, kind: fu.ggml_type },
+            ffn_down: qmd.infer.WRef { off: fd.offset, kind: fd.ggml_type },
+            post_ffw_norm: post_ffw_norm_span.offset,
+        })
     }
-    let bh: Vec<u64> = qmd.gpu.Gpu.upload_f16_batch(all, spans)
-    let expected: u64 = 1u64 + (if model.dense_2 is .Some(_) { 1u64 } else { 0u64 }) + (if model.dense_3 is .Some(_) { 1u64 } else { 0u64 }) + cfg.block_count * 7u64
-    if bh.len() != expected {
-        return 0u64
+    let max_tokens: u64 = if cfg.context_length > 0u64 { cfg.context_length } else { 2048u64 }
+    let zero_w: qmd.infer.WRef = qmd.infer.WRef { off: 0u64, kind: 0u32 }
+    let layout: qmd.infer.GemmaInferLayout = qmd.infer.GemmaInferLayout {
+        token_embd: qmd.infer.WRef { off: token_embd.offset, kind: token_embd.ggml_type },
+        output_norm: output_norm_span.offset,
+        dense_2: match dense_2 {
+            .Some(d2) => qmd.infer.WRef { off: d2.offset, kind: d2.ggml_type },
+            .None => zero_w,
+        },
+        dense_3: match dense_3 {
+            .Some(d3) => qmd.infer.WRef { off: d3.offset, kind: d3.ggml_type },
+            .None => zero_w,
+        },
+        layers: layers_layout,
     }
-    let handles: Vec<u64> = Vec.with_capacity(4u64 + cfg.block_count * 13u64 + 4u64)
-    let hi: u64 = 0u64
-    handles.push(bh[hi])
-    hi += 1u64
-    handles.push(qmd.gpu.Gpu.upload_vec(model.output_norm))
-    match model.dense_2 {
-        .Some(_) => { handles.push(bh[hi]); hi += 1u64 },
-        .None => handles.push(0u64),
-    }
-    match model.dense_3 {
-        .Some(_) => { handles.push(bh[hi]); hi += 1u64 },
-        .None => handles.push(0u64),
-    }
-    for il in 0..cfg.block_count {
-        let layer = model.layers[il]
-        handles.push(qmd.gpu.Gpu.upload_vec(layer.attn_norm))
-        handles.push(bh[hi]); hi += 1u64
-        handles.push(bh[hi]); hi += 1u64
-        handles.push(bh[hi]); hi += 1u64
-        handles.push(bh[hi]); hi += 1u64
-        handles.push(qmd.gpu.Gpu.upload_vec(layer.attn_q_norm))
-        handles.push(qmd.gpu.Gpu.upload_vec(layer.attn_k_norm))
-        handles.push(qmd.gpu.Gpu.upload_vec(layer.post_attention_norm))
-        handles.push(qmd.gpu.Gpu.upload_vec(layer.ffn_norm))
-        handles.push(bh[hi]); hi += 1u64
-        handles.push(bh[hi]); hi += 1u64
-        handles.push(bh[hi]); hi += 1u64
-        handles.push(qmd.gpu.Gpu.upload_vec(layer.post_ffw_norm))
-    }
-    let max_seq: u64 = model.max_tokens
-    let swa: RopeTable = build_rope_table(cfg.rope_base_swa, max_seq, cfg.head_dim)
-    let full: RopeTable = build_rope_table(cfg.rope_base, max_seq, cfg.head_dim)
-    handles.push(qmd.gpu.Gpu.upload_vec(swa.cos))
-    handles.push(qmd.gpu.Gpu.upload_vec(swa.sin))
-    handles.push(qmd.gpu.Gpu.upload_vec(full.cos))
-    handles.push(qmd.gpu.Gpu.upload_vec(full.sin))
-    let gcfg = qmd.gpu.GemmaGpuCfg {
+    let icfg: qmd.infer.GemmaInferCfg = qmd.infer.GemmaInferCfg {
         block_count: cfg.block_count,
         embd: cfg.embd,
         ffn: cfg.ffn,
@@ -578,13 +592,44 @@ priv fn register_gemma_gpu(model: GemmaModel) -> u64 needs { qmd.gpu.Gpu } {
         dense_2_out: cfg.dense_2_out,
         dense_3_in: cfg.dense_3_in,
         dense_3_out: cfg.dense_3_out,
-        max_seq,
-        has_dense: model.dense_2 is .Some(_),
+        max_seq: max_tokens,
+        has_dense: dense_2 is .Some(_),
+        rope_base: cfg.rope_base,
+        rope_base_swa: cfg.rope_base_swa,
     }
-    qmd.gpu.Gpu.gemma_register(gcfg, handles)
+    let im: u64 = qmd.infer.Infer.gemma_register(path, icfg, layout)
+    if im == 0u64 {
+        return .None
+    }
+    let file: qmd.gguf_loader.ModelFile = qmd.gguf_loader.ModelFile { path: path.clone(), header, data: hbytes }
+    .Some(GemmaModel {
+        path: path.clone(),
+        file,
+        vocab,
+        cfg,
+        max_tokens,
+        token_embd,
+        output_norm: [],
+        dense_2,
+        dense_3,
+        dense_2_fast: .None,
+        dense_3_fast: .None,
+        layers: [],
+        infer_model: im,
+    })
 }
 
-pub fn load_gemma_with(path: str) -> GemmaModel needs { std.sys.Fs, qmd.gpu.Gpu } fails { qmd.error.Error } {
+/// Load an EmbeddingGemma model, preferring the zero-copy mmap engine.
+pub fn load_gemma_with(path: str) -> GemmaModel needs { std.sys.Fs, qmd.infer.Infer } fails { qmd.error.Error } {
+    match try_load_gemma_mmap(path)? {
+        .Some(m) => return m,
+        .None => (),
+    }
+    load_gemma_full_with(path)?
+}
+
+/// Load an EmbeddingGemma model into memory for the pure-Blood CPU path.
+priv fn load_gemma_full_with(path: str) -> GemmaModel needs { std.sys.Fs } fails { qmd.error.Error } {
     let file: qmd.gguf_loader.ModelFile = qmd.gguf_loader.load_with(path)?
     let arch: str = file.header.meta.arch.clone()
     if arch != "gemma-embedding" {
@@ -689,10 +734,9 @@ pub fn load_gemma_with(path: str) -> GemmaModel needs { std.sys.Fs, qmd.gpu.Gpu 
         dense_2_fast,
         dense_3_fast,
         layers,
-        gpu_model: 0u64,
+        infer_model: 0u64,
     }
-    let gm: u64 = register_gemma_gpu(model)
-    GemmaModel { gpu_model: gm, ..model }
+    model
 }
 
 /// Tokenize text for embedding with `add_special=true, parse_special=true`,
@@ -780,16 +824,16 @@ pub fn apply_dense_head(model: GemmaModel, pooled: [f32]) -> Vec<f32> fails { qm
 
 /// Run the EmbeddingGemma graph over token IDs. `par` selects row-parallel
 /// matmuls (requires `std.tasks.Tasks`).
-pub fn embed_tokens_impl(model: GemmaModel, tokens: [u64], par: bool, two_pass: bool) -> Vec<f32> needs { std.tasks.Tasks, qmd.gpu.Gpu } fails { qmd.error.Error } {
+pub fn embed_tokens_impl(model: GemmaModel, tokens: [u64], par: bool, two_pass: bool) -> Vec<f32> needs { std.tasks.Tasks, qmd.infer.Infer } fails { qmd.error.Error } {
     let seq_len: u64 = tokens.len()
     if seq_len == 0u64 {
         fail qmd.error.Error.Model("empty token sequence")
     }
-    if model.gpu_model > 0u64 && seq_len <= model.max_tokens {
+    if model.infer_model > 0u64 && seq_len <= model.max_tokens {
         let out_dim: u64 = if model.dense_2 is .Some(_) { model.cfg.dense_3_out } else { model.cfg.embd }
         let out_v: Vec<f32> = zeros_f32(out_dim)
         let od: [f32] = out_v.slice_mut(0u64, out_dim)
-        if qmd.gpu.Gpu.gemma_forward(model.gpu_model, tokens, mut od) {
+        if qmd.infer.Infer.gemma_forward(model.infer_model, tokens, mut od) {
             return out_v
         }
     }
@@ -1102,30 +1146,30 @@ pub fn embed_tokens_impl(model: GemmaModel, tokens: [u64], par: bool, two_pass: 
 }
 
 /// Run the graph sequentially (no task pool).
-pub fn embed_tokens(model: GemmaModel, tokens: [u64]) -> Vec<f32> needs { qmd.gpu.Gpu } fails { qmd.error.Error } {
+pub fn embed_tokens(model: GemmaModel, tokens: [u64]) -> Vec<f32> needs { qmd.infer.Infer } fails { qmd.error.Error } {
     provide { std.tasks.Tasks.Deterministic } {
         embed_tokens_impl(model, tokens, false, true)?
     }
 }
 
 /// Run the graph with row-parallel matmuls.
-pub fn embed_tokens_par(model: GemmaModel, tokens: [u64]) -> Vec<f32> needs { std.tasks.Tasks, qmd.gpu.Gpu } fails { qmd.error.Error } {
+pub fn embed_tokens_par(model: GemmaModel, tokens: [u64]) -> Vec<f32> needs { std.tasks.Tasks, qmd.infer.Infer } fails { qmd.error.Error } {
     embed_tokens_impl(model, tokens, true, true)?
 }
 
 /// Embed pre-formatted text with an explicit token limit.
-pub fn embed_formatted_with_max(model: GemmaModel, text: str, max_tokens: u64) -> Vec<f32> needs { qmd.gpu.Gpu } fails { qmd.error.Error } {
+pub fn embed_formatted_with_max(model: GemmaModel, text: str, max_tokens: u64) -> Vec<f32> needs { qmd.infer.Infer } fails { qmd.error.Error } {
     let tokens: Vec<u64> = tokenize_for_embed(model, text, max_tokens)?
     embed_tokens(model, tokens)?
 }
 
 /// Embed pre-formatted text using the model's token limit.
-pub fn embed_formatted(model: GemmaModel, text: str) -> Vec<f32> needs { qmd.gpu.Gpu } fails { qmd.error.Error } {
+pub fn embed_formatted(model: GemmaModel, text: str) -> Vec<f32> needs { qmd.infer.Infer } fails { qmd.error.Error } {
     embed_formatted_with_max(model, text, model.max_tokens)?
 }
 
 /// Embed pre-formatted text with row-parallel matmuls.
-pub fn embed_formatted_par(model: GemmaModel, text: str) -> Vec<f32> needs { std.tasks.Tasks, qmd.gpu.Gpu } fails { qmd.error.Error } {
+pub fn embed_formatted_par(model: GemmaModel, text: str) -> Vec<f32> needs { std.tasks.Tasks, qmd.infer.Infer } fails { qmd.error.Error } {
     let tokens: Vec<u64> = tokenize_for_embed(model, text, model.max_tokens)?
     embed_tokens_par(model, tokens)?
 }
@@ -1133,7 +1177,7 @@ pub fn embed_formatted_par(model: GemmaModel, text: str) -> Vec<f32> needs { std
 /// Embed a document with the qmd document prefix (single-pass Q8_0
 /// activations: document vectors only need cosine parity, not query-score
 /// parity, so the cheaper kernel is used).
-pub fn embed_document(model: GemmaModel, text: str, title: Option<str>) -> Vec<f32> needs { qmd.gpu.Gpu } fails { qmd.error.Error } {
+pub fn embed_document(model: GemmaModel, text: str, title: Option<str>) -> Vec<f32> needs { qmd.infer.Infer } fails { qmd.error.Error } {
     let formatted: str = qmd.embed.fmt_document(text, title)
     let tokens: Vec<u64> = tokenize_for_embed(model, formatted, model.max_tokens)?
     provide { std.tasks.Tasks.Deterministic } {
@@ -1142,21 +1186,21 @@ pub fn embed_document(model: GemmaModel, text: str, title: Option<str>) -> Vec<f
 }
 
 /// Embed a query with the qmd query prefix.
-pub fn embed_query(model: GemmaModel, query: str) -> Vec<f32> needs { qmd.gpu.Gpu } fails { qmd.error.Error } {
+pub fn embed_query(model: GemmaModel, query: str) -> Vec<f32> needs { qmd.infer.Infer } fails { qmd.error.Error } {
     let formatted: str = qmd.embed.fmt_query(query)
     embed_formatted(model, formatted)?
 }
 
 /// Embed a document with row-parallel matmuls (single-pass Q8_0
 /// activations; see `embed_document`).
-pub fn embed_document_par(model: GemmaModel, text: str, title: Option<str>) -> Vec<f32> needs { std.tasks.Tasks, qmd.gpu.Gpu } fails { qmd.error.Error } {
+pub fn embed_document_par(model: GemmaModel, text: str, title: Option<str>) -> Vec<f32> needs { std.tasks.Tasks, qmd.infer.Infer } fails { qmd.error.Error } {
     let formatted: str = qmd.embed.fmt_document(text, title)
     let tokens: Vec<u64> = tokenize_for_embed(model, formatted, model.max_tokens)?
     embed_tokens_impl(model, tokens, true, false)?
 }
 
 /// Embed a query with row-parallel matmuls.
-pub fn embed_query_par(model: GemmaModel, query: str) -> Vec<f32> needs { std.tasks.Tasks, qmd.gpu.Gpu } fails { qmd.error.Error } {
+pub fn embed_query_par(model: GemmaModel, query: str) -> Vec<f32> needs { std.tasks.Tasks, qmd.infer.Infer } fails { qmd.error.Error } {
     let formatted: str = qmd.embed.fmt_query(query)
     embed_formatted_par(model, formatted)?
 }
