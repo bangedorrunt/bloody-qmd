@@ -51,11 +51,10 @@ behavior.
 - Blood 0.0.23 (`export PATH="$HOME/.blood/bin:$PATH"`).
 - No other runtime dependencies. `pkg/yaml`, `pkg/verify`, `pkg/bsqlite`,
   `pkg/fuzzy`, `pkg/http`, `pkg/gguf`, `pkg/walk`, `pkg/csv`, `pkg/toml`, the
-  `metal` package (blood-metal, pinned Git dependency
-  `github:bangedorrunt/bloody-qmd@251e212b7383988df2baa104a056b724c8ebc72a` path
-  `metal`, `allow_ffi: true`, macOS Metal/Foundation shim in `metal/shim/`; the
-  package is a Git dep so `qmd` itself can be fetched as a dependency, and its
-  23 tests run in its own workspace via `cd metal && blood test`), and the `mcp`
+  `metal` package (blood-metal, local workspace member `metal/`, `allow_ffi:
+  true`, macOS Metal/Foundation shim in `metal/shim/`; adds `Device.map_file`
+  for zero-copy GGUF mmap buffers, and its 23 tests run with the root
+  workspace via `blood test`), and the `mcp`
   package (blood-mcp, pinned Git dependency
   `github:bangedorrunt/blood-mcp@e48473ef16a32a9a0170008708982534a6f87d1c`) are
   resolved from the Blood package registry/Git (cached under `.blood/pkgs/`).
@@ -74,8 +73,7 @@ behavior.
 export PATH="$HOME/.blood/bin:$PATH"
 
 blood check          # type/ownership/effect check
-blood test           # 498 tests (unit, property, fixture, model conformance, mutation, CLI/MCP, GPU)
-(cd metal && blood test)  # 23 metal package tests (separate workspace)
+blood test           # 516 tests (unit, property, fixture, model conformance, mutation, CLI/MCP, GPU, metal)
 blood lint src cli/src   # exit 0 (advice only)
 blood build          # builds ./qmd
 ./qmd --version      # qmd 1.3.0
@@ -114,9 +112,9 @@ do not invent new behavior.
 
 | Path | Contents |
 | --- | --- |
-| `workspace.blood` | Workspace members: root library package and `cli`. |
-| `package.blood` | Root package `qmd` (library): deps `yaml`, `verify`, `bsqlite`, `fuzzy`, `http`, `gguf`, and `mcp` (blood-mcp Git dep pinned in `package.lock`); batches `qmd` and `tests`. |
-| `cli/package.blood` | Binary package `qmd_cli`, entry `qmd.main`, depends on root `qmd` via `.Path { path: ".." }` and `mcp`. |
+| `workspace.blood` | Workspace members: root library package, `cli`, and `metal`. |
+| `package.blood` | Root package `qmd` (library): deps `yaml`, `verify`, `bsqlite`, `fuzzy`, `http`, `gguf`, `metal` (local path `metal`), and `mcp` (blood-mcp Git dep pinned in `package.lock`); batches `qmd` and `tests`. |
+| `cli/package.blood` | Binary package `qmd_cli`, entry `qmd.main`, depends on root `qmd` via `.Path { path: ".." }`, `metal` via `.Path { path: "../metal" }`, and `mcp`. |
 | `cli/src/main.blood` | `qmd.main` entry: provides host/HTTP layers, parses args, runs phase 1, and wires engine layers per command branch. |
 | `src/engine.blood` | Engine facade: `EmbedChoice`/`GenerateChoice`/`RerankChoice`, `EnginePlan`, model-name env overrides, availability checks, pure `plan`, remote drivers, `EmbedSource`/`GenerateSource`/`RerankSource`, `build_*_source`, `NoopTransport`, and `FacadeEmbedding`/`FacadeRerank`/`FacadeGeneration` layers. |
 | `src/cli/help.blood` | Generated clap-compatible help/usage/version text for all 41 command paths (`help_text`, `usage_line`, `usage_required`, `version_text`). |
