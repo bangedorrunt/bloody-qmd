@@ -74,7 +74,7 @@ test "engine: availability checks the model cache" {
 test "engine: facade embedding remote uses transport and formats query/document" {
     provide { std.tasks.Tasks.Deterministic, qmd.engine_tests.FakeTransport("{\"data\":[{\"embedding\":[0.25,0.75]}]}") } {
         let src: qmd.engine.EmbedSource = qmd.engine.EmbedSource.Remote(qmd.models.engine.RemoteDriver.new("https://api.example/v1", .Some("k"), "m"))
-        provide { qmd.gpu.Gpu.Cpu, qmd.engine.FacadeEmbedding(src) } {
+        provide { qmd.infer.Infer.Cpu, qmd.engine.FacadeEmbedding(src) } {
             let v: Vec<f32> = qmd.embed.EmbeddingEngine.embed_query("hello")?
             assert v.len() == 2u64
             assert v[0] == 0.25f32
@@ -87,7 +87,7 @@ test "engine: facade embedding remote uses transport and formats query/document"
 
 test "engine: facade embedding none fails" {
     provide { std.tasks.Tasks.Deterministic, qmd.engine.NoopTransport } {
-        provide { qmd.gpu.Gpu.Cpu, qmd.engine.FacadeEmbedding(qmd.engine.EmbedSource.None) } {
+        provide { qmd.infer.Infer.Cpu, qmd.engine.FacadeEmbedding(qmd.engine.EmbedSource.None) } {
             let r = try qmd.embed.EmbeddingEngine.embed_query("hello")
             assert r is .Err
             let r2 = try qmd.embed.EmbeddingEngine.embed_document("body", .None)
@@ -99,7 +99,7 @@ test "engine: facade embedding none fails" {
 test "engine: facade generation remote and none" {
     provide { std.tasks.Tasks.Deterministic, qmd.engine_tests.FakeTransport("{\"choices\":[{\"message\":{\"content\":\"lex: alpha\\nvec: alpha beta\"}}]}") } {
         let src: qmd.engine.GenerateSource = qmd.engine.GenerateSource.Remote(qmd.models.engine.RemoteDriver.new("https://api.example/v1", .None, "m"))
-        provide { qmd.engine.FacadeGeneration(src), qmd.gpu.Gpu.Cpu, std.sys.Env.Empty, std.sys.MemFs, std.sys.Stdio.Capture } {
+        provide { qmd.engine.FacadeGeneration(src), qmd.infer.Infer.Cpu, std.sys.Env.Empty, std.sys.MemFs, std.sys.Stdio.Capture } {
             let text: str = qmd.generate.GenerationEngine.generate("prompt", 16u64)?
             assert text == "lex: alpha\nvec: alpha beta"
             let qs: Vec<qmd.search.Query> = qmd.generate.GenerationEngine.expand_query("alpha", true)?
@@ -107,7 +107,7 @@ test "engine: facade generation remote and none" {
         }
     }
     provide { std.tasks.Tasks.Deterministic, qmd.engine.NoopTransport } {
-        provide { qmd.engine.FacadeGeneration(qmd.engine.GenerateSource.None), qmd.gpu.Gpu.Cpu, std.sys.Env.Empty, std.sys.MemFs, std.sys.Stdio.Capture } {
+        provide { qmd.engine.FacadeGeneration(qmd.engine.GenerateSource.None), qmd.infer.Infer.Cpu, std.sys.Env.Empty, std.sys.MemFs, std.sys.Stdio.Capture } {
             let text: str = qmd.generate.GenerationEngine.generate("prompt", 16u64)?
             assert text == ""
             let qs: Vec<qmd.search.Query> = qmd.generate.GenerationEngine.expand_query("alpha", true)?
@@ -118,7 +118,7 @@ test "engine: facade generation remote and none" {
 
 test "engine: facade rerank none returns empty" {
     provide { std.tasks.Tasks.Deterministic } {
-        provide { qmd.gpu.Gpu.Cpu, qmd.engine.FacadeRerank(qmd.engine.RerankSource.None) } {
+        provide { qmd.infer.Infer.Cpu, qmd.engine.FacadeRerank(qmd.engine.RerankSource.None) } {
             let out: Vec<qmd.rerank.Scored> = qmd.rerank.RerankEngine.rerank("q", [qmd.rerank.RerankCandidate { key: "a", text: "b" }])?
             assert out.len() == 0u64
         }
@@ -133,7 +133,7 @@ test "engine: noop transport fails" {
 }
 
 test "engine: build sources for none, remote, and missing local" {
-    provide { std.sys.Env.Test, std.sys.MemFs, std.sys.Process.Test, qmd.gpu.Gpu.Cpu } {
+    provide { std.sys.Env.Test, std.sys.MemFs, std.sys.Process.Test, qmd.infer.Infer.Cpu } {
         std.sys.Env.Test.set("HOME", "/home/u")
         std.sys.Env.Test.set("LLM_CACHE_DIR", "/models")
         let cfg = qmd.config.LlmConfig { mode: .Local }

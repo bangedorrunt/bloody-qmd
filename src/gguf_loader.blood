@@ -336,6 +336,18 @@ pub fn load_header_with(path: str) -> Header needs { std.sys.Fs } fails { qmd.er
     }
 }
 
+/// Read the GGUF header prefix (metadata and tensor table) from disk.
+pub fn read_header_bytes_with(path: str, header: Header) -> Vec<u8> needs { std.sys.Fs } fails { qmd.error.Error } {
+    let len: u64 = header.info.header_end
+    let fd: std.os.Fd = try { std.sys.Fs.open(path, std.sys.OpenHow.Read)? } catch {
+        std.sys.IoError { .. } => fail qmd.error.Error.Io("cannot open model: ${path}"),
+    }
+    defer std.sys.Fs.close_quiet(move fd)
+    try { std.sys.Fs.read_exact_at(fd, 0u64, len)? } catch {
+        std.sys.IoError { .. } => fail qmd.error.Error.Io("cannot read model header: ${path}"),
+    }
+}
+
 /// Load a whole GGUF model into memory.
 pub fn load_with(path: str) -> ModelFile needs { std.sys.Fs } fails { qmd.error.Error } {
     let data: Vec<u8> = try {

@@ -718,6 +718,25 @@ pub fn Device.new_buffer_no_copy(d: Device, address: u64, length: u64, mode: Sto
     Buffer { handle }
 }
 
+/// A read-only file mapping wrapped in a shared no-copy Metal buffer. The
+/// buffer owns the mapping; keep it alive while any GPU work reads it.
+pub struct MappedFile {
+    pub buffer: Buffer
+    pub len: u64
+}
+
+/// Maps `path` read-only and wraps it in a shared no-copy buffer. No bytes are
+/// copied: the GPU reads the mapped pages directly.
+pub fn Device.map_file(d: Device, path: str) -> MappedFile needs { MetalSys } fails { Error } {
+    let handle: u64 = 0
+    let len: u64 = 0
+    let rc: i32 = MetalSys.bm_map_file(d.handle, path, mut handle, mut len)
+    if rc != 0 {
+        fail take_error()
+    }
+    MappedFile { buffer: Buffer { handle }, len }
+}
+
 pub fn Buffer.storage_mode(b: Buffer) -> StorageMode needs { MetalSys } {
     if MetalSys.bm_buffer_storage_mode(b.handle) == 1u32 { StorageMode.Private } else { StorageMode.Shared }
 }

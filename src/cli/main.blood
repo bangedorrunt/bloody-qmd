@@ -114,7 +114,7 @@ priv fn embed_context_error(context: str, e: qmd.error.Error) -> qmd.error.Error
     qmd.error.Error.Context("${context}: ${qmd.error.Error.message(e)}")
 }
 
-pub fn build_semantic() -> EngineBuild needs { std.sys.Env, std.sys.Fs, std.sys.Process, qmd.gpu.Gpu } fails { qmd.error.Error } {
+pub fn build_semantic() -> EngineBuild needs { std.sys.Env, std.sys.Fs, std.sys.Process, qmd.infer.Infer } fails { qmd.error.Error } {
     let llm_cfg: qmd.config.LlmConfig = qmd.config.load_llm_config()
     let plan: qmd.engine.EnginePlan = qmd.engine.plan(
         llm_cfg,
@@ -160,7 +160,7 @@ pub fn build_semantic() -> EngineBuild needs { std.sys.Env, std.sys.Fs, std.sys.
     EngineBuild { embed, generate, rerank, notes }
 }
 
-pub fn build_embed_only(context: str) -> EngineBuild needs { std.sys.Env, std.sys.Fs, std.sys.Process, qmd.gpu.Gpu } fails { qmd.error.Error } {
+pub fn build_embed_only(context: str) -> EngineBuild needs { std.sys.Env, std.sys.Fs, std.sys.Process, qmd.infer.Infer } fails { qmd.error.Error } {
     let llm_cfg: qmd.config.LlmConfig = qmd.config.load_llm_config()
     let plan: qmd.engine.EnginePlan = qmd.engine.plan(
         llm_cfg,
@@ -187,7 +187,7 @@ pub fn build_embed_only(context: str) -> EngineBuild needs { std.sys.Env, std.sy
     }
 }
 
-pub fn build_mcp_http() -> EngineBuild needs { std.sys.Env, std.sys.Fs, std.sys.Process, qmd.gpu.Gpu } fails { qmd.error.Error } {
+pub fn build_mcp_http() -> EngineBuild needs { std.sys.Env, std.sys.Fs, std.sys.Process, qmd.infer.Infer } fails { qmd.error.Error } {
     let llm_cfg: qmd.config.LlmConfig = qmd.config.load_llm_config()
     let plan: qmd.engine.EnginePlan = qmd.engine.plan(
         llm_cfg,
@@ -230,7 +230,7 @@ pub fn run_mcp_http_compat(
     cfg: qmd.collections.Config,
     home: Option<str>,
     busy_ms: u64,
-) -> () needs { std.sys.Env, std.sys.Fs, std.sys.Process, qmd.gpu.Gpu, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Stdio, http.Client } fails { qmd.error.Error } {
+) -> () needs { std.sys.Env, std.sys.Fs, std.sys.Process, qmd.infer.Infer, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Stdio, http.Client } fails { qmd.error.Error } {
     let build: EngineBuild = build_mcp_http()?
     let embed_error: str = build.embed_error.clone()
     qmd.cli.mcp.print_http_startup(port, daemon)?

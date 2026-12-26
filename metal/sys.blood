@@ -96,6 +96,7 @@ pub shareable extern service MetalSys {
 
     priv fn bm_device_new_buffer_mode(device: u64, length: u64, storage: u32, mut out_buffer: u64) -> i32 = "bm_device_new_buffer_mode";
     priv fn bm_device_new_buffer_no_copy(device: u64, ptr: u64, length: u64, storage: u32, mut out_buffer: u64) -> i32 = "bm_device_new_buffer_no_copy";
+    priv fn bm_map_file(device: u64, path: [u8], mut out_buffer: u64, mut out_len: u64) -> i32 = "bm_map_file";
     priv fn bm_buffer_storage_mode(buffer: u64) -> u32 = "bm_buffer_storage_mode";
     priv fn bm_buffer_contents_ptr(buffer: u64) -> u64 = "bm_buffer_contents_ptr";
 

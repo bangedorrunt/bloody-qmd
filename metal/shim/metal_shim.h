@@ -64,6 +64,8 @@ int32_t bm_device_new_buffer(uint64_t device, uint64_t length, uint64_t *out_buf
 int32_t bm_device_new_buffer_mode(uint64_t device, uint64_t length, uint32_t storage, uint64_t *out_buffer);
 // Wraps caller-owned page-aligned host memory. The host must keep `ptr` alive while the buffer exists.
 int32_t bm_device_new_buffer_no_copy(uint64_t device, uint64_t ptr, uint64_t length, uint32_t storage, uint64_t *out_buffer);
+// Maps a file read-only and wraps it in a shared no-copy buffer; the buffer owns the mapping.
+int32_t bm_map_file(uint64_t device, const uint8_t *path, size_t path_len, uint64_t *out_buffer, uint64_t *out_len);
 uint32_t bm_buffer_storage_mode(uint64_t buffer);
 uint64_t bm_buffer_contents_ptr(uint64_t buffer);
 int32_t bm_device_new_queue(uint64_t device, uint64_t *out_queue);

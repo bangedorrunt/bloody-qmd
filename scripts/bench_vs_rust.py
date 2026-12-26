@@ -80,7 +80,8 @@ def cli_bench(name, args_fn, samples, root, fresh=False, timeout=900):
 
 def run_blood_bench(test_file, out_file, timeout=1200):
     env = os.environ.copy()
-    env["PATH"] = os.path.expanduser("~/.blood/bin") + ":" + env.get("PATH", "")
+    if shutil.which("blood") is None:
+        env["PATH"] = os.path.expanduser("~/.blood/bin") + ":" + env.get("PATH", "")
     env["QMD_BENCH"] = "1"
     env["BLOOD_NO_VERDICT_CACHE"] = "1"
     cmd = ["blood", "test", "--release", test_file, "--timeout=1200"]
