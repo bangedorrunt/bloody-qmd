@@ -31,9 +31,9 @@ the built-in `pkg/walk` package), CSV output via `pkg/csv`, the
 ingest deactivation cliff guard warning, missing-embedding model errors for
 HTTP `qmd_query`/`qmd_vsearch`, FTS5 query errors for empty/punctuation/raw MCP searches, and
 two `pkg/verify` models (CLI parsing/help dispatch and MCP dispatch/health
-routing). The offline gates (`blood check`, `blood test` — 516 tests including
-the `metal` package tests, `blood lint`, `blood build`) are green; the gated
-real-model parity tests pass. The GGUF models run on the Apple Metal GPU
+routing). The offline gates (`blood check`, `blood test` — 493 tests, plus the
+23 `metal` package tests via `cd metal && blood test`, `blood lint`, `blood
+build`) are green; the gated real-model parity tests pass. The GGUF models run on the Apple Metal GPU
 through the `blood-metal` `metal` package. The engine is the zero-copy mmap
 `Infer` service (`src/infer.blood` + `src/infer_msl.blood`): weights stay in
 the mapped GGUF file, kernels dequantize on the fly, and Q6_K output/FFN rows
@@ -51,10 +51,12 @@ behavior.
 - Blood 0.0.23 (`export PATH="$HOME/.blood/bin:$PATH"`).
 - No other runtime dependencies. `pkg/yaml`, `pkg/verify`, `pkg/bsqlite`,
   `pkg/fuzzy`, `pkg/http`, `pkg/gguf`, `pkg/walk`, `pkg/csv`, `pkg/toml`, the
-  `metal` package (blood-metal, local workspace member `metal/`, `allow_ffi:
-  true`, macOS Metal/Foundation shim in `metal/shim/`; adds `Device.map_file`
-  for zero-copy GGUF mmap buffers, and its 23 tests run with the root
-  workspace via `blood test`), and the `mcp`
+  `metal` package (blood-metal, pinned Git dependency
+  `github:bangedorrunt/bloody-qmd@a72b44bf9a22e4e4fe4b8a815634fd3e10b776d3` path
+  `metal`, `allow_ffi: true`, macOS Metal/Foundation shim in `metal/shim/`;
+  adds `Device.map_file` for zero-copy GGUF mmap buffers; the package is a Git
+  dep so `qmd` itself can be fetched as a dependency, and its 23 tests run in
+  its own workspace via `cd metal && blood test`), and the `mcp`
   package (blood-mcp, pinned Git dependency
   `github:bangedorrunt/blood-mcp@e48473ef16a32a9a0170008708982534a6f87d1c`) are
   resolved from the Blood package registry/Git (cached under `.blood/pkgs/`).
@@ -73,7 +75,8 @@ behavior.
 export PATH="$HOME/.blood/bin:$PATH"
 
 blood check          # type/ownership/effect check
-blood test           # 516 tests (unit, property, fixture, model conformance, mutation, CLI/MCP, GPU, metal)
+blood test           # 493 tests (unit, property, fixture, model conformance, mutation, CLI/MCP, GPU)
+(cd metal && blood test)  # 23 metal package tests (separate workspace)
 blood lint src cli/src   # exit 0 (advice only)
 blood build          # builds ./qmd
 ./qmd --version      # qmd 1.4.0
@@ -112,9 +115,9 @@ do not invent new behavior.
 
 | Path | Contents |
 | --- | --- |
-| `workspace.blood` | Workspace members: root library package, `cli`, and `metal`. |
-| `package.blood` | Root package `qmd` (library): deps `yaml`, `verify`, `bsqlite`, `fuzzy`, `http`, `gguf`, `metal` (local path `metal`), and `mcp` (blood-mcp Git dep pinned in `package.lock`); batches `qmd` and `tests`. |
-| `cli/package.blood` | Binary package `qmd_cli`, entry `qmd.main`, depends on root `qmd` via `.Path { path: ".." }`, `metal` via `.Path { path: "../metal" }`, and `mcp`. |
+| `workspace.blood` | Workspace members: root library package and `cli`. |
+| `package.blood` | Root package `qmd` (library): deps `yaml`, `verify`, `bsqlite`, `fuzzy`, `http`, `gguf`, `metal` (Git path dep `metal` pinned in `package.lock`), and `mcp` (blood-mcp Git dep pinned in `package.lock`); batches `qmd` and `tests`. |
+| `cli/package.blood` | Binary package `qmd_cli`, entry `qmd.main`, depends on root `qmd` via `.Path { path: ".." }`, `metal` via a Git path dep, and `mcp`. |
 | `cli/src/main.blood` | `qmd.main` entry: provides host/HTTP layers, parses args, runs phase 1, and wires engine layers per command branch. |
 | `src/engine.blood` | Engine facade: `EmbedChoice`/`GenerateChoice`/`RerankChoice`, `EnginePlan`, model-name env overrides, availability checks, pure `plan`, remote drivers, `EmbedSource`/`GenerateSource`/`RerankSource`, `build_*_source`, `NoopTransport`, and `FacadeEmbedding`/`FacadeRerank`/`FacadeGeneration` layers. |
 | `src/cli/help.blood` | Generated clap-compatible help/usage/version text for all 41 command paths (`help_text`, `usage_line`, `usage_required`, `version_text`). |
@@ -173,8 +176,8 @@ do not invent new behavior.
 | `src/bench_load_tests.blood` | Gated (`QMD_BENCH=1`) model load timing for the embed, rerank, and generate GGUF models. |
 | `src/bench_run.blood` | Benchmark runner helper used by the gated bench tests. |
 | `src/infer.blood` | Zero-copy mmap inference engine (`Infer` service): `Infer.Metal` (51 MSL pipelines, lazy Q6_K repack, fused QKV/gate-up/SwiGLU GEMVs, fused QK-norm+RoPE+KV-write decode attention) and `Infer.Cpu` stub; `InferHost` bundle; Qwen3, Gemma-embedding, and BERT graphs. |
-| `src/infer_msl.blood` | Metal Shading Language source for the mmap engine (52 kernels): quantized GEMV/GEMM (Q4_K/Q6_K/Q8_0, f32 MMA), fused decode kernels, tiled multi-row BERT attention, and Gemma bidirectional attention. |
-| `metal/` | `metal` package (blood-metal, local workspace member `metal/`): typed Apple Metal compute wrappers (`metal.blood`, `compute.blood`, `sys.blood`) and the Objective-C shim (`shim/metal_shim.{h,m}`); the only FFI exception (`allow_ffi: true`). Adds `Device.map_file` for zero-copy GGUF mmap buffers. Its tests run with the root workspace (`blood test`). |
+| `src/infer_msl.blood` | Metal Shading Language source for the mmap engine (51 kernels): quantized GEMV/GEMM (Q4_K/Q6_K/Q8_0, f32 MMA), fused decode kernels, tiled multi-row BERT attention, and Gemma bidirectional attention. |
+| `metal/` | `metal` package (blood-metal, pinned Git dependency `a72b44b` path `metal`): typed Apple Metal compute wrappers (`metal.blood`, `compute.blood`, `sys.blood`) and the Objective-C shim (`shim/metal_shim.{h,m}`); the only FFI exception (`allow_ffi: true`). Adds `Device.map_file` for zero-copy GGUF mmap buffers. Its own workspace (`metal/workspace.blood`) runs the 23 metal tests via `cd metal && blood test`. |
 | `src/cli/mcp_compat.blood` | Rust-compatible MCP mode (`QMD_MCP_MODE=rust`): stateless JSON stdio/HTTP servers matching Rust qmd's wire behavior (no session id, GET/DELETE 405, `/health`, exact payloads). |
 | `src/cli/mcp_compat_tests.blood` | Tests for the Rust-compatible MCP mode (stdio byte-exact responses, HTTP statuses/headers/bodies, chunked/keep-alive, tools). |
 | `src/verify/migration_model.blood` | `pkg/verify` model of the Rust-index migration state machine (backup, row copy, vectors table, version). |
